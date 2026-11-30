@@ -54,6 +54,7 @@ import {
   copyRuleDraft,
   formatRulePreviewValue,
   ruleAlertRatioPct,
+  ruleConditionText,
   ruleDurationChoices,
   ruleDurationLabel,
   ruleRecoverRatioPct,
@@ -191,14 +192,22 @@ export function AlertRuleDrawer({
   const busy = previewing;
   const runAction = useAsyncAction();
 
-  // 打开（或外部换入新规则）时重建编辑副本，同时承接页面级校验传入的错误提示。
+  const initialErrorsKey = JSON.stringify(initialErrors || {});
+
+  // 打开（或外部换入新规则）时重建编辑副本，避免外层因 1s 快照重渲染而覆盖未提交的表单输入。
   useEffect(() => {
     if (open) {
       setForm(copyRuleDraft(rule));
-      setErrors({ ...(initialErrors || {}) });
       setPreview(null);
     }
-  }, [open, rule, initialErrors]);
+  }, [open, rule]);
+
+  // 承接页面级校验传入的错误提示：仅在 open 或错误内容实际变化时同步。
+  useEffect(() => {
+    if (open) {
+      setErrors({ ...(initialErrors || {}) });
+    }
+  }, [open, initialErrorsKey]);
 
   const patchForm = (patch: Partial<AlertRuleDraft>) => {
     setForm((current) => (current ? { ...current, ...patch } : current));
@@ -278,7 +287,15 @@ export function AlertRuleDrawer({
     if (busy) {
       return;
     }
-    const current = form;
+    const current: AlertRuleDraft = lockedNodeId
+      ? {
+          ...form,
+          scopeMode: "include",
+          scopeNodes: [lockedNodeId],
+          scopeGroups: [],
+          scopeExclude: [],
+        }
+      : form;
     if (!applyFormErrors(validateRuleDraft(current))) {
       return;
     }
@@ -470,7 +487,7 @@ export function AlertRuleDrawer({
               const nextSpec = alertMetricSpec(next);
               patchForm({
                 metric: next,
-                threshold: nextSpec ? nextSpec.defaultThreshold : form.threshold,
+                threshold: nextSpec?.defaultThreshold ?? "0",
                 probeName: nextSpec?.needsProbe ? form.probeName : "",
               });
               clearErrorField("threshold");
@@ -637,6 +654,13 @@ export function AlertRuleDrawer({
                 : "每次采样即判定"}
             </p>
           </>
+        ) : null}
+        {form.metric === "expiry" ? (
+          <AdminGroupedFieldRow label="条件">
+            <span className="text-[13px] text-[var(--label-2)]">
+              {ruleConditionText(form)}
+            </span>
+          </AdminGroupedFieldRow>
         ) : null}
         {isOfflineRule ? (
           <p className="text-xs leading-relaxed text-[var(--label-3)]">

@@ -294,18 +294,18 @@ func TestTrafficCounterIgnoresTransientZeroSample(t *testing.T) {
 	// Initial baseline.
 	store.applyTrafficCounterLocked("n1", profile, metrics.NodeStats{
 		Network: metrics.NetworkIO{BytesSent: 100000, BytesRecv: 200000},
-	}, now)
+	}, 0, now)
 	// Transient 0/0 read failure sample must be ignored.
 	store.applyTrafficCounterLocked("n1", profile, metrics.NodeStats{
 		Network: metrics.NetworkIO{BytesSent: 0, BytesRecv: 0},
-	}, now.Add(time.Second))
+	}, 0, now.Add(time.Second))
 	if profile.TrafficCounter.LastSent != 100000 || profile.TrafficCounter.LastRecv != 200000 {
 		t.Fatalf("expected LastSent/LastRecv preserved on transient 0/0 sample, got %+v", profile.TrafficCounter)
 	}
 	// Next healthy sample adds only real delta (1000 / 2000).
 	store.applyTrafficCounterLocked("n1", profile, metrics.NodeStats{
 		Network: metrics.NetworkIO{BytesSent: 101000, BytesRecv: 202000},
-	}, now.Add(2*time.Second))
+	}, 0, now.Add(2*time.Second))
 	if profile.TrafficCounter.AccSent != 1000 || profile.TrafficCounter.AccRecv != 2000 {
 		t.Fatalf("expected AccSent=1000 AccRecv=2000, got %+v", profile.TrafficCounter)
 	}
@@ -578,13 +578,13 @@ func TestDiskCheckIntervalSecNormalizationAndConfigSync(t *testing.T) {
 		in   int
 		want int
 	}{
-		{-100, 86400},
-		{0, 86400},
-		{3600, 86400},
+		{-100, 604800},
+		{0, 604800},
+		{3600, 604800},
 		{86400, 86400},
 		{604800, 604800},
 		{2592000, 2592000},
-		{9999999, 86400},
+		{9999999, 604800},
 	}
 	for _, tc := range cases {
 		if got := normalizeDiskCheckIntervalSec(tc.in); got != tc.want {
@@ -738,7 +738,7 @@ func TestDiskCheckIntervalSecNormalizationAndConfigSync(t *testing.T) {
 		t.Fatalf("offline nodeViewLocked mutated stored DiskDetails rate")
 	}
 
-	// Invalid update value normalizes back to 86400.
+	// Invalid update value normalizes back to 604800 (1 week).
 	invalid := 123
 	resetProfile, ok, err := store.UpdateProfile(nodeID, NodeProfileUpdate{
 		DiskCheckIntervalSec: &invalid,
@@ -1125,6 +1125,30 @@ func TestAISummaryIncludesHardwareGPUsAndDisksAndOfflineCleanup(t *testing.T) {
 	})
 	if len(merged.DiskDetails) != 1 || merged.DiskDetails[0].Name != "nvme0n1" {
 		t.Fatalf("expected non-empty DiskDetails preserved on empty collected report, got %+v", merged.DiskDetails)
+	}
+}
+
+func TestNodeDiskUsageIncludesMountedCloudAndSaturatesUint64(t *testing.T) {
+	// 1. Local + mounted rclone/network partitions sum together for card total & alert evaluation.
+	disks := []metrics.DiskPartition{
+		{Device: "/dev/nvme0n1p2", Mountpoint: "/", Fstype: "ext4", Total: 100, Used: 50},
+		{Device: "onedrive:", Mountpoint: "/mnt/onedrive", Fstype: "cloud", Total: 900, Used: 850},
+	}
+	used, total, pct, ok := nodeDiskUsage(disks)
+	if !ok || used != 900 || total != 1000 || pct != 90 {
+		t.Fatalf("expected 900/1000 (90%%), got used=%d total=%d pct=%v ok=%v", used, total, pct, ok)
+	}
+
+	// 2. Multiple huge virtual-quota cloud mounts must saturate cleanly instead of wrapping uint64.
+	huge := uint64(1) << 63 // 8 EiB each
+	hugeDisks := []metrics.DiskPartition{
+		{Device: "rclone1:", Mountpoint: "/mnt/c1", Fstype: "cloud", Total: huge, Used: 1000},
+		{Device: "rclone2:", Mountpoint: "/mnt/c2", Fstype: "cloud", Total: huge, Used: 1000},
+		{Device: "rclone3:", Mountpoint: "/mnt/c3", Fstype: "cloud", Total: huge, Used: 1000},
+	}
+	hUsed, hTotal, hPct, hOK := nodeDiskUsage(hugeDisks)
+	if !hOK || hUsed != 3000 || hTotal != ^uint64(0) || hPct < 0 || hPct > 1 {
+		t.Fatalf("expected saturated uint64 total with ~0%% usage, got used=%d total=%d pct=%v ok=%v", hUsed, hTotal, hPct, hOK)
 	}
 }
 

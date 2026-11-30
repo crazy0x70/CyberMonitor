@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
+	gnet "github.com/shirou/gopsutil/v4/net"
 )
 
 func TestParseAndEnrichSmartctlNVMeAndSATA(t *testing.T) {
@@ -409,6 +411,194 @@ Providers:
 	})
 }
 
+func TestWindowsSpannedVolumeAndMountedCloudDrives(t *testing.T) {
+	raw := `{
+		"PhysicalDisks": [
+			{
+				"DeviceId": "0",
+				"FriendlyName": "Samsung 990 PRO",
+				"BusType": "17",
+				"MediaType": "4",
+				"Size": 1000204886016,
+				"Used": 250000000000,
+				"Free": 750000000000,
+				"PartTotal": 1000000000000,
+				"System": true,
+				"DriveLetters": ["C"],
+				"PerfReadBytes": 111111,
+				"PerfWriteBytes": 222222,
+				"HasPerfIO": true,
+				"Spanned": false
+			},
+			{
+				"DeviceId": "1",
+				"FriendlyName": "Msft Virtual Disk",
+				"BusType": "10",
+				"MediaType": "0",
+				"Size": 536870912000,
+				"Used": 0,
+				"Free": 0,
+				"PartTotal": 0,
+				"System": false,
+				"DriveLetters": ["D"],
+				"PerfReadBytes": 333333333,
+				"PerfWriteBytes": 444444444,
+				"HasPerfIO": true,
+				"Spanned": true
+			},
+			{
+				"DeviceId": "2",
+				"FriendlyName": "Msft Virtual Disk",
+				"BusType": "10",
+				"MediaType": "0",
+				"Size": 536870912000,
+				"Used": 0,
+				"Free": 0,
+				"PartTotal": 0,
+				"System": false,
+				"DriveLetters": ["D"],
+				"PerfReadBytes": 555555555,
+				"PerfWriteBytes": 666666666,
+				"HasPerfIO": true,
+				"Spanned": true
+			}
+		],
+		"MountedDrives": [
+			{
+				"Name": "Z:",
+				"VolumeName": "OneDrive",
+				"FileSystem": "WinFsp",
+				"ProviderName": "\\\\rclone\\onedrive",
+				"DriveType": 3,
+				"Total": 1099511627776,
+				"Free": 549755813888
+			},
+			{
+				"Name": "Y:",
+				"VolumeName": "Media",
+				"FileSystem": "NTFS",
+				"ProviderName": "\\\\192.168.1.10\\media",
+				"DriveType": 4,
+				"Total": 4000000000000,
+				"Free": 1000000000000
+			}
+		]
+	}`
+
+	parsed, err := parseWindowsDiskQueryJSON([]byte(raw))
+	if err != nil {
+		t.Fatalf("parseWindowsDiskQueryJSON failed: %v", err)
+	}
+	devices := buildWindowsDiskDevices(context.Background(), parsed, map[string]disk.IOCountersStat{
+		"D:": {ReadBytes: 999999999, WriteBytes: 999999999},
+	}, nil, "")
+	sortDiskDevices(devices)
+
+	if len(devices) != 5 {
+		t.Fatalf("expected 5 devices (3 physical + 2 mounted), got %d: %+v", len(devices), devices)
+	}
+	// System disk first, then spanned physical disks, then mounted cloud/network drives.
+	if devices[0].Name != "PhysicalDrive0" || !devices[0].System {
+		t.Fatalf("expected PhysicalDrive0 system disk first, got %+v", devices[0])
+	}
+	if devices[1].Name != "PhysicalDrive1" || devices[1].ReadBytes == nil || *devices[1].ReadBytes != 333333333 || devices[1].WriteBytes == nil || *devices[1].WriteBytes != 444444444 {
+		t.Fatalf("expected PhysicalDrive1 spanned PerfDisk IO, got %+v", devices[1])
+	}
+	if devices[2].Name != "PhysicalDrive2" || devices[2].ReadBytes == nil || *devices[2].ReadBytes != 555555555 || devices[2].WriteBytes == nil || *devices[2].WriteBytes != 666666666 {
+		t.Fatalf("expected PhysicalDrive2 spanned PerfDisk IO, got %+v", devices[2])
+	}
+	if devices[3].Name != "Y:" || devices[3].Type != "Network" || devices[3].Used != 3000000000000 {
+		t.Fatalf("expected Y: Network mount at index 3, got %+v", devices[3])
+	}
+	if devices[4].Name != "Z:" || devices[4].Type != "Cloud" || devices[4].Used != 549755813888 {
+		t.Fatalf("expected Z: Cloud mount at index 4, got %+v", devices[4])
+	}
+	if primary := resolvePrimaryDiskType(devices); primary != "NVMe" {
+		t.Fatalf("expected primary disk type NVMe (unaffected by Cloud/Network), got %q", primary)
+	}
+}
+
+func TestClassifyMountedRemoteFilesystem(t *testing.T) {
+	t.Run("rclone Linux FUSE mount detected as Cloud", func(t *testing.T) {
+		dt, model, ok := classifyMountedRemoteFilesystem("onedrive:backup", "/mnt/onedrive", "fuse.rclone")
+		if !ok || dt != "Cloud" || model != "onedrive:backup" {
+			t.Fatalf("got ok=%v type=%q model=%q", ok, dt, model)
+		}
+	})
+
+	t.Run("WebDAV credentials stripped from public model label", func(t *testing.T) {
+		dt, model, ok := classifyMountedRemoteFilesystem("https://alice:supersecret@dav.example.com/files", "/mnt/dav", "davfs")
+		if !ok || dt != "Cloud" || strings.Contains(model, "supersecret") || model != "https://dav.example.com/files" {
+			t.Fatalf("expected sanitized WebDAV model, got ok=%v type=%q model=%q", ok, dt, model)
+		}
+	})
+
+	t.Run("NFS and SMB mounts detected as Network", func(t *testing.T) {
+		dt, _, ok := classifyMountedRemoteFilesystem("//10.0.0.5/share", "/mnt/nas", "cifs")
+		if !ok || dt != "Network" {
+			t.Fatalf("expected cifs -> Network, got ok=%v type=%q", ok, dt)
+		}
+	})
+
+	t.Run("Local physical fuseblk NTFS and system fuse mounts ignored", func(t *testing.T) {
+		ignored := [][3]string{
+			{"/dev/sdb1", "/mnt/ntfs", "fuseblk"},
+			{"/dev/sdc1", "/mnt/usb", "fuse.ntfs-3g"},
+			{"lxcfs", "/var/lib/lxcfs", "fuse.lxcfs"},
+			{"portal", "/run/user/1000/doc", "fuse.portal"},
+			{"app.AppImage", "/tmp/.mount_App123", "fuse.appimage"},
+			{"rclone:", "/", "fuse.rclone"},
+		}
+		for _, tc := range ignored {
+			if dt, model, ok := classifyMountedRemoteFilesystem(tc[0], tc[1], tc[2]); ok {
+				t.Errorf("expected ignored mount %v, got type=%q model=%q", tc, dt, model)
+			}
+		}
+	})
+}
+
+func TestMergeMountedRemotePartitionsAndSystemDiskTypePreserved(t *testing.T) {
+	local := []DiskPartition{
+		{Device: "/dev/nvme0n1p2", Mountpoint: "/", Fstype: "ext4", Total: 500_000_000_000, Used: 200_000_000_000, Free: 300_000_000_000, UsedPercent: 40},
+		{Device: "Z:", Mountpoint: `Z:\`, Fstype: "WinFsp", Total: 1_000_000_000_000, Used: 400_000_000_000, Free: 600_000_000_000, UsedPercent: 40},
+	}
+	remote := []DiskPartition{
+		// Duplicate Windows drive letter with different slash format must be skipped.
+		{Device: `\\rclone\onedrive`, Mountpoint: "z:", Fstype: "cloud", Total: 1_000_000_000_000, Used: 400_000_000_000, Free: 600_000_000_000, UsedPercent: 40},
+		// New cloud mount and network mount must be appended.
+		{Device: "gdrive:media", Mountpoint: "/mnt/gdrive/", Fstype: "cloud", Total: 2_000_000_000_000, Used: 1_000_000_000_000, Free: 1_000_000_000_000, UsedPercent: 50},
+		// Duplicate Unix mountpoint with trailing slash normalized away must be skipped.
+		{Device: "gdrive:media", Mountpoint: "/mnt/gdrive", Fstype: "cloud", Total: 2_000_000_000_000, Used: 1_000_000_000_000, Free: 1_000_000_000_000, UsedPercent: 50},
+		{Device: "//192.168.1.10/nas", Mountpoint: "/mnt/nas", Fstype: "network", Total: 4_000_000_000_000, Used: 2_000_000_000_000, Free: 2_000_000_000_000, UsedPercent: 50},
+	}
+
+	merged := mergeMountedRemotePartitions(local, remote)
+	if len(merged) != 4 {
+		t.Fatalf("expected 4 deduplicated partitions, got %d: %+v", len(merged), merged)
+	}
+	var sumTotal, sumUsed uint64
+	for _, p := range merged {
+		sumTotal += p.Total
+		sumUsed += p.Used
+	}
+	wantTotal := uint64(500_000_000_000 + 1_000_000_000_000 + 2_000_000_000_000 + 4_000_000_000_000)
+	wantUsed := uint64(200_000_000_000 + 400_000_000_000 + 1_000_000_000_000 + 2_000_000_000_000)
+	if sumTotal != wantTotal || sumUsed != wantUsed {
+		t.Fatalf("unexpected merged totals: got used=%d total=%d, want used=%d total=%d", sumUsed, sumTotal, wantUsed, wantTotal)
+	}
+
+	// System disk type must still resolve strictly to the physical system disk, ignoring cloud/network mounts.
+	hostRoot := setupMockLinuxSysfs(t)
+	diskType := detectDiskType([]disk.PartitionStat{
+		{Device: "/dev/sda1", Mountpoint: "/", Fstype: "ext4"},
+		{Device: "gdrive:media", Mountpoint: "/mnt/gdrive", Fstype: "fuse.rclone"},
+		{Device: "//192.168.1.10/nas", Mountpoint: "/mnt/nas", Fstype: "cifs"},
+	}, hostRoot)
+	if diskType != "HDD" {
+		t.Fatalf("expected system disk type HDD unaffected by cloud/network mounts, got %q", diskType)
+	}
+}
+
 func TestCollectorCollectAndCollectDiskDetailsConcurrentSafe(t *testing.T) {
 	c := NewCollector("node-race", "node-race", "", nil)
 	var wg sync.WaitGroup
@@ -424,4 +614,357 @@ func TestCollectorCollectAndCollectDiskDetailsConcurrentSafe(t *testing.T) {
 		_, _ = c.CollectDiskDetails(context.Background())
 	}()
 	wg.Wait()
+}
+
+func TestZFSMultiDatasetPoolCapacityDeduplication(t *testing.T) {
+	origStat := statFilesystemUsage
+	defer func() { statFilesystemUsage = origStat }()
+
+	varDir := t.TempDir()
+	rootDir := t.TempDir()
+	homeDir := t.TempDir()
+	bindVarDir := t.TempDir()
+	extDir := t.TempDir()
+
+	const gib = uint64(1024 * 1024 * 1024)
+	usageByPath := map[string]filesystemUsage{
+		varDir:     {Total: 750 * gib, Used: 50 * gib, Free: 700 * gib, Fstype: "zfs"},
+		rootDir:    {Total: 800 * gib, Used: 100 * gib, Free: 700 * gib, Fstype: "zfs"},
+		homeDir:    {Total: 850 * gib, Used: 150 * gib, Free: 700 * gib, Fstype: "zfs"},
+		bindVarDir: {Total: 750 * gib, Used: 50 * gib, Free: 700 * gib, Fstype: "zfs"},
+		extDir:     {Total: 500 * gib, Used: 200 * gib, Free: 300 * gib, Fstype: "ext4"},
+	}
+	statFilesystemUsage = func(path string) (filesystemUsage, error) {
+		u, ok := usageByPath[path]
+		if !ok {
+			return filesystemUsage{}, os.ErrNotExist
+		}
+		return u, nil
+	}
+
+	candidates := []mountCandidate{
+		{Device: "zroot/var", Mountpoint: "/var", Fstype: "zfs", StatPath: varDir},
+		{Device: "zroot/ROOT/default", Mountpoint: "/", Fstype: "zfs", StatPath: rootDir},
+		{Device: "zroot/home", Mountpoint: "/home", Fstype: "zfs", StatPath: homeDir},
+		// Same ZFS dataset bind-mounted elsewhere must not double-count Used.
+		{Device: "zroot/var", Mountpoint: "/mnt/var-bind", Fstype: "zfs", StatPath: bindVarDir},
+		// Regular non-ZFS partition remains separate.
+		{Device: "/dev/sda1", Mountpoint: "/data", Fstype: "ext4", StatPath: extDir},
+	}
+
+	got := collectPartitionUsageCached(candidates, "", make(map[string]bool), make(map[string]uint64))
+	if len(got) != 2 {
+		t.Fatalf("expected 2 deduplicated partitions (1 ZFS pool + 1 ext4), got %d: %+v", len(got), got)
+	}
+
+	zfsPool := got[0]
+	if zfsPool.Device != "zfs:zroot" || zfsPool.Mountpoint != "/" || zfsPool.Fstype != "zfs" {
+		t.Fatalf("unexpected ZFS pool metadata: %+v", zfsPool)
+	}
+	wantUsed := 300 * gib
+	wantFree := 700 * gib
+	wantTotal := 1000 * gib
+	if zfsPool.Used != wantUsed || zfsPool.Free != wantFree || zfsPool.Total != wantTotal {
+		t.Fatalf("unexpected ZFS pool capacity: got used=%d free=%d total=%d, want used=%d free=%d total=%d",
+			zfsPool.Used, zfsPool.Free, zfsPool.Total, wantUsed, wantFree, wantTotal)
+	}
+	if math.Abs(zfsPool.UsedPercent-30.0) > 0.01 {
+		t.Fatalf("expected ZFS pool UsedPercent≈30, got %.2f", zfsPool.UsedPercent)
+	}
+}
+
+func TestShouldSkipPartitionFiltersBeforeStatAndCachesErrors(t *testing.T) {
+	cache := make(map[string]bool)
+
+	// Remote/FUSE filesystem must be skipped purely by fstype before os.Stat (cache stays empty).
+	if !shouldSkipPartition(disk.PartitionStat{
+		Device:     "onedrive:",
+		Mountpoint: "/mnt/stale-fuse",
+		Fstype:     "fuse.rclone",
+	}, "/nonexistent/stale-fuse", cache) {
+		t.Fatalf("expected fuse.rclone partition to be skipped")
+	}
+	if len(cache) != 0 {
+		t.Fatalf("expected pure string filter to skip before os.Stat, got cache=%v", cache)
+	}
+
+	// Non-skipped fstype with inaccessible StatPath must cache false so it isn't re-statted every tick.
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist")
+	if !shouldSkipPartition(disk.PartitionStat{
+		Device:     "/dev/sdb1",
+		Mountpoint: "/mnt/missing",
+		Fstype:     "ext4",
+	}, missingPath, cache) {
+		t.Fatalf("expected inaccessible StatPath to be skipped")
+	}
+	isDir, cached := cache[missingPath]
+	if !cached || isDir {
+		t.Fatalf("expected missing StatPath cached as false, got cached=%v isDir=%v", cached, isDir)
+	}
+}
+
+func TestStatRemoteMountUsageWithTimeoutDeduplicatesInFlight(t *testing.T) {
+	origUsage := remoteMountUsageStat
+	defer func() { remoteMountUsageStat = origUsage }()
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	remoteMountUsageStat = func(path string) (*disk.UsageStat, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		started <- struct{}{}
+		<-release
+		return &disk.UsageStat{Total: 1000, Used: 400, Free: 600}, nil
+	}
+
+	testPath := "/mnt/test-stuck-nfs-" + t.Name()
+	// First call times out while leaving the goroutine stuck in remoteMountUsageStat.
+	if _, err := statRemoteMountUsageWithTimeout(context.Background(), testPath, 40*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected first call DeadlineExceeded, got %v", err)
+	}
+	<-started
+
+	// Second call for the same path must fail immediately without spawning a duplicate goroutine.
+	startSecond := time.Now()
+	if _, err := statRemoteMountUsageWithTimeout(context.Background(), testPath, time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected duplicate in-flight call DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(startSecond); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected immediate return for in-flight mount, took %v", elapsed)
+	}
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected exactly 1 underlying disk.Usage call while stuck, got %d", gotCalls)
+	}
+
+	// Unblock stuck call and confirm in-flight map entry is cleaned up so subsequent call succeeds.
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		inFlightRemoteMountMu.Lock()
+		_, busy := inFlightRemoteMountStats[testPath]
+		inFlightRemoteMountMu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	usage, err := statRemoteMountUsageWithTimeout(context.Background(), testPath, time.Second)
+	if err != nil || usage == nil || usage.Total != 1000 {
+		t.Fatalf("expected call after unblock to succeed, got usage=%+v err=%v", usage, err)
+	}
+}
+
+func TestWindowsPlainLocalDriveNotMisclassifiedAsCloud(t *testing.T) {
+	query := windowsDiskQueryPayload{
+		MountedDrives: []windowsMountedDrivePayload{
+			{
+				Name:         "X:",
+				VolumeName:   "Local Subst",
+				FileSystem:   "NTFS",
+				ProviderName: "",
+				DriveType:    3,
+				Total:        500_000_000_000,
+				Free:         200_000_000_000,
+			},
+			{
+				Name:         "U:",
+				VolumeName:   "USB Stick",
+				FileSystem:   "exFAT",
+				ProviderName: "",
+				DriveType:    2,
+				Total:        64_000_000_000,
+				Free:         32_000_000_000,
+			},
+			{
+				Name:         "Z:",
+				VolumeName:   "OpenList",
+				FileSystem:   "WinFsp",
+				ProviderName: `\\rclone\media`,
+				DriveType:    3,
+				Total:        1_000_000_000_000,
+				Free:         500_000_000_000,
+			},
+			{
+				Name:         "Y:",
+				VolumeName:   "NAS",
+				FileSystem:   "NTFS",
+				ProviderName: `\\192.168.1.2\share`,
+				DriveType:    4,
+				Total:        2_000_000_000_000,
+				Free:         1_000_000_000_000,
+			},
+		},
+	}
+
+	devs := buildWindowsDiskDevices(context.Background(), query, nil, nil, "")
+	if len(devs) != 2 {
+		t.Fatalf("expected plain local NTFS/exFAT DriveType 2/3 excluded, got %d devices: %+v", len(devs), devs)
+	}
+	if devs[0].Name != "Z:" || devs[0].Type != "Cloud" || devs[1].Name != "Y:" || devs[1].Type != "Network" {
+		t.Fatalf("unexpected Windows mounted devices: %+v", devs)
+	}
+}
+
+func TestDefaultInterfaceFilterKeepsOpenWrtBridgeSlave(t *testing.T) {
+	counters := []gnet.IOCountersStat{
+		{Name: "br-lan"},
+		{Name: "eth0"},
+		{Name: "bond0"},
+		{Name: "eth1"},
+	}
+	readMaster := func(name string) string {
+		switch name {
+		case "eth0":
+			return "br-lan"
+		case "eth1":
+			return "bond0"
+		default:
+			return ""
+		}
+	}
+	isAggMaster := func(master string) bool {
+		return master == "br-lan" || master == "bond0"
+	}
+
+	filter := buildDefaultInterfaceFilter(counters, readMaster, isAggMaster, nil)
+	if _, ok := filter["eth0"]; !ok {
+		t.Fatalf("expected eth0 kept when master br-lan is filtered as virtual, got filter=%v", filter)
+	}
+	if _, ok := filter["br-lan"]; ok {
+		t.Fatalf("expected virtual br-lan excluded, got filter=%v", filter)
+	}
+	if _, ok := filter["bond0"]; !ok {
+		t.Fatalf("expected bond0 kept, got filter=%v", filter)
+	}
+	if _, ok := filter["eth1"]; ok {
+		t.Fatalf("expected bond0 slave eth1 excluded to avoid double counting, got filter=%v", filter)
+	}
+}
+
+func TestStatRemoteMountUsageWithTimeoutSharesHealthyInFlight(t *testing.T) {
+	origUsage := remoteMountUsageStat
+	defer func() { remoteMountUsageStat = origUsage }()
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	remoteMountUsageStat = func(path string) (*disk.UsageStat, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		started <- struct{}{}
+		<-release
+		return &disk.UsageStat{Path: path, Total: 2000, Used: 500, Free: 1500}, nil
+	}
+
+	testPath := "/mnt/test-healthy-nfs-" + t.Name()
+	var wg sync.WaitGroup
+	results := make([]*disk.UsageStat, 2)
+	errs := make([]error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0], errs[0] = statRemoteMountUsageWithTimeout(context.Background(), testPath, time.Second)
+	}()
+	<-started
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[1], errs[1] = statRemoteMountUsageWithTimeout(context.Background(), testPath, time.Second)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected healthy concurrent callers to share 1 stat call, got %d", gotCalls)
+	}
+	for i := range 2 {
+		if errs[i] != nil || results[i] == nil || results[i].Total != 2000 || results[i].Used != 500 {
+			t.Fatalf("caller %d expected shared usage result, got usage=%+v err=%v", i, results[i], errs[i])
+		}
+	}
+}
+
+func TestDefaultRemoteMountUsageStatUsesStatFilesystemUsage(t *testing.T) {
+	origStat := statFilesystemUsage
+	defer func() { statFilesystemUsage = origStat }()
+
+	statFilesystemUsage = func(path string) (filesystemUsage, error) {
+		return filesystemUsage{
+			Total:       1000,
+			Used:        250,
+			Free:        750,
+			UsedPercent: 25,
+			Fstype:      "nfs4",
+		}, nil
+	}
+
+	got, err := defaultRemoteMountUsageStat("/mnt/nfs")
+	if err != nil || got == nil {
+		t.Fatalf("defaultRemoteMountUsageStat failed: got=%+v err=%v", got, err)
+	}
+	if got.Total != 1000 || got.Used != 250 || got.Free != 750 || got.Fstype != "nfs4" {
+		t.Fatalf("unexpected usage from defaultRemoteMountUsageStat: %+v", got)
+	}
+}
+
+func TestZFSQuotaDatasetDoesNotCapPoolFree(t *testing.T) {
+	origStat := statFilesystemUsage
+	defer func() { statFilesystemUsage = origStat }()
+
+	quotaDir := t.TempDir()
+	rootDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	const gib = uint64(1024 * 1024 * 1024)
+	usageByPath := map[string]filesystemUsage{
+		// Earlier dataset has a 10 GiB quota (2 GiB used, 8 GiB free).
+		quotaDir: {Total: 10 * gib, Used: 2 * gib, Free: 8 * gib, Fstype: "zfs"},
+		// Uncapped datasets report the real 700 GiB pool Free.
+		rootDir: {Total: 800 * gib, Used: 100 * gib, Free: 700 * gib, Fstype: "zfs"},
+		homeDir: {Total: 750 * gib, Used: 50 * gib, Free: 700 * gib, Fstype: "zfs"},
+	}
+	statFilesystemUsage = func(path string) (filesystemUsage, error) {
+		u, ok := usageByPath[path]
+		if !ok {
+			return filesystemUsage{}, os.ErrNotExist
+		}
+		return u, nil
+	}
+
+	candidates := []mountCandidate{
+		{Device: "zroot/logs", Mountpoint: "/var/log", Fstype: "zfs", StatPath: quotaDir},
+		{Device: "zroot/ROOT/default", Mountpoint: "/", Fstype: "zfs", StatPath: rootDir},
+		{Device: "zroot/home", Mountpoint: "/home", Fstype: "zfs", StatPath: homeDir},
+	}
+
+	got := collectPartitionUsageCached(candidates, "", make(map[string]bool), make(map[string]uint64))
+	if len(got) != 1 {
+		t.Fatalf("expected 1 pooled ZFS partition, got %d: %+v", len(got), got)
+	}
+	pool := got[0]
+	wantUsed := 152 * gib
+	wantFree := 700 * gib
+	wantTotal := wantUsed + wantFree
+	if pool.Used != wantUsed || pool.Free != wantFree || pool.Total != wantTotal {
+		t.Fatalf("quota dataset capped pool Free: got used=%d free=%d total=%d, want used=%d free=%d total=%d",
+			pool.Used, pool.Free, pool.Total, wantUsed, wantFree, wantTotal)
+	}
+	if pool.Mountpoint != "/" {
+		t.Fatalf("expected pool mountpoint '/', got %q", pool.Mountpoint)
+	}
 }

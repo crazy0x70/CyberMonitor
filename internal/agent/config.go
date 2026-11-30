@@ -19,14 +19,15 @@ import (
 )
 
 const (
-	DefaultDiskCheckIntervalSec = 86400
+	DailyDiskCheckIntervalSec   = 86400
 	WeeklyDiskCheckIntervalSec  = 604800
 	MonthlyDiskCheckIntervalSec = 2592000
+	DefaultDiskCheckIntervalSec = WeeklyDiskCheckIntervalSec
 )
 
 func normalizeDiskCheckIntervalSec(sec int) int {
 	switch sec {
-	case DefaultDiskCheckIntervalSec, WeeklyDiskCheckIntervalSec, MonthlyDiskCheckIntervalSec:
+	case DailyDiskCheckIntervalSec, WeeklyDiskCheckIntervalSec, MonthlyDiskCheckIntervalSec:
 		return sec
 	default:
 		return DefaultDiskCheckIntervalSec
@@ -166,7 +167,7 @@ func markRemoteNetworkTests(tests []metrics.NetworkTestConfig, forcePublicOnly b
 }
 
 func remoteUpdateCapableForConfig(cfg Config) bool {
-	return !cfg.DisableUpdate && remoteUpdateControlPlaneSecure(cfg.ServerURL)
+	return !cfg.DisableUpdate && remoteUpdateControlPlaneSecure(cfg.ServerURL) && canCurrentDeployUpdate()
 }
 
 func agentCapabilitiesForConfig(cfg Config) []string {

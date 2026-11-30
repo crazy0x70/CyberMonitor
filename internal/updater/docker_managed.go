@@ -382,6 +382,7 @@ func (u *DockerManagedUpdater) buildDockerUpdateHelperSpec(targetImage string, c
 		Cmd:        []string{dockerHelperCommand},
 		User:       "0",
 		Env: []string{
+			"CM_RUNTIME_USER=root",
 			dockerUpdateOptInEnvKey + "=1",
 			fmt.Sprintf("%s=%s", dockerSocketEnvKey, dockerHelperMountTarget),
 			fmt.Sprintf("%s=%s", dockerHelperTargetContainerEnv, u.containerID),

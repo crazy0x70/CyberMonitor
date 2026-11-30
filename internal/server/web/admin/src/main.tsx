@@ -6,11 +6,16 @@ import "./index.css";
 const THEME_STORAGE_KEY = "cm_theme_mode";
 
 function resolveBootTheme() {
-  const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+  let storedTheme: string | null = null;
+  try {
+    storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+  } catch {
+    storedTheme = null;
+  }
   if (storedTheme === "light" || storedTheme === "dark") {
     return storedTheme;
   }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 const bootTheme = resolveBootTheme();

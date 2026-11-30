@@ -1469,7 +1469,7 @@ function GroupLedgerItem({
         </span>
         <ChevronRight
           aria-hidden="true"
-          className="h-4 w-4 shrink-0 text-[var(--label-4)] transition-all duration-150 group-hover/row:translate-x-0.5 group-hover/row:text-[var(--label-2)]"
+          className="h-4 w-4 shrink-0 text-[var(--label-4)] transition-[transform,translate,color] duration-150 group-hover/row:translate-x-0.5 group-hover/row:text-[var(--label-2)]"
         />
       </div>
     </div>

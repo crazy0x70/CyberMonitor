@@ -21,9 +21,13 @@ func restartEnviron() []string {
 }
 
 func RestartSelf() error {
-	exePath, err := resolveExecutablePath()
-	if err != nil {
-		return err
+	exePath := rememberedReplacedExecutablePath()
+	if exePath == "" {
+		var err error
+		exePath, err = resolveExecutablePath()
+		if err != nil {
+			return err
+		}
 	}
 	args := append([]string{exePath}, os.Args[1:]...)
 	return syscall.Exec(exePath, args, restartEnviron())

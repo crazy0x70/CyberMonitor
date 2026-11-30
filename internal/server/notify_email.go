@@ -14,9 +14,11 @@ import (
 	"fmt"
 	"mime"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -46,6 +48,21 @@ type emailNotifier struct {
 	allowPrivate bool
 }
 
+func validateNotifyEmailAddress(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("邮件地址无效")
+	}
+	parsed, err := mail.ParseAddress(trimmed)
+	if err != nil || parsed == nil || strings.TrimSpace(parsed.Address) == "" {
+		return "", errors.New("邮件地址无效")
+	}
+	if parsed.Name != "" || strings.TrimSpace(parsed.Address) != trimmed || strings.ContainsAny(parsed.Address, "\r\n") {
+		return "", errors.New("邮件地址仅支持纯邮箱格式")
+	}
+	return parsed.Address, nil
+}
+
 func newEmailNotifier(ch NotifyChannel) (Notifier, error) {
 	host := strings.TrimSpace(ch.Config["host"])
 	if host == "" {
@@ -68,18 +85,21 @@ func newEmailNotifier(ch NotifyChannel) (Notifier, error) {
 	default:
 		return nil, errors.New("邮件 security 需为 starttls/tls/none")
 	}
-	from := strings.TrimSpace(ch.Config["from"])
-	if !strings.Contains(from, "@") {
+	from, err := validateNotifyEmailAddress(ch.Config["from"])
+	if err != nil {
 		return nil, errors.New("邮件 from 未配置或无效")
 	}
-	recipients := splitNotifyList(ch.Config["to"])
-	if len(recipients) == 0 {
+	rawRecipients := splitNotifyList(ch.Config["to"])
+	if len(rawRecipients) == 0 {
 		return nil, errors.New("邮件收件人 to 未配置")
 	}
-	for _, recipient := range recipients {
-		if !strings.Contains(recipient, "@") {
+	recipients := make([]string, 0, len(rawRecipients))
+	for _, recipient := range rawRecipients {
+		parsed, err := validateNotifyEmailAddress(recipient)
+		if err != nil {
 			return nil, errors.New("邮件收件人 to 含无效地址")
 		}
+		recipients = append(recipients, parsed)
 	}
 	return &emailNotifier{
 		host:         host,
@@ -115,6 +135,8 @@ func (n *emailNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(notifySendTimeout))
 	}
 	if n.security == emailSecurityTLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: n.host})
@@ -176,35 +198,35 @@ func notifyEmailBoundary() (string, error) {
 	return "=_CyberMonitor_" + token, nil
 }
 
-// buildEmailMessage 组装邮件原文：From/To/Subject 头 + multipart/alternative
-// （text/plain 与 text/html），行结尾统一 CRLF。Subject 与发件人名使用
-// mime.QEncoding 编码。
+// buildEmailMessage 组装邮件原文：From/To/Date/Subject 头 + multipart/alternative
+// （text/plain 与 text/html），行结尾统一 CRLF。Subject 使用 mime.QEncoding 编码，
+// From 经 net/mail.Address 格式化以满足 RFC 5322。
 func buildEmailMessage(from, fromName string, recipients []string, subject, body, boundary string) []byte {
 	var buf bytes.Buffer
 	writeLine := func(line string) {
 		buf.WriteString(line)
 		buf.WriteString("\r\n")
 	}
-	if fromName != "" {
-		writeLine(fmt.Sprintf("From: %s <%s>", mime.QEncoding.Encode("UTF-8", fromName), from))
-	} else {
-		writeLine("From: " + from)
-	}
+	cleanFromName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(fromName))
+	cleanSubject := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(subject))
+	writeLine("From: " + (&mail.Address{Name: cleanFromName, Address: from}).String())
 	writeLine("To: " + strings.Join(recipients, ", "))
-	writeLine("Subject: " + mime.QEncoding.Encode("UTF-8", subject))
+	writeLine("Date: " + time.Now().Format(time.RFC1123Z))
+	writeLine("Subject: " + mime.QEncoding.Encode("UTF-8", cleanSubject))
 	writeLine("MIME-Version: 1.0")
 	writeLine(fmt.Sprintf("Content-Type: multipart/alternative; boundary=%q", boundary))
 	writeLine("")
+	normalizedBody := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
 	writeLine("--" + boundary)
 	writeLine("Content-Type: text/plain; charset=UTF-8")
 	writeLine("Content-Transfer-Encoding: 8bit")
 	writeLine("")
-	writeLine(strings.ReplaceAll(body, "\n", "\r\n"))
+	writeLine(strings.ReplaceAll(normalizedBody, "\n", "\r\n"))
 	writeLine("--" + boundary)
 	writeLine("Content-Type: text/html; charset=UTF-8")
 	writeLine("Content-Transfer-Encoding: 8bit")
 	writeLine("")
-	writeLine(notifyEmailHTML(body))
+	writeLine(notifyEmailHTML(normalizedBody))
 	writeLine("--" + boundary + "--")
 	return buf.Bytes()
 }

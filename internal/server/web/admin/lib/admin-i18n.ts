@@ -82,7 +82,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
     "设置数据未加载，保存不会改动本节点已下发的探测项，请刷新后重试。",
     "Settings are not loaded yet. Saving will keep this node's assigned probes unchanged; refresh and try again.",
   ],
-  ["放弃修改", "Discard modifications"],
+  ["放弃修改", "Discard"],
   ["有未保存的修改", "Unsaved changes"],
   ["保存中…", "Saving..."],
   ["保存更改", "Save changes"],
@@ -872,8 +872,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ],
   ["虚拟化", "Virtualization"],
   [
-    "留空自动检测（如 KVM / Xen / LXC；物理机自动隐藏）",
-    "Leave blank for auto-detection (e.g. KVM / Xen / LXC; bare metal hidden)",
+    "留空自动检测（如 KVM / Hyper-V / VMware / LXC；物理机自动隐藏）",
+    "Leave blank for auto-detection (e.g. KVM / Hyper-V / VMware / LXC; bare metal hidden)",
   ],
   // 补齐缺漏词条与新增硬件/流量概览、日志搜索、安全提示文案
   ["还没有服务商", "No providers yet"],
@@ -896,6 +896,120 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
     "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，保存后将无法登录管理后台。",
     "Password login is disabled and no OAuth / OIDC provider is enabled. You will be locked out after saving.",
   ],
+  ["导航菜单", "Navigation menu"],
+  ["日志级别", "Log level"],
+  ["系统盘", "System disk"],
+  ["云盘", "Cloud"],
+  ["管理员账号不能为空。", "Admin username cannot be empty."],
+  ["失败次数上限需为大于或等于 0 的整数。", "Failure limit must be an integer greater than or equal to 0."],
+  ["统计窗口需为 1 - 1440 分钟之间的整数。", "Window must be an integer between 1 and 1440 minutes."],
+  ["锁定时长需为 1 - 1440 分钟之间的整数。", "Lock duration must be an integer between 1 and 1440 minutes."],
+  // 后端 API 错误与状态文案（Turnstile / OAuth / 限流 / 端点 / 更新 / AI / 告警规则 / 通知渠道 / SSRF）
+  ["请先完成人机验证", "Complete human verification first"],
+  ["Turnstile 校验失败，请稍后重试", "Turnstile verification failed. Try again later."],
+  ["Turnstile 校验未通过", "Turnstile verification failed"],
+  ["Turnstile 校验响应无效", "Invalid Turnstile verification response"],
+  ["Turnstile 校验请求创建失败", "Failed to create Turnstile verification request"],
+  [
+    "更换 turnstile_site_key 时必须同时填写新的 turnstile_secret_key",
+    "A new turnstile_secret_key is required when changing turnstile_site_key",
+  ],
+  [
+    "turnstile 站点 Key 与 Secret Key 需要同时配置",
+    "Turnstile site key and secret key must be configured together",
+  ],
+  ["请求过于频繁，请稍后再试", "Too many requests. Try again later."],
+  ["OAuth 提供方暂不可用", "OAuth provider is temporarily unavailable"],
+  ["保存已生效但落盘失败，请检查服务端磁盘", "Changes took effect, but saving to disk failed. Check server disk."],
+  ["保存失败，落盘异常，请检查磁盘后重试", "Save failed due to a disk write error. Check disk and try again."],
+  ["导入文件版本无效", "Invalid import file version"],
+  ["profiles 节点 ID 不能为空", "Profile node ID cannot be empty"],
+  ["agent endpoint 需为 http 或 https", "Agent endpoint must use http or https"],
+  ["agent endpoint 无效", "Invalid agent endpoint"],
+  ["webhook 不能为空", "Webhook cannot be empty"],
+  ["webhook 协议无效", "Invalid webhook protocol"],
+  ["webhook 无效", "Invalid webhook"],
+  ["region 必须是两位地区代码（如 SG/JP/HK）", "Region must be a two-letter country code (e.g. SG/JP/HK)"],
+  ["traffic_limit_type 仅支持 sum、max、up、down", "traffic_limit_type only supports sum, max, up, or down"],
+  ["traffic_reset_day 需在 1 - 31 之间", "traffic_reset_day must be between 1 and 31"],
+  [
+    "telegram token 与 telegram 用户 ID 需要同时配置",
+    "Telegram token and chat IDs must be configured together",
+  ],
+  ["telegram token 不能为空", "Telegram token cannot be empty"],
+  ["telegram token 格式不正确", "Invalid Telegram token format"],
+  ["telegram 用户 ID 无效", "Invalid Telegram user ID"],
+  ["测试节点地址不能为空", "Probe target address cannot be empty"],
+  ["测试节点地址包含非法字符", "Probe target address contains invalid characters"],
+  ["测试节点地址格式不正确", "Invalid probe target address format"],
+  ["测试节点名称不能为空", "Probe target name cannot be empty"],
+  ["测试节点名称包含非法字符", "Probe target name contains invalid characters"],
+  ["TCP 端口需为 1-65535", "TCP port must be between 1 and 65535"],
+  ["当前平台暂不支持服务端自更新", "Server self-update is not supported on this platform"],
+  ["当前已有服务端更新任务正在执行", "A server update task is already in progress"],
+  ["缺少更新目标版本", "Missing target update version"],
+  ["正在拉取新镜像并准备重建服务端容器", "Pulling the new image and preparing to recreate the server container"],
+  ["正在下载并替换服务端二进制", "Downloading and replacing the server binary"],
+  [
+    "Docker 更新 helper 已启动，服务端容器重建由 Docker 接管",
+    "Docker update helper started; container recreation is managed by Docker",
+  ],
+  ["更新包已写入，服务正在重启", "Update package written; server is restarting"],
+  ["Release 缺少目标版本", "Release is missing target version"],
+  ["Release 缺少 SHA256SUMS 校验文件", "Release is missing SHA256SUMS checksum file"],
+  ["未找到当前节点平台对应的 Agent 安装包", "No Agent package found for this node's platform"],
+  ["未找到当前平台对应的服务端安装包", "No server package found for this platform"],
+  [
+    "Docker 部署的 Agent 需同时设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock 才能启用后台一键更新；否则请拉取最新镜像并重建容器",
+    "Docker-managed Agents require CM_ENABLE_DOCKER_UPDATE=1 and /var/run/docker.sock mounted for one-click updates; otherwise pull the latest image and recreate the container",
+  ],
+  ["AI base url 需为 http 或 https", "AI Base URL must use http or https"],
+  ["AI base url 无效", "Invalid AI Base URL"],
+  ["AI 指令服务商无效", "Invalid AI command provider"],
+  ["未配置 OpenAI 兼容服务商", "No OpenAI-compatible provider configured"],
+  ["未找到指定的兼容服务商", "Specified compatible provider not found"],
+  ["OpenAI 兼容服务商名称不能为空", "OpenAI-compatible provider name cannot be empty"],
+  ["OpenAI 兼容服务商需填写 Base URL", "OpenAI-compatible provider requires a Base URL"],
+  ["OpenAI 兼容服务商需填写模型", "OpenAI-compatible provider requires a model"],
+  ["AI 提供商无效", "Invalid AI provider"],
+  ["API Key 不能为空", "API Key cannot be empty"],
+  ["Base URL 不能为空", "Base URL cannot be empty"],
+  ["模型不能为空", "Model cannot be empty"],
+  ["AI 未返回结果", "AI returned no result"],
+  ["AI 未返回有效内容", "AI returned no valid content"],
+  ["请求失败", "Request failed"],
+  [
+    "目标地址解析为内网/环回地址，已被安全策略拒绝，如确需访问内网端点，请在提供商配置中显式开启内网地址",
+    "Target resolves to a private/loopback address and was blocked by security policy. To access an internal endpoint, explicitly enable private addresses in the provider settings.",
+  ],
+  ["探测类指标需要指定探测目标（probe_name）", "Probe metrics require a probe target (probe_name)"],
+  ["请先配置飞书或 Telegram 告警", "Configure Feishu or Telegram alerts first"],
+  ["渠道缺少 id", "Channel is missing an ID"],
+  ["bark device_key 未配置", "Bark device_key is not configured"],
+  ["bark level 需为 active/timeSensitive/passive/critical", "Bark level must be active, timeSensitive, passive, or critical"],
+  ["bark 响应非 JSON，投递结果未知", "Bark response was not JSON; delivery status unknown"],
+  ["钉钉 webhook 未配置", "DingTalk webhook is not configured"],
+  ["钉钉 at_all 需为 true/false", "DingTalk at_all must be true or false"],
+  ["钉钉响应非 JSON，投递结果未知", "DingTalk response was not JSON; delivery status unknown"],
+  ["邮件服务器 host 未配置", "SMTP host is not configured"],
+  ["邮件服务器 port 需为 1-65535", "SMTP port must be between 1 and 65535"],
+  ["邮件 security 需为 starttls/tls/none", "Email security must be starttls, tls, or none"],
+  ["邮件 from 未配置或无效", "Email sender address (from) is missing or invalid"],
+  ["邮件收件人 to 未配置", "Email recipients (to) are not configured"],
+  ["邮件收件人 to 含无效地址", "Email recipients (to) contain an invalid address"],
+  ["邮件服务器不支持 STARTTLS", "SMTP server does not support STARTTLS"],
+  ["feishu webhook 未配置", "Feishu webhook is not configured"],
+  ["飞书响应非 JSON，投递结果未知", "Feishu response was not JSON; delivery status unknown"],
+  ["slack webhook 未配置", "Slack webhook is not configured"],
+  ["telegram chat_ids 未配置", "Telegram chat_ids is not configured"],
+  ["telegram message_thread_id 需为正整数", "Telegram message_thread_id must be a positive integer"],
+  ["telegram chat ID 无效", "Invalid Telegram chat ID"],
+  ["企业微信 webhook 未配置", "WeCom webhook is not configured"],
+  ["企业微信响应非 JSON，投递结果未知", "WeCom response was not JSON; delivery status unknown"],
+  ["基础 URL 格式无效", "Invalid base URL format"],
+  ["基础 URL 不允许包含查询参数或锚点", "Base URL cannot contain query parameters or fragments"],
+  ["邮件地址无效", "Invalid email address"],
+  ["邮件地址仅支持纯邮箱格式", "Email address must be a plain email address"],
 ] as const;
 
 const zhToEn = new Map<string, string>(ADMIN_ZH_TO_EN_ENTRIES);
@@ -912,6 +1026,22 @@ const ADMIN_TEXT_PATTERNS: Array<{
   toZh: (match: RegExpMatchArray) => string;
 }> = [
   {
+    zh: /^(.+?)，但节点列表刷新失败：(.+)$/,
+    toEn: (match) =>
+      `${translateExact(match[1], "en-US")}, but node refresh failed: ${translateExact(match[2], "en-US")}`,
+    en: /^(.+?),\s+but node refresh failed:\s*(.+)$/,
+    toZh: (match) =>
+      `${translateExact(match[1], "zh-CN")}，但节点列表刷新失败：${translateExact(match[2], "zh-CN")}`,
+  },
+  {
+    zh: /^(.+?)，但历史数据清理失败：(.+)$/,
+    toEn: (match) =>
+      `${translateExact(match[1], "en-US")}, but history cleanup failed: ${translateExact(match[2], "en-US")}`,
+    en: /^(.+?),\s+but history cleanup failed:\s*(.+)$/,
+    toZh: (match) =>
+      `${translateExact(match[1], "zh-CN")}，但历史数据清理失败：${translateExact(match[2], "zh-CN")}`,
+  },
+  {
     zh: /^编辑服务商\s+(.+)$/,
     toEn: (match) => `Edit provider ${match[1]}`,
     en: /^Edit provider\s+(.+)$/,
@@ -919,15 +1049,15 @@ const ADMIN_TEXT_PATTERNS: Array<{
   },
   {
     zh: /^(.+?)\s+验证成功$/,
-    toEn: (match) => `${match[1]} verified successfully`,
+    toEn: (match) => `${translateSegment(match[1], "en-US")} verified successfully`,
     en: /^(.+?)\s+verified successfully$/,
-    toZh: (match) => `${match[1]} 验证成功`,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")} 验证成功`,
   },
   {
     zh: /^(.+?)\s+模型列表已刷新$/,
-    toEn: (match) => `Model list refreshed for ${match[1]}`,
+    toEn: (match) => `Model list refreshed for ${translateSegment(match[1], "en-US")}`,
     en: /^Model list refreshed for\s+(.+)$/,
-    toZh: (match) => `${match[1]} 模型列表已刷新`,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")} 模型列表已刷新`,
   },
   {
     zh: /^已缓存\s+(\d+)\s+个模型候选$/,
@@ -1032,12 +1162,6 @@ const ADMIN_TEXT_PATTERNS: Array<{
     toZh: (match) => `留空或填 0 为每 ${match[1]} 秒。`,
   },
   {
-    zh: /^已缓存\s+(\d+)\s+个模型候选$/,
-    toEn: (match) => `Cached ${match[1]} model candidates`,
-    en: /^Cached\s+(\d+)\s+model candidates$/,
-    toZh: (match) => `已缓存 ${match[1]} 个模型候选`,
-  },
-  {
     zh: /^(\d+)\s+个节点$/,
     toEn: (match) => `${match[1]} nodes`,
     en: /^(\d+)\s+nodes$/,
@@ -1137,18 +1261,6 @@ const ADMIN_TEXT_PATTERNS: Array<{
     en: /^(\d+)\s+days ago$/,
     toZh: (match) => `${match[1]} 天前`,
   },
-  {
-    zh: /^(.+)\s+验证成功$/,
-    toEn: (match) => `${match[1]} validation succeeded`,
-    en: /^(.+)\s+validation succeeded$/,
-    toZh: (match) => `${match[1]} 验证成功`,
-  },
-  {
-    zh: /^(.+)\s+模型列表已刷新$/,
-    toEn: (match) => `${match[1]} model list refreshed`,
-    en: /^(.+)\s+model list refreshed$/,
-    toZh: (match) => `${match[1]} 模型列表已刷新`,
-  },
   // F4 告警规则：列表「条件 / 范围 / 状态」列、抽屉多选摘要与模拟评估值的动态文案。
   // 具体的「分组：X 等 N 项」须排在通用「X 等 N 项」之前。
   {
@@ -1198,7 +1310,7 @@ const ADMIN_TEXT_PATTERNS: Array<{
     zh: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|℃|ms|个|Mbps)?$/,
     toEn: (match) =>
       `${translateSegment(match[1], "en-US")} ${match[2]} ${match[3]}${translateRuleUnit(match[4])}`,
-    en: /^(.+?)\s+(>|<)\s+([0-9.]+)(%|°C|ms|Mbps)?$/,
+    en: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|°C|ms|Mbps)?$/,
     toZh: (match) =>
       `${translateSegment(match[1], "zh-CN")} ${match[2]} ${match[3]}${translateRuleUnitToZh(match[4])}`,
   },
@@ -1209,15 +1321,29 @@ const ADMIN_TEXT_PATTERNS: Array<{
     toZh: (match) => `全部节点 · 排除 ${match[1]} 台`,
   },
   {
+    zh: /^(\d+)\s+个节点\s+·\s+分组：(.+?)\s+等\s+(\d+)\s+项$/,
+    toEn: (match) =>
+      `${match[1]} nodes · Group: ${translateNameSegment(match[2], "en-US")} (${match[3]} total)`,
+    en: /^(\d+)\s+nodes\s+·\s+Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
+    toZh: (match) =>
+      `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")} 等 ${match[3]} 项`,
+  },
+  {
     zh: /^(\d+)\s+个节点\s+·\s+分组：(.+)$/,
     toEn: (match) => `${match[1]} nodes · Group: ${translateNameSegment(match[2], "en-US")}`,
     en: /^(\d+)\s+nodes\s+·\s+Group:\s+(.+)$/,
     toZh: (match) => `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")}`,
   },
   {
+    zh: /^(探测延迟|丢包率)（(.+)）$/,
+    toEn: (match) => `${translateSegment(match[1], "en-US")} (${match[2]})`,
+    en: /^(Probe latency|Packet loss) \((.+)\)$/,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")}（${match[2]}）`,
+  },
+  {
     zh: /^分组：(.+?)\s+等\s+(\d+)\s+项$/,
-    toEn: (match) => `Group: ${translateNameSegment(match[1], "en-US")} +${match[2]}`,
-    en: /^Group:\s+(.+?)\s+\+(\d+)$/,
+    toEn: (match) => `Group: ${translateNameSegment(match[1], "en-US")} (${match[2]} total)`,
+    en: /^Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
     toZh: (match) => `分组：${translateNameSegment(match[1], "zh-CN")} 等 ${match[2]} 项`,
   },
   {
@@ -1245,21 +1371,27 @@ const ADMIN_TEXT_PATTERNS: Array<{
     toZh: (match) => `${match[1]} 分钟`,
   },
   {
-    zh: /^(\d+)\s+个$/,
+    zh: /^(-?\d+)\s*个$/,
     toEn: (match) => `${match[1]} count`,
-    en: /^(\d+)\s+count$/,
+    en: /^(-?\d+)\s+count$/,
     toZh: (match) => `${match[1]} 个`,
   },
   {
-    zh: /^(\d+)\s+天$/,
-    toEn: (match) => `${match[1]} days`,
-    en: /^(\d+)\s+days$/,
+    zh: /^(-?\d+)\s+天$/,
+    toEn: (match) => `${match[1]} ${Math.abs(Number(match[1])) === 1 ? "day" : "days"}`,
+    en: /^(-?\d+)\s+days?$/,
     toZh: (match) => `${match[1]} 天`,
   },
   {
+    zh: /^(-?[0-9.]+)\s*℃$/,
+    toEn: (match) => `${match[1]}°C`,
+    en: /^(-?[0-9.]+)\s*°C$/,
+    toZh: (match) => `${match[1]}℃`,
+  },
+  {
     zh: /^(.+?)\s+等\s+(\d+)\s+项$/,
-    toEn: (match) => `${match[1]} and ${match[2]} items`,
-    en: /^(.+)\s+and\s+(\d+)\s+items$/,
+    toEn: (match) => `${match[1]} (${match[2]} total)`,
+    en: /^(.+?)\s+\((\d+)\s+total\)$/,
     toZh: (match) => `${match[1]} 等 ${match[2]} 项`,
   },
   {
@@ -1431,7 +1563,7 @@ const ADMIN_TEXT_PATTERNS: Array<{
   {
     zh: /^等\s+(\d+)\s+类原因$/,
     toEn: (match) => `${match[1]} more ${Number(match[1]) === 1 ? "category" : "categories"}`,
-    en: /^(\d+) more categories?$/,
+    en: /^(\d+) more (?:category|categories)$/,
     toZh: (match) => `等 ${match[1]} 类原因`,
   },
   {
@@ -1621,6 +1753,222 @@ const ADMIN_TEXT_PATTERNS: Array<{
     en: /^(\d+)h power-on$/,
     toZh: (match) => `通电 ${match[1]} 小时`,
   },
+  {
+    zh: /^(.+?)（未配置）$/,
+    toEn: (match) => `${translateSegment(match[1], "en-US")} (not configured)`,
+    en: /^(.+?)\s+\(not configured\)$/,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")}（未配置）`,
+  },
+  {
+    zh: /^(飞书|钉钉|企业微信|邮件)\s+·\s+(.+)$/,
+    toEn: (match) => `${translateSegment(match[1], "en-US")} · ${match[2]}`,
+    en: /^(Feishu|DingTalk|WeCom|Email)\s+·\s+(.+)$/,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")} · ${match[2]}`,
+  },
+  {
+    zh: /^请输入\s*(.+?)。$/,
+    toEn: (match) => `Enter ${translateSegment(match[1], "en-US")}.`,
+    en: /^Enter\s+(.+?)\.$/,
+    toZh: (match) => `请输入${translateSegment(match[1], "zh-CN")}。`,
+  },
+  // 后端动态错误模式（Turnstile / AI / 告警规则 / 通知渠道 / SSRF / 端点 / 更新）
+  {
+    zh: /^Turnstile 校验失败：(.+)$/,
+    toEn: (match) => `Turnstile verification failed: ${match[1]}`,
+    en: /^Turnstile verification failed:\s*(.+)$/,
+    toZh: (match) => `Turnstile 校验失败：${match[1]}`,
+  },
+  {
+    zh: /^Turnstile 校验未通过：(.+)$/,
+    toEn: (match) => `Turnstile verification rejected: ${match[1]}`,
+    en: /^Turnstile verification rejected:\s*(.+)$/,
+    toZh: (match) => `Turnstile 校验未通过：${match[1]}`,
+  },
+  {
+    zh: /^目标 (.+?) 是内网\/保留地址，已被安全策略拒绝。如果服务器使用 Clash\/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”$/,
+    toEn: (match) =>
+      `Target ${match[1]} is a private/reserved address and was blocked by security policy. If this server uses a fake-ip proxy or targets a self-hosted internal service, enable "Allow private network addresses" in this channel.`,
+    en: /^Target (.+?) is a private\/reserved address and was blocked by security policy\. If this server uses a fake-ip proxy or targets a self-hosted internal service, enable "Allow private network addresses" in this channel\.$/,
+    toZh: (match) =>
+      `目标 ${match[1]} 是内网/保留地址，已被安全策略拒绝。如果服务器使用 Clash/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”`,
+  },
+  {
+    zh: /^告警规则 ID 重复：(.+)$/,
+    toEn: (match) => `Duplicate alert rule ID: ${match[1]}`,
+    en: /^Duplicate alert rule ID:\s*(.+)$/,
+    toZh: (match) => `告警规则 ID 重复：${match[1]}`,
+  },
+  {
+    zh: /^告警规则「(.+?)」引用了不存在的通知渠道：(.+)$/,
+    toEn: (match) => `Alert rule "${match[1]}" references a non-existent channel: ${match[2]}`,
+    en: /^Alert rule "(.+?)" references a non-existent channel:\s*(.+)$/,
+    toZh: (match) => `告警规则「${match[1]}」引用了不存在的通知渠道：${match[2]}`,
+  },
+  {
+    zh: /^未知的告警指标：(.+)$/,
+    toEn: (match) => `Unknown alert metric: ${match[1]}`,
+    en: /^Unknown alert metric:\s*(.+)$/,
+    toZh: (match) => `未知的告警指标：${match[1]}`,
+  },
+  {
+    zh: /^告警比较符仅支持 > 或 <（(.+)）$/,
+    toEn: (match) => `Alert operator only supports > or < (${match[1]})`,
+    en: /^Alert operator only supports > or < \((.+)\)$/,
+    toZh: (match) => `告警比较符仅支持 > 或 <（${match[1]}）`,
+  },
+  {
+    zh: /^重复提醒仅支持 once 或 backoff（(.+)）$/,
+    toEn: (match) => `Repeat mode only supports once or backoff (${match[1]})`,
+    en: /^Repeat mode only supports once or backoff \((.+)\)$/,
+    toZh: (match) => `重复提醒仅支持 once 或 backoff（${match[1]}）`,
+  },
+  {
+    zh: /^规则范围仅支持 all 或 include（(.+)）$/,
+    toEn: (match) => `Rule scope mode only supports all or include (${match[1]})`,
+    en: /^Rule scope mode only supports all or include \((.+)\)$/,
+    toZh: (match) => `规则范围仅支持 all 或 include（${match[1]}）`,
+  },
+  {
+    zh: /^AI Prompt 过长，最多 (\d+) 字符$/,
+    toEn: (match) => `AI prompt is too long (max ${match[1]} characters)`,
+    en: /^AI prompt is too long \(max (\d+) characters\)$/,
+    toZh: (match) => `AI Prompt 过长，最多 ${match[1]} 字符`,
+  },
+  {
+    zh: /^通知渠道「(.+?)」配置无效:\s*(.+)$/,
+    toEn: (match) =>
+      `Notification channel "${match[1]}" has invalid configuration: ${translateSegment(match[2], "en-US")}`,
+    en: /^Notification channel "(.+?)" has invalid configuration:\s*(.+)$/,
+    toZh: (match) => `通知渠道「${match[1]}」配置无效: ${translateSegment(match[2], "zh-CN")}`,
+  },
+  {
+    zh: /^OpenAI 兼容服务商 (.+?):\s*(.+)$/,
+    toEn: (match) =>
+      `OpenAI-compatible provider ${translateSegment(match[1], "en-US")}: ${translateSegment(match[2], "en-US")}`,
+    en: /^OpenAI-compatible provider (.+?):\s*(.+)$/,
+    toZh: (match) =>
+      `OpenAI 兼容服务商 ${translateSegment(match[1], "zh-CN")}: ${translateSegment(match[2], "zh-CN")}`,
+  },
+  {
+    zh: /^(.+?) API Key 未配置$/,
+    toEn: (match) => `${translateSegment(match[1], "en-US")} API Key is not configured`,
+    en: /^(.+?) API Key is not configured$/,
+    toZh: (match) => `${translateSegment(match[1], "zh-CN")} API Key 未配置`,
+  },
+  {
+    zh: /^AI 请求失败:\s*(.+)$/,
+    toEn: (match) => `AI request failed: ${translateSegment(match[1], "en-US")}`,
+    en: /^AI request failed:\s*(.+)$/,
+    toZh: (match) => `AI 请求失败: ${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^AI 响应错误:\s*(.+)$/,
+    toEn: (match) => `AI response error: ${match[1]}`,
+    en: /^AI response error:\s*(.+)$/,
+    toZh: (match) => `AI 响应错误: ${match[1]}`,
+  },
+  {
+    zh: /^AI 响应解析失败:\s*(.+)$/,
+    toEn: (match) => `Failed to parse AI response: ${match[1]}`,
+    en: /^Failed to parse AI response:\s*(.+)$/,
+    toZh: (match) => `AI 响应解析失败: ${match[1]}`,
+  },
+  {
+    zh: /^读取 AI 响应失败:\s*(.+)$/,
+    toEn: (match) => `Failed to read AI response: ${match[1]}`,
+    en: /^Failed to read AI response:\s*(.+)$/,
+    toZh: (match) => `读取 AI 响应失败: ${match[1]}`,
+  },
+  {
+    zh: /^(alert_offline_sec|login_fail_window_sec|login_lock_sec) 超过上限 (\d+) 秒$/,
+    toEn: (match) => `${match[1]} exceeds the maximum limit of ${match[2]} seconds`,
+    en: /^(alert_offline_sec|login_fail_window_sec|login_lock_sec) exceeds the maximum limit of (\d+) seconds$/,
+    toZh: (match) => `${match[1]} 超过上限 ${match[2]} 秒`,
+  },
+  {
+    zh: /^测试节点数量不能超过 (\d+) 个$/,
+    toEn: (match) => `Number of probe targets cannot exceed ${match[1]}`,
+    en: /^Number of probe targets cannot exceed (\d+)$/,
+    toZh: (match) => `测试节点数量不能超过 ${match[1]} 个`,
+  },
+  {
+    zh: /^更新目标版本无效:\s*(.+)$/,
+    toEn: (match) => `Invalid target update version: ${match[1]}`,
+    en: /^Invalid target update version:\s*(.+)$/,
+    toZh: (match) => `更新目标版本无效: ${match[1]}`,
+  },
+  {
+    zh: /^不支持的通知渠道类型:\s*(.+)$/,
+    toEn: (match) => `Unsupported notification channel type: ${match[1]}`,
+    en: /^Unsupported notification channel type:\s*(.+)$/,
+    toZh: (match) => `不支持的通知渠道类型: ${match[1]}`,
+  },
+  {
+    zh: /^通知渠道类型\s+(.+?)\s+的发送暂未支持$/,
+    toEn: (match) => `Sending is not yet supported for notification channel type ${match[1]}`,
+    en: /^Sending is not yet supported for notification channel type\s+(.+)$/,
+    toZh: (match) => `通知渠道类型 ${match[1]} 的发送暂未支持`,
+  },
+  {
+    zh: /^告警发送失败:\s*(.+)$/,
+    toEn: (match) => `Failed to send alert: ${translateSegment(match[1], "en-US")}`,
+    en: /^Failed to send alert:\s*(.+)$/,
+    toZh: (match) => `告警发送失败: ${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^webhook 响应错误:\s*(.+)$/,
+    toEn: (match) => `Webhook response error: ${match[1]}`,
+    en: /^Webhook response error:\s*(.+)$/,
+    toZh: (match) => `webhook 响应错误: ${match[1]}`,
+  },
+  {
+    zh: /^邮件服务器连接失败:\s*(.+)$/,
+    toEn: (match) => `Failed to connect to SMTP server: ${translateSegment(match[1], "en-US")}`,
+    en: /^Failed to connect to SMTP server:\s*(.+)$/,
+    toZh: (match) => `邮件服务器连接失败: ${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^邮件认证失败:\s*(.+)$/,
+    toEn: (match) => `Email authentication failed: ${match[1]}`,
+    en: /^Email authentication failed:\s*(.+)$/,
+    toZh: (match) => `邮件认证失败: ${match[1]}`,
+  },
+  {
+    zh: /^telegram 发送失败:\s*(.+)$/,
+    toEn: (match) => `Failed to send Telegram message: ${translateSegment(match[1], "en-US")}`,
+    en: /^Failed to send Telegram message:\s*(.+)$/,
+    toZh: (match) => `telegram 发送失败: ${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^telegram API 地址无效:\s*(.+)$/,
+    toEn: (match) => `Invalid Telegram API endpoint: ${translateSegment(match[1], "en-US")}`,
+    en: /^Invalid Telegram API endpoint:\s*(.+)$/,
+    toZh: (match) => `telegram API 地址无效: ${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^(\S+) 不能使用协议相对 URL$/,
+    toEn: (match) => `${match[1]} cannot use a protocol-relative URL`,
+    en: /^(\S+) cannot use a protocol-relative URL$/,
+    toZh: (match) => `${match[1]} 不能使用协议相对 URL`,
+  },
+  {
+    zh: /^(\S+) 需为 http\/https 或相对路径$/,
+    toEn: (match) => `${match[1]} must be an http/https URL or a relative path`,
+    en: /^(\S+) must be an http\/https URL or a relative path$/,
+    toZh: (match) => `${match[1]} 需为 http/https 或相对路径`,
+  },
+  {
+    zh: /^(\S+) 不能包含路径穿越$/,
+    toEn: (match) => `${match[1]} cannot contain path traversal`,
+    en: /^(\S+) cannot contain path traversal$/,
+    toZh: (match) => `${match[1]} 不能包含路径穿越`,
+  },
+  {
+    zh: /^(\S+) 无效$/,
+    toEn: (match) => `Invalid ${match[1]}`,
+    en: /^Invalid (\S+)$/,
+    toZh: (match) => `${match[1]} 无效`,
+  },
 ];
 
 export function normalizeAdminLocale(value?: string | null): AdminLocale {
@@ -1673,13 +2021,15 @@ function translateSegment(segment: string, locale: AdminLocale) {
   return segment;
 }
 
-// F4 规则条件单位：℃ → °C，「个」在英文中省略；% / ms / Mbps 保持原样。
+// F4 规则条件单位：℃ → °C，「个」在英文中省略，Mbps 保留前导空格；% / ms 保持原样。
 function translateRuleUnit(unit: string | undefined) {
   switch (unit) {
     case "℃":
       return "°C";
     case "个":
       return "";
+    case "Mbps":
+      return " Mbps";
     default:
       return unit || "";
   }
@@ -1689,13 +2039,26 @@ function translateRuleUnitToZh(unit: string | undefined) {
   switch (unit) {
     case "°C":
       return "℃";
+    case "Mbps":
+      return " Mbps";
     default:
       return unit || "";
   }
 }
 
-// 分组/标签名等用户自定义名称不参与翻译；仅组件内置兑底文案（未命名分组/标签、第 N 个分组）允许翻译。
-const ADMIN_NAME_FALLBACK_PATTERNS = [/^未命名分组$/, /^未命名标签$/, /^第\s+\d+\s+个分组$/];
+// 分组/标签名等用户自定义名称不参与翻译；仅组件内置兜底文案允许翻译。
+const ADMIN_NAME_FALLBACK_PATTERNS = [
+  /^未命名分组$/,
+  /^未命名标签$/,
+  /^未命名规则$/,
+  /^节点离线$/,
+  /^第\s+\d+\s+个分组$/,
+  /^Unnamed group$/,
+  /^Unnamed tag$/,
+  /^Unnamed rule$/,
+  /^Node offline$/,
+  /^group \d+$/,
+];
 
 function translateNameSegment(segment: string, locale: AdminLocale) {
   return ADMIN_NAME_FALLBACK_PATTERNS.some((pattern) => pattern.test(segment))

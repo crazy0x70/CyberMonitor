@@ -11,10 +11,8 @@ import { AdminKVField } from "@/components/admin-kv-field";
 import { AdminMetricStrip } from "@/components/admin-metric-strip";
 import { AlertRuleDrawer } from "@/components/alert-rule-drawer";
 import {
-  Check,
   ChevronRight,
   ChevronsUpDown,
-  Copy,
   FolderTree,
   Loader2,
   Plus,
@@ -44,6 +42,7 @@ import { useAsyncAction, useDirtyNotification } from "@/lib/admin-hooks";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -155,32 +154,6 @@ const agentInstallLinuxId = "server-management-agent-install-linux";
 
 const agentInstallWindowsId = "server-management-agent-install-windows";
 
-// 已有节点时「Agent 快速接入」默认折叠为一行，展开状态记在 localStorage（按
-// 用户偏好保留）。localStorage 不可用（隐私模式等）时退化为本次会话的内存状态。
-const agentInstallExpandedKey = "cm_admin_agent_install_expanded";
-
-function readAgentInstallExpanded(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-  try {
-    return window.localStorage.getItem(agentInstallExpandedKey) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeAgentInstallExpanded(expanded: boolean) {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    window.localStorage.setItem(agentInstallExpandedKey, expanded ? "1" : "0");
-  } catch {
-    // 写入失败只影响下次打开的默认展开态，不影响本次操作。
-  }
-}
-
 type RenewPlan = "none" | "month" | "quarter" | "half" | "year";
 
 type DiskCheckIntervalOption = "86400" | "604800" | "2592000";
@@ -192,13 +165,13 @@ const DISK_CHECK_INTERVAL_LABELS: Record<DiskCheckIntervalOption, string> = {
 };
 
 function normalizeDiskCheckIntervalInput(sec?: number): DiskCheckIntervalOption {
-  if (sec === 604800) {
-    return "604800";
+  if (sec === 86400) {
+    return "86400";
   }
   if (sec === 2592000) {
     return "2592000";
   }
-  return "86400";
+  return "604800";
 }
 
 // A-01 步骤 3：「续费周期」下拉的中文标签（与 RenewPlan 一一对应，不增删选项）。
@@ -458,7 +431,7 @@ function buildFormState(node: NodeView, catalog: TestCatalogItem[]): FormState {
     trafficLimitValue: trafficBytesToUnitInput(Number(node.traffic_limit_bytes || 0)).value,
     trafficLimitUnit: trafficBytesToUnitInput(Number(node.traffic_limit_bytes || 0)).unit,
     trafficLimitType: normalizeTrafficLimitTypeInput(node.traffic_limit_type),
-    trafficResetDay: resetDay >= 1 && resetDay <= 28 ? String(resetDay) : "1",
+    trafficResetDay: resetDay >= 1 && resetDay <= 31 ? String(resetDay) : "1",
   };
 }
 
@@ -545,7 +518,7 @@ function buildPayload(
     region,
     traffic_limit_bytes: trafficLimitBytes,
     traffic_limit_type: form.trafficLimitType,
-    traffic_reset_day: trafficResetDay >= 1 && trafficResetDay <= 28 ? trafficResetDay : 1,
+    traffic_reset_day: trafficResetDay >= 1 && trafficResetDay <= 31 ? trafficResetDay : 1,
   };
 
   // 探测项目录未加载（settings 请求失败）时不得下发 test_selections：
@@ -870,7 +843,9 @@ function mergeNodeRuleDrafts(
   current: AlertRuleDraft[],
   latest: AlertRule[],
 ): { rules: AlertRule[]; modifiedButMissing: string[] } {
-  const baselineById = new Map(baseline.map((rule) => [rule.id || "", rule]));
+  const baselineById = new Map(
+    baseline.map((rule) => [rule.id || "", buildRulePayload(makeRuleDraft(rule))]),
+  );
   const currentPayloads = current.map(buildRulePayload);
   const currentById = new Map(currentPayloads.map((rule) => [rule.id || "", rule]));
   const displayName = (rule: AlertRule) =>
@@ -890,7 +865,14 @@ function mergeNodeRuleDrafts(
     }
     const baselineRule = baselineById.get(id);
     const changed = !baselineRule || JSON.stringify(baselineRule) !== JSON.stringify(draft);
-    if (changed && rulePayloadSameExceptExclude(rule, draft)) {
+    if (!changed) {
+      rules.push(rule);
+      continue;
+    }
+    if (
+      (baselineRule && rulePayloadSameExceptExclude(baselineRule, draft)) ||
+      rulePayloadSameExceptExclude(rule, draft)
+    ) {
       // 仅改 exclude：保留最新规则的其他字段，只替换 scope.exclude。
       rules.push({
         ...rule,
@@ -918,9 +900,9 @@ function mergeNodeRuleDrafts(
   return { rules, modifiedButMissing };
 }
 
-// 字节 → 十进制可读文本（与流量配额 1000 进制一致）。
+// 字节 → 十进制可读文本（与流量配额 1000 进制一致，B→EB，含四舍五入进位）。
 function formatDecimalBytes(bytes: number | null | undefined): string {
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
   let value = Number(bytes || 0);
   if (!Number.isFinite(value) || value < 0) {
     value = 0;
@@ -930,7 +912,13 @@ function formatDecimalBytes(bytes: number | null | undefined): string {
     value /= 1000;
     index += 1;
   }
-  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[index]}`;
+  let decimals = value >= 100 ? 0 : 1;
+  if (Number(value.toFixed(decimals)) >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index += 1;
+    decimals = value >= 100 ? 0 : 1;
+  }
+  return `${value.toFixed(decimals)} ${units[index]}`;
 }
 
 function formatLastSeenRelative(timestamp?: number): { label: string; full: string } {
@@ -992,14 +980,11 @@ export default function ServerManagement({
   const [updatingAgent, setUpdatingAgent] = useState(false);
   const [sourceConflict, setSourceConflict] = useState(false);
   const [installPlatform, setInstallPlatform] = useState<"unix" | "windows">("unix");
-  // 已有节点时接入区默认折叠成一行（接入 51 个节点后，完整安装命令区块会把节点
-  // 列表推到首屏以下）；节点数为 0 时（首次使用的主路径）始终完整展开。
-  const [agentInstallExpanded, setAgentInstallExpanded] = useState(readAgentInstallExpanded);
   // A-01 步骤 3（D-08）：节点抽屉的规则草稿（完整列表，AlertRuleDraft 形态）与
   // 打开抽屉时的基线（settings.alert_rules 的原始存储形态）。抽屉内的全部规则
   // 操作只改草稿，随「保存配置」一次提交；「取消」放弃。
   const [nodeRules, setNodeRules] = useState<AlertRuleDraft[] | null>(null);
-  const nodeRulesBaselineRef = useRef<AlertRule[] | null>(null);
+  const [nodeRulesBaseline, setNodeRulesBaseline] = useState<AlertRule[] | null>(null);
   // 共享规则抽屉的当前编辑对象（新增时为预设草稿）。
   const [nodeRuleForm, setNodeRuleForm] = useState<AlertRuleDraft | null>(null);
   const formInitializationKeyRef = useRef("");
@@ -1201,14 +1186,6 @@ export default function ServerManagement({
   );
   const installReady = Boolean(linuxInstallCommand && windowsInstallCommand);
   const activeInstallCommand = installPlatform === "windows" ? windowsInstallCommand : linuxInstallCommand;
-  const hasNodes = nodes.length > 0;
-  // 折叠态不隐藏问题：地址缺失或仅本机可达时，把结论压缩成一行提示。
-  const installCollapsedNotice = !installReady
-    ? "对接地址未配置"
-    : isLoopbackAgentHost(agentEndpoint)
-      ? "当前对接地址仅本机可访问"
-      : "";
-  const showAgentInstallBody = !hasNodes || agentInstallExpanded;
 
   const editingNode = useMemo(
     () => nodeLookup.get(editingNodeId) || null,
@@ -1222,10 +1199,10 @@ export default function ServerManagement({
     [nodeRules],
   );
   const nodeRulesBaselineSignature = useMemo(() => {
-    const baseline = nodeRulesBaselineRef.current;
-    return baseline ? JSON.stringify(baseline.map((rule) => JSON.stringify(buildRulePayload(makeRuleDraft(rule))))) : "";
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [formInitializationKeyRef.current]);
+    return nodeRulesBaseline
+      ? JSON.stringify(nodeRulesBaseline.map((rule) => JSON.stringify(buildRulePayload(makeRuleDraft(rule)))))
+      : "";
+  }, [nodeRulesBaseline]);
   const nodeRulesDirty = Boolean(nodeRules && nodeRulesSignature !== nodeRulesBaselineSignature);
   const isEditingDraftDirty = Boolean(
     (form && formBaselineSignatureRef.current && currentFormSignature !== formBaselineSignatureRef.current) ||
@@ -1253,7 +1230,7 @@ export default function ServerManagement({
       setSourceConflict(false);
       setNodeRules(null);
       setNodeRuleForm(null);
-      nodeRulesBaselineRef.current = null;
+      setNodeRulesBaseline(null);
       formInitializationKeyRef.current = "";
       formBaselineSignatureRef.current = "";
       formSourceSignatureRef.current = "";
@@ -1272,7 +1249,7 @@ export default function ServerManagement({
       // A-01 步骤 3（D-08）：规则草稿以打开抽屉时的服务端规则为基线。
       setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
       setNodeRuleForm(null);
-      nodeRulesBaselineRef.current = settings?.alert_rules ?? [];
+      setNodeRulesBaseline(settings?.alert_rules ?? []);
       formInitializationKeyRef.current = nextKey;
       formBaselineSignatureRef.current = nextDraftSignature;
       formSourceSignatureRef.current = nextSourceSignature;
@@ -1286,7 +1263,7 @@ export default function ServerManagement({
         formBaselineSignatureRef.current = nextDraftSignature;
         formSourceSignatureRef.current = nextSourceSignature;
         setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
-        nodeRulesBaselineRef.current = settings?.alert_rules ?? [];
+        setNodeRulesBaseline(settings?.alert_rules ?? []);
         setSourceConflict(false);
         return;
       }
@@ -1297,7 +1274,7 @@ export default function ServerManagement({
     }
     setForm(nextForm);
     setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
-    nodeRulesBaselineRef.current = settings?.alert_rules ?? [];
+    setNodeRulesBaseline(settings?.alert_rules ?? []);
     setSourceConflict(false);
     formBaselineSignatureRef.current = nextDraftSignature;
     formSourceSignatureRef.current = nextSourceSignature;
@@ -1548,13 +1525,21 @@ export default function ServerManagement({
     if (!itemId) {
       return;
     }
-    patchForm((current) => ({
-      ...current,
-      testSelections: {
-        ...current.testSelections,
-        [itemId]: value,
-      },
-    }));
+    const originallyManual = Boolean(
+      editingNode?.test_selections?.some((selection) => selection?.test_id === itemId),
+    );
+    patchForm((current) => {
+      const nextSelections = { ...current.testSelections };
+      if (scopedTestIdSet.has(itemId) && value.trim() === "" && !originallyManual) {
+        delete nextSelections[itemId];
+      } else {
+        nextSelections[itemId] = value;
+      }
+      return {
+        ...current,
+        testSelections: nextSelections,
+      };
+    });
   };
 
   // A-01 步骤 3（D-08）：「保存配置」一次提交——规则草稿有变化时先取最新
@@ -1583,7 +1568,7 @@ export default function ServerManagement({
       setSaving(true);
       try {
         if (rulesDirty) {
-          const baseline = nodeRulesBaselineRef.current ?? [];
+          const baseline = nodeRulesBaseline ?? [];
           const latest = await runAction({
             action: () => fetchSettings(),
             fallbackError: "保存告警规则失败",
@@ -1608,10 +1593,15 @@ export default function ServerManagement({
           if (!saved) {
             return;
           }
-          // 告警规则已成功提交，立即推进本地规则基线，避免后续节点设置保存失败导致基线陈旧。
+          // 告警规则已成功提交，立即推进本地规则基线与来源签名，避免后续节点设置保存失败导致基线陈旧或误判冲突。
           const committedRules = saved.alert_rules ?? merged;
-          nodeRulesBaselineRef.current = committedRules;
+          setNodeRulesBaseline(committedRules);
           setNodeRules(committedRules.map(makeRuleDraft));
+          formSourceSignatureRef.current = formSourceSignature(
+            buildFormState(editingNode, testCatalog),
+            testCatalogSignature,
+            JSON.stringify(committedRules),
+          );
         }
         let profileSaved = false;
         await runAction({
@@ -1943,41 +1933,11 @@ export default function ServerManagement({
 
       <AdminMetricStrip ariaLabel="节点统计" items={metricItems} />
 
-      {/* 快速接入在节点列表之上（用户第 17 轮：新建节点时第一眼要能复制命令）。
-          已有节点时默认折叠成一行：节点多了之后完整安装命令区块会把节点列表推到
-          首屏以下；节点数为 0（首次使用的主路径）始终完整展开。 */}
+      {/* 快速接入在节点列表之上：始终直接展示安装命令，点击命令块即可复制。 */}
       <AdminPanel
         title="Agent 快速接入"
         actions={
-          hasNodes ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8"
-              aria-expanded={agentInstallExpanded}
-              onClick={() => {
-                const next = !agentInstallExpanded;
-                setAgentInstallExpanded(next);
-                writeAgentInstallExpanded(next);
-              }}
-            >
-              {agentInstallExpanded ? "收起" : "接入新节点"}
-            </Button>
-          ) : null
-        }
-      >
-        {!showAgentInstallBody ? (
-          installCollapsedNotice ? (
-            <p className="text-[13px] leading-relaxed text-[var(--label-2)]">
-              {installCollapsedNotice}
-            </p>
-          ) : null
-        ) : installReady ? (
-          <div className="space-y-4">
-            {/* 地址已配置时不再单独展示：命令内已内嵌，重复行只增加噪音（用户第 18 轮）。 */}
-            {/* 平台切换：与首页时间范围同款分段控件，两项等宽 */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          installReady ? (
             <div role="group" aria-label="安装平台" className={cn(adminSegmentedTrackClass, "w-fit")}>
               <Button
                 type="button"
@@ -2010,17 +1970,11 @@ export default function ServerManagement({
                 Windows
               </Button>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8 gap-1.5"
-              onClick={() => copyInstallCommand(activeInstallCommand)}
-            >
-              <Copy aria-hidden="true" className="h-3.5 w-3.5" />
-              复制命令
-            </Button>
-            </div>
+          ) : null
+        }
+      >
+        {installReady ? (
+          <div className="space-y-3">
             {usingSuggestedEndpoint ? (
               // 推断值只用于展示与生成命令：说清实际用了哪个地址，并给出改写入口。
               <p className="text-[13px] leading-relaxed text-[var(--label-2)]">
@@ -2201,6 +2155,7 @@ export default function ServerManagement({
         {editingNode && form ? (
           <>
             {(() => {
+              const isNodeOnline = editingNode.status === "online";
               const lastSeen = formatLastSeenRelative(editingNode.last_seen);
               const detectedVirt = editingNode.stats.virtualization?.trim() || "";
               const osParts = [
@@ -2211,7 +2166,8 @@ export default function ServerManagement({
               const cpu = editingNode.stats.cpu;
               const cpuModel = cpu?.model?.trim() || "";
               const cpuCores = Number(cpu?.cores || 0);
-              const cpuUsage = Number.isFinite(cpu?.usage_percent) ? cpu.usage_percent : null;
+              const cpuUsage =
+                isNodeOnline && Number.isFinite(cpu?.usage_percent) ? cpu.usage_percent : null;
               const mem = editingNode.stats.memory;
               const memTotal = Number(mem?.total || 0);
               const memUsed = Number(mem?.used || 0);
@@ -2321,10 +2277,31 @@ export default function ServerManagement({
                       {diskDetails.length > 0 ? (
                         <div className="space-y-1.5">
                           {diskDetails.map((disk, index) => {
-                            const title = disk.model?.trim() || disk.name || `Disk ${index + 1}`;
+                            const diskName = disk.name?.trim() || "";
+                            const diskModel = disk.model?.trim() || "";
+                            const primaryLabel = diskName || diskModel || `Disk ${index + 1}`;
+                            const secondaryLabel =
+                              diskName && diskModel && diskModel !== diskName ? diskModel : "";
                             const diskType = disk.type?.trim() || "";
+                            const isSystemDisk = disk.system === true;
                             const diskTotal = Number(disk.total || 0);
                             const diskUsed = Number(disk.used || 0);
+                            const diskFree = Number(disk.free || 0);
+                            const diskUsedPercent = Number(disk.used_percent || 0);
+                            const hasDiskTotal = Number.isFinite(diskTotal) && diskTotal > 0;
+                            const hasDiskUsed = Number.isFinite(diskUsed) && diskUsed > 0;
+                            const hasDiskFree = Number.isFinite(diskFree) && diskFree > 0;
+                            const hasDiskPercent =
+                              Number.isFinite(diskUsedPercent) && diskUsedPercent > 0;
+                            const hasDiskUsage =
+                              hasDiskUsed || hasDiskPercent || (hasDiskTotal && hasDiskFree);
+                            const diskCapacityText = hasDiskTotal
+                              ? hasDiskUsage
+                                ? `${formatBinaryBytes(hasDiskUsed ? diskUsed : 0)} / ${formatBinaryBytes(diskTotal)}`
+                                : formatBinaryBytes(diskTotal)
+                              : hasDiskUsed
+                                ? formatBinaryBytes(diskUsed)
+                                : "";
                             const powerOnHours =
                               typeof disk.power_on_hours === "number" && disk.power_on_hours > 0
                                 ? Math.round(disk.power_on_hours)
@@ -2334,10 +2311,23 @@ export default function ServerManagement({
                                 key={`${disk.name || "disk"}-${index}`}
                                 className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
                               >
-                                <span className="flex min-w-0 items-center gap-1.5 text-[var(--label-1)]">
-                                  <span className="truncate font-medium" data-admin-i18n-skip="" title={title}>
-                                    {title}
+                                <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[var(--label-1)]">
+                                  <span
+                                    className="truncate font-medium"
+                                    data-admin-i18n-skip=""
+                                    title={primaryLabel}
+                                  >
+                                    {primaryLabel}
                                   </span>
+                                  {secondaryLabel ? (
+                                    <span
+                                      className="truncate text-[var(--label-3)]"
+                                      data-admin-i18n-skip=""
+                                      title={secondaryLabel}
+                                    >
+                                      {secondaryLabel}
+                                    </span>
+                                  ) : null}
                                   {diskType ? (
                                     <span
                                       className="shrink-0 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--label-2)]"
@@ -2346,12 +2336,15 @@ export default function ServerManagement({
                                       {diskType}
                                     </span>
                                   ) : null}
+                                  {isSystemDisk ? (
+                                    <span className="shrink-0 rounded bg-[var(--accent-tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                                      系统盘
+                                    </span>
+                                  ) : null}
                                 </span>
                                 <span className="ml-auto flex shrink-0 items-center gap-2 text-[var(--label-2)]">
-                                  {diskTotal > 0 ? (
-                                    <span className="data-text">
-                                      {`${formatBinaryBytes(diskUsed)} / ${formatBinaryBytes(diskTotal)}`}
-                                    </span>
+                                  {diskCapacityText ? (
+                                    <span className="data-text">{diskCapacityText}</span>
                                   ) : null}
                                   {powerOnHours !== null ? (
                                     <span className="tabular-nums text-[var(--label-3)]">
@@ -2378,11 +2371,25 @@ export default function ServerManagement({
                             const gpuName = gpu.name?.trim() || `GPU #${gpu.index}`;
                             const vramTotal = Number(gpu.memory_total || 0);
                             const vramUsed = Number(gpu.memory_used || 0);
-                            const util = Number.isFinite(gpu.utilization_percent)
-                              ? `${gpu.utilization_percent.toFixed(0)}%`
-                              : "";
+                            const hasVramTotal = Number.isFinite(vramTotal) && vramTotal > 0;
+                            const hasVramUsed = Number.isFinite(vramUsed) && vramUsed > 0;
+                            const sharedTotal = Number(gpu.shared_memory_total || 0);
+                            const sharedUsed = Number(gpu.shared_memory_used || 0);
+                            const hasSharedTotal = Number.isFinite(sharedTotal) && sharedTotal > 0;
+                            const hasSharedUsed = Number.isFinite(sharedUsed) && sharedUsed > 0;
+                            const gpuMemText = hasVramTotal
+                              ? `${formatBinaryBytes(hasVramUsed ? vramUsed : 0)} / ${formatBinaryBytes(vramTotal)}`
+                              : hasSharedTotal
+                                ? `${formatBinaryBytes(hasSharedUsed ? sharedUsed : 0)} / ${formatBinaryBytes(sharedTotal)}`
+                                : hasVramUsed
+                                  ? formatBinaryBytes(vramUsed)
+                                  : "";
+                            const util =
+                              isNodeOnline && Number.isFinite(gpu.utilization_percent)
+                                ? `${gpu.utilization_percent.toFixed(0)}%`
+                                : "";
                             const temp =
-                              typeof gpu.temperature_c === "number" && gpu.temperature_c > 0
+                              isNodeOnline && typeof gpu.temperature_c === "number" && gpu.temperature_c > 0
                                 ? `${Math.round(gpu.temperature_c)}°C`
                                 : "";
                             return (
@@ -2399,11 +2406,7 @@ export default function ServerManagement({
                                 </span>
                                 <span className="data-text ml-auto flex shrink-0 flex-wrap items-center gap-2 text-[var(--label-2)]">
                                   {util ? <span>{util}</span> : null}
-                                  {vramTotal > 0 ? (
-                                    <span>
-                                      {`${formatBinaryBytes(vramUsed)} / ${formatBinaryBytes(vramTotal)}`}
-                                    </span>
-                                  ) : null}
+                                  {gpuMemText ? <span>{gpuMemText}</span> : null}
                                   {temp ? (
                                     <span className="text-[var(--label-3)]">{temp}</span>
                                   ) : null}
@@ -2532,7 +2535,7 @@ export default function ServerManagement({
                     placeholder={
                       editingNode.stats?.virtualization?.trim()
                         ? `留空默认使用自动检测（${editingNode.stats.virtualization.trim()}），填 none 隐藏`
-                        : "留空自动检测（如 KVM / Xen / LXC；物理机自动隐藏）"
+                        : "留空自动检测（如 KVM / Hyper-V / VMware / LXC；物理机自动隐藏）"
                     }
                   />
                 </AdminKVField>
@@ -2925,9 +2928,10 @@ export default function ServerManagement({
                     {limitBytes > 0 ? (
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--meter-track)]">
                         <div
-                          className="h-full rounded-full transition-[width] duration-300"
+                          className="h-full w-full origin-left rounded-full [transition:transform_var(--dur-3)_var(--ease-out)]"
                           style={{
-                            width: `${ratioPct}%`,
+                            transform: `scaleX(${ratioPct / 100})`,
+                            opacity: ratioPct <= 0 ? 0 : 1,
                             background:
                               ratioPct >= 90
                                 ? "var(--meter-hot)"
@@ -3031,7 +3035,7 @@ export default function ServerManagement({
                         <SelectValue>{`每月 ${form.trafficResetDay} 日`}</SelectValue>
                       </SelectTrigger>
                       <SelectContent className={adminSelectContentClass}>
-                        {Array.from({ length: 28 }, (_, index) => index + 1).map((day) => (
+                        {Array.from({ length: 31 }, (_, index) => index + 1).map((day) => (
                           <SelectItem key={day} value={String(day)}>
                             {`每月 ${day} 日`}
                           </SelectItem>
@@ -3091,35 +3095,34 @@ export default function ServerManagement({
                             key={item.group}
                             className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 dark:border-neutral-800 dark:bg-[var(--surface-2)]"
                           >
-                            <button
-                              type="button"
-                              className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-sm font-medium transition-colors ${
-                                groupSelected
-                                  ? "bg-primary text-primary-foreground"
-                                  : "text-slate-700 hover:bg-white dark:text-neutral-200 dark:hover:bg-[var(--surface-3)]"
-                              }`}
+                            <DropdownMenuCheckboxItem
+                              checked={groupSelected}
+                              closeOnClick={false}
                               disabled={editorInputDisabled}
-                              onClick={() => handleToggleGroupSelection(item.group)}
+                              className={cn(
+                                "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pl-2 pr-8 text-left text-sm font-medium transition-colors",
+                                groupSelected
+                                  ? "bg-primary text-primary-foreground focus:bg-primary focus:text-primary-foreground"
+                                  : "text-slate-700 dark:text-neutral-200",
+                              )}
+                              onCheckedChange={() => handleToggleGroupSelection(item.group)}
                             >
                               <span className="flex items-center gap-2">
                                 <FolderTree className="h-4 w-4" />
                                 <span>{item.group}</span>
                               </span>
-                              <span className="flex items-center gap-2">
-                                {tagSelectedCount > 0 ? (
-                                  <span
-                                    className={`rounded-full px-2 py-1 text-[11px] data-text ${
-                                      groupSelected
-                                        ? "bg-primary-foreground/15 text-primary-foreground"
-                                        : "bg-slate-200 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
-                                    }`}
-                                  >
-                                    {`${tagSelectedCount} 个标签`}
-                                  </span>
-                                ) : null}
-                                {groupSelected ? <Check className="h-4 w-4" /> : null}
-                              </span>
-                            </button>
+                              {tagSelectedCount > 0 ? (
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[11px] data-text ${
+                                    groupSelected
+                                      ? "bg-primary-foreground/15 text-primary-foreground"
+                                      : "bg-slate-200 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
+                                  }`}
+                                >
+                                  {`${tagSelectedCount} 个标签`}
+                                </span>
+                              ) : null}
+                            </DropdownMenuCheckboxItem>
                             {item.tags.length > 0 ? (
                               <div className="ml-4 mt-2 space-y-1 border-l border-slate-200 pl-2 dark:border-neutral-800">
                                 {item.tags.map((tag) => {
@@ -3127,20 +3130,21 @@ export default function ServerManagement({
                                   const tagSelected =
                                     currentSelection?.selectedTags.has(tag) || false;
                                   return (
-                                    <button
+                                    <DropdownMenuCheckboxItem
                                       key={value}
-                                      type="button"
-                                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors ${
-                                        tagSelected
-                                          ? "bg-primary text-primary-foreground"
-                                          : "text-slate-600 hover:bg-white dark:text-neutral-300 dark:hover:bg-[var(--surface-3)]"
-                                      }`}
+                                      checked={tagSelected}
+                                      closeOnClick={false}
                                       disabled={editorInputDisabled}
-                                      onClick={() => handleToggleGroupSelection(value)}
+                                      className={cn(
+                                        "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pl-2 pr-8 text-left text-sm transition-colors",
+                                        tagSelected
+                                          ? "bg-primary text-primary-foreground focus:bg-primary focus:text-primary-foreground"
+                                          : "text-slate-600 dark:text-neutral-300",
+                                      )}
+                                      onCheckedChange={() => handleToggleGroupSelection(value)}
                                     >
                                       <span className="truncate">{tag}</span>
-                                      {tagSelected ? <Check className="h-4 w-4" /> : null}
-                                    </button>
+                                    </DropdownMenuCheckboxItem>
                                   );
                                 })}
                               </div>

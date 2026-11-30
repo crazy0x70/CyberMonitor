@@ -48,7 +48,7 @@ func newBarkNotifier(ch NotifyChannel) (Notifier, error) {
 	if serverURL == "" {
 		serverURL = defaultBarkServerURL
 	}
-	if err := notifyValidateChannelURL(ch, serverURL); err != nil {
+	if err := validateNotifyBaseURL(serverURL, notifyChannelAllowsPrivate(ch)); err != nil {
 		return nil, err
 	}
 	group := strings.TrimSpace(ch.Config["group"])

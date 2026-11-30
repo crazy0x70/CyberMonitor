@@ -21,11 +21,11 @@
     U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
-/* S6（0.1.1 裁定）：健康度色温 —— 把 --canvas-tint-b 注册为可过渡的自定义属性，
-   data-health 切换时才有 --dur-5 的颜色过渡；不支持 @property 的浏览器退化为直接切换 */
+/* S6（0.1.1 裁定）：健康度色温 —— 把 --canvas-tint-b 注册为非继承可过渡属性并限定于
+   body::before，避免挂在 html 上继承导致每帧整树样式重算；不支持 @property 时退化为直接切换 */
 @property --canvas-tint-b {
   syntax: "<color>";
-  inherits: true;
+  inherits: false;
   initial-value: rgba(255, 170, 200, 0.07);
 }
 
@@ -37,7 +37,6 @@
   /* 4.1 颜色 · 浅色：白釉 */
   --canvas: #f4f5f8;
   --canvas-tint-a: rgba(120, 150, 255, 0.10);
-  --canvas-tint-b: rgba(255, 170, 200, 0.07);
   --canvas-tint-c: rgba(120, 220, 200, 0.07);
 
   --surface-solid: #ffffff;
@@ -215,7 +214,6 @@ html[data-theme="dark"] {
   --canvas: #0c0d10;
   /* P-12（第 4 轮）：透明度 .16 → .22，深色下能看出色团层次 */
   --canvas-tint-a: rgba(70, 110, 255, 0.22);
-  --canvas-tint-b: rgba(190, 90, 255, 0.08);
   --canvas-tint-c: rgba(40, 200, 170, 0.07);
 
   --surface-solid: #16171b;
@@ -293,12 +291,6 @@ html[data-theme="dark"] {
   --menu-bg: var(--mat-popover-bg);
 }
 
-/* S6（0.1.1 裁定）：存在离线（data-health="degraded"，由 monitor.js updateStats 写入）时
-   画布 B 色团切为淡琥珀。放在深色主题块之后，浅 / 深色同值 */
-html[data-health="degraded"] {
-  --canvas-tint-b: rgba(255, 180, 80, 0.08);
-}
-
 * {
   box-sizing: border-box;
 }
@@ -359,8 +351,6 @@ body {
 html {
   background-color: var(--bg-1);
   scrollbar-gutter: stable;
-  /* S6：--canvas-tint-b 随健康度切换时的颜色过渡（--dur-5） */
-  transition: --canvas-tint-b var(--dur-5) linear;
 }
 
 /* P-01：body 自身不铺底色（--canvas 由 html 承载），
@@ -370,17 +360,30 @@ body {
   isolation: isolate;
 }
 
-/* 静态克制画布：移除无限漂移动画与 SVG feTurbulence 滤镜，常驻标签页零持续 GPU 占用 */
+/* 静态克制画布：移除无限漂移动画与 SVG feTurbulence 滤镜，常驻标签页零持续 GPU 占用；
+   S6：--canvas-tint-b（inherits: false）仅挂在叶伪元素上过渡，零后代样式重算 */
 body::before {
   content: "";
   position: fixed;
   inset: 0;
   z-index: -1;
   pointer-events: none;
+  --canvas-tint-b: rgba(255, 170, 200, 0.07);
   background:
     radial-gradient(56vmax 48vmax at 12% -6%, var(--canvas-tint-a), transparent 68%),
     radial-gradient(52vmax 46vmax at 90% 4%, var(--canvas-tint-b), transparent 68%),
     var(--canvas);
+  transition: --canvas-tint-b var(--dur-5) linear;
+}
+
+html[data-theme="dark"] body::before {
+  --canvas-tint-b: rgba(190, 90, 255, 0.08);
+}
+
+/* S6（0.1.1 裁定）：存在离线（data-health="degraded"，由 monitor.js updateStats 写入）时
+   画布 B 色团切为淡琥珀。置于深色规则之后，浅 / 深色同值 */
+html[data-health="degraded"] body::before {
+  --canvas-tint-b: rgba(255, 180, 80, 0.08);
 }
 
 /* 自定义站点背景图：拆到 fixed 伪元素（避免 iOS background-attachment: fixed 抖动）
@@ -743,9 +746,33 @@ svg text {
   color: inherit;
   appearance: none;
   cursor: pointer;
-  /* 当前筛选项不显示选中色（三张卡与「服务器总数」视觉一致），状态只写在 aria-pressed 里；
-     同时抑制移动端点按时的系统蓝色点击高亮，避免被误读成选中色 */
+  /* 抑制移动端点按时的系统蓝色点击高亮，活跃筛选状态通过下方 aria-pressed 规则明确表达 */
   -webkit-tap-highlight-color: transparent;
+}
+
+.stat-filter-button[aria-pressed="true"]:not([data-filter="all"]) {
+  border-color: var(--accent-border);
+  background: var(--surface-solid);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 0 0 1px var(--accent-tint),
+    var(--shadow-2);
+}
+
+.stat-filter-button[data-filter="online"][aria-pressed="true"] {
+  border-color: color-mix(in oklab, var(--ok) 45%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 0 0 1px var(--ok-tint),
+    var(--shadow-2);
+}
+
+.stat-filter-button[data-filter="offline"][aria-pressed="true"] {
+  border-color: color-mix(in oklab, var(--danger) 45%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 0 0 1px var(--danger-tint),
+    var(--shadow-2);
 }
 
 .stat-filter-button:focus {
@@ -1251,9 +1278,10 @@ html[data-theme="dark"] .group-tab.active {
 .node-meta-text {
   font-size: var(--fs-sm);
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
   max-width: 100%;
 }
 
@@ -1472,6 +1500,10 @@ html[data-theme="dark"] .group-tab.active {
   filter: grayscale(0.85);
 }
 
+.node-card.is-offline .summary-text {
+  color: var(--label-2);
+}
+
 .node-card.is-offline .summary-metric .summary-fill {
   background: var(--label-3);
   color: var(--label-3);
@@ -1562,6 +1594,18 @@ html[data-theme="dark"] .group-tab.active {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.detail-info strong.num,
+.info-row strong.num {
+  font-family: var(--font-data);
+}
+
+.info-row strong[data-field="detail-os"] {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  overflow-wrap: break-word;
 }
 
 /* P-09：「--」空值显示为 —，--label-4 降噪（class 由 monitor.js 写入） */
@@ -1663,6 +1707,10 @@ html[data-theme="dark"] .disk-modal-backdrop {
 
 .disk-modal-backdrop.is-open {
   opacity: 1;
+}
+
+.disk-modal-backdrop:not(.is-open) {
+  pointer-events: none;
 }
 
 .disk-modal {
@@ -1869,7 +1917,7 @@ html[data-theme="dark"] .disk-modal-backdrop {
   background: var(--surface-solid);
   border: 1px solid var(--hairline-strong);
   color: var(--label-2);
-  font-family: var(--font-data);
+  font-family: var(--font-ui);
 }
 
 .disk-badge-system {
@@ -2030,10 +2078,9 @@ html[data-theme="dark"] .disk-modal-backdrop {
   color: var(--muted);
   font-size: 12px;
   margin-top: var(--space-1);
-  max-width: 420px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .network-section {
@@ -2083,6 +2130,8 @@ html[data-theme="dark"] .disk-modal-backdrop {
   font-weight: 400;
   color: var(--label-2);
   letter-spacing: 0.02em;
+  cursor: pointer;
+  user-select: none;
 }
 
 /* P-10 第 1 条：「1H / 1D / 1W」改用 P-05 分段控件轨道（内凹 + 白色滑块选中项）。
@@ -2226,20 +2275,27 @@ html[data-theme="dark"] .range-btn.active {
 }
 
 /* M-06（P-10 / A-15 规格替换 S2 的透明度脉冲）：1.2s 横向扫光 ——
-   --surface-sunken 底 + 200% 宽高光带从左向右扫过。初始位置 200% / -200% 时
-   高光带完全在可视区外，循环无缝；扫光动画声明在 S5 动效区（reduce 时静态骨架） */
+   --surface-sunken 底 + ::after 伪元素驱动合成层 transform: translateX(-100% → 100%)，
+   避免加载高峰期主线程每帧重绘 background-position；扫光动画声明在 S5 动效区（reduce 时静态骨架） */
 .network-loading-state span {
+  position: relative;
   display: block;
+  overflow: hidden;
   border-radius: var(--r-xs);
   min-height: 44px;
   background-color: var(--surface-sunken);
-  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
-  background-repeat: no-repeat;
-  background-size: 200% 100%;
-  background-position: 200% 0;
 }
 
-html[data-theme="dark"] .network-loading-state span {
+.network-loading-state span::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
+  transform: translateX(-100%);
+}
+
+html[data-theme="dark"] .network-loading-state span::after {
   background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.10), transparent);
 }
 
@@ -2249,11 +2305,17 @@ html[data-theme="dark"] .network-loading-state span {
 
 .network-loading-state span:nth-child(2) {
   height: 108px;
+}
+
+.network-loading-state span:nth-child(2)::after {
   animation-delay: 0.12s;
 }
 
 .network-loading-state span:nth-child(3) {
   height: 82px;
+}
+
+.network-loading-state span:nth-child(3)::after {
   animation-delay: 0.24s;
 }
 
@@ -2284,10 +2346,10 @@ html[data-theme="dark"] .network-loading-state span {
 
 @keyframes skeleton-sweep {
   from {
-    background-position: 200% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 
@@ -2295,6 +2357,10 @@ html[data-theme="dark"] .network-loading-state span {
 
   display: block;
   width: 100%;
+}
+
+.latency-chart-svg {
+  height: 220px;
 }
 
 /* P-10 第 2 条：网格线 --hairline 虚线 */
@@ -2360,12 +2426,12 @@ html[data-theme="dark"] .network-loading-state span {
 }
 
 .network-card.muted {
-  opacity: 0.62;
+  opacity: 0.78;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .network-card.muted:hover {
-    opacity: 0.85;
+    opacity: 0.92;
   }
 }
 
@@ -2442,14 +2508,15 @@ html[data-theme="dark"] .network-loading-state span {
   color: var(--muted);
 }
 
-/* P-10 第 4 条：十字线 1px --label-4，top/height 由 JS 按 canvas rect 动态定位，
-   水平使用 2D translate 避免重排与合成层闪烁 */
+/* P-10 第 4 条：十字线 1px --label-4，定位与高度均通过 transform (translate3d + scaleY)
+   驱动，避免指针移动时写 top / height 触发每帧重排 */
 .network-crosshair {
   position: absolute;
   left: 0;
-  top: 56px;
-  height: 180px;
+  top: 0;
+  height: 1px;
   width: 1px;
+  transform-origin: 0 0;
   background: var(--label-4);
   opacity: 0;
   pointer-events: none;
@@ -2746,8 +2813,8 @@ html[data-theme="dark"] .network-loading-state span {
     transition: opacity var(--dur-2) var(--ease-out) 60ms;
   }
 
-  /* M-06：图表加载态扫光动画（骨架块底色与高光带在上方静态规则里） */
-  .network-loading-state span {
+  /* M-06：图表加载态扫光动画（::after 仅驱动 transform: translateX，合成层离主线程运行） */
+  .network-loading-state span::after {
     animation: skeleton-sweep 1.2s linear infinite;
   }
 }
@@ -2820,6 +2887,14 @@ html[data-theme="dark"] .network-loading-state span {
     gap: var(--space-3);
   }
 
+  .summary-right-line {
+    text-align: left;
+  }
+
+  .summary-right-line[data-field="summary-uptime"] {
+    justify-items: start;
+  }
+
   .fleet-controls {
     width: 100%;
   }
@@ -2861,11 +2936,14 @@ html[data-theme="dark"] .network-loading-state span {
   .network-chart-toolbar {
     position: static;
     margin-bottom: var(--space-2);
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
   }
 
   .network-range {
+    align-self: flex-start;
     justify-content: flex-start;
   }
 
@@ -2910,40 +2988,31 @@ html[data-theme="dark"] .network-loading-state span {
     margin-left: auto;
   }
 
-  /* R5：移动端 4 项指标改为 CPU/内存、硬盘/网络 两行 2×2 等宽网格。
-     网络指标不再整行占位；其标签行拆开参与网格排列（display: contents，
-     仅此断点内生效，桌面布局不变），上下行速率移到进度条下一行小字。 */
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-inline {
-    display: contents;
-  }
-
+  /* 统一 ≤720px 下硬盘 / 网络块两行网格（auto 6px），确保 641–720px 与 ≤640px 进度条严格对齐；
+     网络块第一行隐藏百分比，速率文本允许换行显示 */
+  .node-summary .summary-metric:has([data-field="disk-meta"]),
   .node-summary .summary-metric:has([data-field="net-meta"]) {
-    grid-template-columns: auto minmax(0, 1fr);
+    display: grid;
+    grid-template-columns: none;
+    grid-template-rows: auto 6px;
   }
 
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-label {
-    order: 1;
+  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-inline {
+    display: flex;
+    flex-wrap: nowrap;
   }
 
   .node-summary .summary-metric:has([data-field="net-meta"]) .summary-value {
-    order: 2;
-    margin-left: 0;
-    justify-self: end;
-  }
-
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-bar-line {
-    order: 3;
-    grid-column: 1 / -1;
+    display: none;
   }
 
   .node-summary .summary-text[data-field="net-meta"] {
     display: block;
-    order: 4;
-    grid-column: 1 / -1;
     margin-right: 0;
     font-size: var(--fs-2xs);
     /* R8：--label-3 不达 AA，改 --label-2 */
     color: var(--label-2);
+    white-space: normal;
   }
 
 }
@@ -2956,19 +3025,25 @@ html[data-theme="dark"] .network-loading-state span {
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* P-12（第 4 轮）：用 ::after inset -4px 扩大点击热区（36px 按钮 → ≥44px） */
+  /* P-12（第 4 轮）：用 ::after 扩大点击热区（36px 按钮 → ≥44px）；
+     分组标签与范围切换按钮相邻间距为 2px，水平外扩收敛至 -1px 避免热区重叠 */
   .control-toggle,
   .group-tab,
   .range-btn {
     position: relative;
   }
 
-  .control-toggle::after,
+  .control-toggle::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+
   .group-tab::after,
   .range-btn::after {
     content: "";
     position: absolute;
-    inset: -4px;
+    inset: -4px -1px;
   }
 
   /* P-01（第 4 轮）：手机标题固定 28px，不折行 */
@@ -3003,41 +3078,6 @@ html[data-theme="dark"] .network-loading-state span {
     border-radius: 18px;
   }
 
-  /* 第 3 条 + P-11（第 4 轮）：硬盘 / 网络块统一两行网格（auto 6px），进度条对齐；
-     网络块第一行隐藏百分比（窄屏放不下会被截断），速度文本允许换行 */
-  .node-summary .summary-metric:has([data-field="disk-meta"]),
-  .node-summary .summary-metric:has([data-field="net-meta"]) {
-    display: grid;
-    grid-template-columns: none;
-    grid-template-rows: auto 6px;
-  }
-
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-inline {
-    display: flex;
-    flex-wrap: nowrap;
-  }
-
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-label,
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-value,
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-bar-line {
-    order: 0;
-  }
-
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-value {
-    display: none;
-  }
-
-  .node-summary .summary-metric:has([data-field="net-meta"]) .summary-bar-line {
-    grid-column: auto;
-  }
-
-  .node-summary .summary-text[data-field="net-meta"] {
-    display: block;
-    order: 0;
-    grid-column: auto;
-    white-space: normal;
-  }
-
   /* 第 3 条：运行时长与系统信息同一行 —— 左列（标题 + 系统信息）占第一行，
      运行时长放第一行右列并与系统信息底对齐，指标区整行下沉，省一整行高度 */
   .node-summary {
@@ -3052,9 +3092,20 @@ html[data-theme="dark"] .network-loading-state span {
   .node-summary-right {
     grid-column: 2;
     grid-row: 1;
+    grid-auto-flow: row;
+    gap: var(--space-1);
     align-self: end;
+    justify-content: end;
     justify-items: end;
     text-align: right;
+  }
+
+  .summary-right-line {
+    text-align: right;
+  }
+
+  .summary-right-line[data-field="summary-uptime"] {
+    justify-items: end;
   }
 
   .node-summary-metrics {

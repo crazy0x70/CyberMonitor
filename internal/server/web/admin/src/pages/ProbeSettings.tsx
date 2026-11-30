@@ -460,7 +460,8 @@ function formatProbeDelivery(item: TestCatalogItem): string | null {
   const scope = item.scope;
   const mode = String(scope?.mode || "").trim();
   if (mode === "all") {
-    return "全部节点";
+    const exclude = cleanScopeList(scope?.exclude);
+    return exclude.length > 0 ? `全部节点 · 排除 ${exclude.length} 台` : "全部节点";
   }
   if (mode === "include") {
     const parts: string[] = [];

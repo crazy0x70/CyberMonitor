@@ -301,7 +301,7 @@ uninstall_server() {
   data_dir="$(read_conf "${CONF_DIR}/server.conf" CM_DATA_DIR)"
   data_dir="${data_dir:-$(default_data_dir)}"
   remove_service server
-  rm -f "${INSTALL_DIR}/cyber-monitor-server" "${CONF_DIR}/server.conf"
+  rm -f "${INSTALL_DIR}/cyber-monitor-server" "${INSTALL_DIR}/cyber-monitor-server.backup" "${CONF_DIR}/server.conf"
   if [[ "${keep_data}" == "1" ]]; then
     echo "已保留数据目录: ${data_dir}"
   elif [[ "${data_dir}" == "$(default_data_dir)" ]]; then
@@ -353,9 +353,9 @@ ensure_smartmontools() {
     fi
     if [[ -n "${brew_bin}" ]]; then
       if [[ "$(id -u)" -ne 0 ]]; then
-        "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+        HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
       elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-        sudo -u "${SUDO_USER}" "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+        sudo -H -u "${SUDO_USER}" env HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
       fi
     fi
   fi
@@ -403,7 +403,7 @@ install_agent() {
 
 uninstall_agent() {
   remove_service agent
-  rm -f "${INSTALL_DIR}/cyber-monitor-agent" "${CONF_DIR}/agent.conf" \
+  rm -f "${INSTALL_DIR}/cyber-monitor-agent" "${INSTALL_DIR}/cyber-monitor-agent.backup" "${CONF_DIR}/agent.conf" \
     "${INSTALL_DIR}/.cybermonitor-node-id" "${INSTALL_DIR}/.cybermonitor-agent-token"
   rmdir "${CONF_DIR}" "${INSTALL_DIR}" 2>/dev/null || true
   echo "已卸载 CyberMonitor Agent"

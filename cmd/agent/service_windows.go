@@ -43,7 +43,6 @@ func (s *agentService) Execute(args []string, r <-chan svc.ChangeRequest, status
 				case <-time.After(gracefulStopTimeout):
 					log.Printf("Agent 未在 %v 内退出，放弃等待", gracefulStopTimeout)
 				}
-				status <- svc.Status{State: svc.Stopped}
 				return false, 0
 			case svc.Interrogate:
 				status <- req.CurrentStatus
@@ -52,8 +51,10 @@ func (s *agentService) Execute(args []string, r <-chan svc.ChangeRequest, status
 			status <- svc.Status{State: svc.StopPending}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("Agent 运行失败: %v", err)
+				if ctx.Err() == nil {
+					return true, 1
+				}
 			}
-			status <- svc.Status{State: svc.Stopped}
 			return false, 0
 		}
 	}

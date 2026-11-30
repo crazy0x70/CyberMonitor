@@ -410,25 +410,35 @@ export async function previewAlertRule(rule: AlertRule) {
   return unwrapResponse<{ results: AlertRulePreviewItem[] }>(resp, "模拟评估失败");
 }
 
-export async function testAIProvider(provider: string, config: AIProviderConfig | null) {
+export async function testAIProvider(
+  provider: string,
+  config: AIProviderConfig | null,
+  signal?: AbortSignal,
+) {
   const resp = await apiFetch(
     "/api/v1/admin/ai/test",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider, config }),
+      signal,
     },
   );
   return unwrapResponse<{ status: string }>(resp, "测试 Provider 失败");
 }
 
-export async function fetchAIModels(provider: string, config: AIProviderConfig | null) {
+export async function fetchAIModels(
+  provider: string,
+  config: AIProviderConfig | null,
+  signal?: AbortSignal,
+) {
   const resp = await apiFetch(
     "/api/v1/admin/ai/models",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider, config }),
+      signal,
     },
   );
   return unwrapResponse<{ models: string[] }>(resp, "获取模型列表失败");

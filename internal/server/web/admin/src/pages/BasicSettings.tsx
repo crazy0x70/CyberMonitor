@@ -224,6 +224,19 @@ function basicSettingsDraft(settings: SettingsView | null) {
 
 type BasicSettingsDraft = ReturnType<typeof basicSettingsDraft>;
 
+function basicSettingsNonLocaleSignature(draft: BasicSettingsDraft) {
+  return draftSignature({ ...draft, locale: "" });
+}
+
+function parseStrictIntegerInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
 type BasicSettingsStringField = {
   [K in keyof BasicSettingsDraft]: BasicSettingsDraft[K] extends string ? K : never;
 }[keyof BasicSettingsDraft];
@@ -338,6 +351,15 @@ export default function BasicSettings({
 
   const [basicDraft, setBasicDraft] = useState<BasicSettingsDraft>(() => basicSettingsDraft(settings));
   const [adminPass, setAdminPass] = useState("");
+  const incomingSourceDraft = basicSettingsDraft(settings);
+  const incomingSourceSignature = draftSignature({ ...incomingSourceDraft, adminPass: "" });
+  const incomingNonLocaleSignature = basicSettingsNonLocaleSignature(incomingSourceDraft);
+  const incomingLocale = incomingSourceDraft.locale;
+  const lastSourceRef = useRef({
+    loaded: settings !== null,
+    locale: incomingLocale,
+    nonLocaleSignature: incomingNonLocaleSignature,
+  });
   // F3 第 4 条：保存被服务端拒绝时按错误文案映射出的出错分区（侧栏红点数据源）。
   const [validationErrorSections, setValidationErrorSections] = useState<readonly string[]>([]);
   // 「检查」请求失败标记：版本行副标题显示「检查失败」（F3 system 分区版式）。
@@ -372,13 +394,24 @@ export default function BasicSettings({
   const settingsLoaded = settings !== null;
 
   const currentDraftSignature = draftSignature({ ...basicDraft, adminPass });
+  const isLocaleOnlySettingsUpdate =
+    lastSourceRef.current.loaded &&
+    settingsLoaded &&
+    incomingLocale !== lastSourceRef.current.locale &&
+    incomingNonLocaleSignature === lastSourceRef.current.nonLocaleSignature;
 
   const [sourceSignature, absorbSourceSignature, discardDraft] = useDraftReconcile({
     draftSignature: currentDraftSignature,
-    nextSourceSignature: draftSignature({ ...basicSettingsDraft(settings), adminPass: "" }),
-    isBusy,
+    nextSourceSignature: incomingSourceSignature,
+    isBusy: isBusy || isLocaleOnlySettingsUpdate,
     resetDraft: () => {
-      setBasicDraft(basicSettingsDraft(settings));
+      const next = basicSettingsDraft(settings);
+      lastSourceRef.current = {
+        loaded: settings !== null,
+        locale: next.locale,
+        nonLocaleSignature: basicSettingsNonLocaleSignature(next),
+      };
+      setBasicDraft(next);
       setAdminPass("");
     },
     warningText: "服务端基础设置已更新，当前未保存修改已保留。",
@@ -386,6 +419,44 @@ export default function BasicSettings({
       setIsConfirmOpen(false);
     },
   });
+  // 当顶部/侧栏语言切换仅更新 settings.locale 时，若用户未在基础设置页手动改动
+  // locale，则静默同步草稿中的 locale 并吸收服务端签名，避免误报「服务端基础设置已更新」冲突。
+  useEffect(() => {
+    if (isBusy) {
+      return;
+    }
+    const prevSource = lastSourceRef.current;
+    if (
+      prevSource.loaded &&
+      settingsLoaded &&
+      incomingLocale !== prevSource.locale &&
+      incomingNonLocaleSignature === prevSource.nonLocaleSignature
+    ) {
+      const prevLocale = prevSource.locale;
+      lastSourceRef.current = {
+        loaded: true,
+        locale: incomingLocale,
+        nonLocaleSignature: incomingNonLocaleSignature,
+      };
+      setBasicDraft((current) =>
+        current.locale === prevLocale ? { ...current, locale: incomingLocale } : current,
+      );
+      absorbSourceSignature(incomingSourceSignature);
+      return;
+    }
+    lastSourceRef.current = {
+      loaded: settingsLoaded,
+      locale: incomingLocale,
+      nonLocaleSignature: incomingNonLocaleSignature,
+    };
+  }, [
+    absorbSourceSignature,
+    incomingLocale,
+    incomingNonLocaleSignature,
+    incomingSourceSignature,
+    isBusy,
+    settingsLoaded,
+  ]);
   // A-03：isDirty 由「草稿签名 ≠ 已吸收的服务端签名」派生——改回原值后保存条自动消失。
   const isDirty = sourceSignature !== currentDraftSignature;
 
@@ -513,8 +584,49 @@ export default function BasicSettings({
 
   useEffect(() => () => onValidationErrorSectionsChange?.([]), [onValidationErrorSectionsChange]);
 
+  const validateBasicSettings = (): { error: string; section: string } | null => {
+    if (!adminUser.trim()) {
+      return { error: "管理员账号不能为空。", section: "credentials" };
+    }
+    const failLimit = parseStrictIntegerInput(loginFailLimit);
+    if (failLimit === null || failLimit < 0) {
+      return {
+        error: "失败次数上限需为大于或等于 0 的整数。",
+        section: "security",
+      };
+    }
+    const failWindow = parseStrictIntegerInput(loginFailWindow);
+    if (failWindow === null || failWindow < 1 || failWindow > 1440) {
+      return {
+        error: "统计窗口需为 1 - 1440 分钟之间的整数。",
+        section: "security",
+      };
+    }
+    const lockMinutes = parseStrictIntegerInput(loginLockMinutes);
+    if (lockMinutes === null || lockMinutes < 1 || lockMinutes > 1440) {
+      return {
+        error: "锁定时长需为 1 - 1440 分钟之间的整数。",
+        section: "security",
+      };
+    }
+    if (settings?.agent_token_set && !agentToken.trim()) {
+      return {
+        error: "已配置的 Agent Token 不能清空；如需更换请输入新值。",
+        section: "agent",
+      };
+    }
+    return null;
+  };
+
   const persistSettings = () => {
     if (isBusy || !settingsLoaded) {
+      return;
+    }
+    const validationError = validateBasicSettings();
+    if (validationError) {
+      setValidationErrorSections([validationError.section]);
+      setIsConfirmOpen(false);
+      toast.error(validationError.error);
       return;
     }
     const previousPath = settings?.admin_path || "";
@@ -549,6 +661,11 @@ export default function BasicSettings({
       },
       onSuccess: (next) => {
         const canonicalDraft = basicSettingsDraft(next);
+        lastSourceRef.current = {
+          loaded: true,
+          locale: canonicalDraft.locale,
+          nonLocaleSignature: basicSettingsNonLocaleSignature(canonicalDraft),
+        };
         setBasicDraft(canonicalDraft);
         setAdminPass("");
         absorbSourceSignature(draftSignature({ ...canonicalDraft, adminPass: "" }));
@@ -593,7 +710,13 @@ export default function BasicSettings({
         return messages.join("；");
       },
       onSuccess: (response) => {
-        const canonicalDraft = basicSettingsDraft(response.settings ?? settings);
+        const canonicalSettings = response.settings ?? settings;
+        const canonicalDraft = basicSettingsDraft(canonicalSettings);
+        lastSourceRef.current = {
+          loaded: canonicalSettings !== null,
+          locale: canonicalDraft.locale,
+          nonLocaleSignature: basicSettingsNonLocaleSignature(canonicalDraft),
+        };
         setBasicDraft(canonicalDraft);
         setAdminPass("");
         absorbSourceSignature(draftSignature({ ...canonicalDraft, adminPass: "" }));
@@ -1319,7 +1442,7 @@ export default function BasicSettings({
               <AdminGroupedFieldRow label="导入配置" hint="从备份文件恢复，密钥保持不变">
                 <AlertDialog>
                   <AlertDialogTrigger className={adminTextButtonClass} type="button" disabled={isBusy}>
-                    导入…
+                    {isImporting ? "导入中…" : "导入…"}
                   </AlertDialogTrigger>
                   <AlertDialogContent className={adminDialogContentClass} variant="danger">
                     <AlertDialogHeader className={adminDialogHeaderClass}>
@@ -1434,7 +1557,16 @@ export default function BasicSettings({
         <AdminSaveBar
           saving={isSaving}
           disabled={isBusy || !settingsLoaded}
-          onSave={() => setIsConfirmOpen(true)}
+          onSave={() => {
+            const validationError = validateBasicSettings();
+            if (validationError) {
+              setValidationErrorSections([validationError.section]);
+              toast.error(validationError.error);
+              return;
+            }
+            setValidationErrorSections([]);
+            setIsConfirmOpen(true);
+          }}
           onDiscard={discardDraftChanges}
         />
       ) : null}

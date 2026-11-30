@@ -3,7 +3,9 @@ package metrics
 import (
 	"errors"
 	"math"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseNVIDIAGPUStats12And10Columns(t *testing.T) {
@@ -115,6 +117,72 @@ func TestWindowsGPUParseAndMerge(t *testing.T) {
 	}
 }
 
+func TestWindowsGPUFiltersVirtualDisplayAdapters(t *testing.T) {
+	staticJSON := `{
+		"shared_memory_total": 34359738368,
+		"directx_reg_version": "4.09.00.0904",
+		"adapters": [
+			{
+				"name": "GameViewer Virtual Display Adapter",
+				"vendor": "NetEase",
+				"pnp_device_id": "ROOT\\DISPLAY\\0000",
+				"driver_version": "1.0.0.1",
+				"memory_bytes": 0
+			},
+			{
+				"name": "GameViewer Virtual Display Adapter",
+				"vendor": "",
+				"pnp_device_id": "",
+				"driver_version": "1.0.0.1",
+				"memory_bytes": 0
+			},
+			{
+				"name": "IddSampleDriver Device HDR",
+				"vendor": "Indirect Display",
+				"pnp_device_id": "SWD\\DRIVERENUM\\IDD_0",
+				"memory_bytes": 0
+			},
+			{
+				"name": "Spacedesk Graphics Adapter",
+				"vendor": "datronicsoft",
+				"pnp_device_id": "ROOT\\DISPLAY\\0002",
+				"memory_bytes": 0
+			},
+			{
+				"name": "VMware SVGA 3D",
+				"vendor": "VMware, Inc.",
+				"pnp_device_id": "PCI\\VEN_15AD&DEV_0405&SUBSYS_040515AD&REV_00",
+				"memory_bytes": 134217728
+			},
+			{
+				"name": "Custom Unknown Software Monitor",
+				"vendor": "UnknownCorp",
+				"pnp_device_id": "ROOT\\DISPLAY\\0009",
+				"memory_bytes": 0
+			},
+			{
+				"name": "NVIDIA GeForce RTX 2060 SUPER",
+				"vendor": "NVIDIA",
+				"pnp_device_id": "PCI\\VEN_10DE&DEV_1F06&SUBSYS_00000000&REV_A1",
+				"driver_version": "32.0.15.7680",
+				"driver_date": "2025-06-12",
+				"memory_bytes": 8589934592
+			}
+		]
+	}`
+
+	adapters, err := parseWindowsGPUStaticJSON(staticJSON)
+	if err != nil {
+		t.Fatalf("parseWindowsGPUStaticJSON failed: %v", err)
+	}
+	if len(adapters) != 1 {
+		t.Fatalf("expected only 1 real hardware GPU after filtering virtual displays, got %d: %+v", len(adapters), adapters)
+	}
+	if adapters[0].Index != 0 || adapters[0].Name != "NVIDIA GeForce RTX 2060 SUPER" {
+		t.Fatalf("expected RTX 2060 SUPER at index 0, got %+v", adapters[0])
+	}
+}
+
 func TestCollectLinuxSysfsGPUs(t *testing.T) {
 	root := t.TempDir()
 	// Card 0: ASPEED BMC VGA (must be ignored)
@@ -198,5 +266,236 @@ func TestResolvePartitionTotalCachedUsesHostRoot(t *testing.T) {
 	got := resolvePartitionTotalCached("/dev/vda1", root, 500000, cache)
 	if got != 2048*512 {
 		t.Fatalf("expected hostRoot block size %d, got %d", 2048*512, got)
+	}
+}
+
+func TestParseWindowsGPUDynamicJSONSingleObject(t *testing.T) {
+	raw := `{
+		"engines": {"name": "pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", "utilization": 27.5},
+		"memory": {"name": "luid_0x0_0x1_phys_0", "dedicated_usage": 1073741824, "shared_usage": 268435456}
+	}`
+	dyn, err := parseWindowsGPUDynamicJSON(raw)
+	if err != nil {
+		t.Fatalf("parseWindowsGPUDynamicJSON single-object failed: %v", err)
+	}
+	agg := dyn[0]
+	if agg == nil || agg.Engine3D == nil || math.Abs(*agg.Engine3D-27.5) > 0.01 {
+		t.Fatalf("unexpected single-object engine aggregate: %+v", agg)
+	}
+	if agg.DedicatedUse != 1073741824 || agg.SharedUse != 268435456 {
+		t.Fatalf("unexpected single-object memory aggregate: %+v", agg)
+	}
+}
+
+func TestCollectGPUStatsAsyncRefreshAndForceStaticRefreshRaceFree(t *testing.T) {
+	c := NewCollector("node-gpu", "node-gpu", "", nil)
+	t0 := time.Now()
+
+	// Initial sample runs synchronously and populates cache.
+	gpus, ok := c.collectGPUStatsAt(t0, true, func(_ string, includeStatic bool) ([]GPUInfo, error) {
+		return []GPUInfo{{Index: 0, Name: "RTX 4090", UtilizationPercent: 10}}, nil
+	})
+	if !ok || len(gpus) != 1 || gpus[0].UtilizationPercent != 10 {
+		t.Fatalf("unexpected initial GPU sample: ok=%v gpus=%+v", ok, gpus)
+	}
+
+	// Subsequent expired refresh must return cached sample immediately while sampling in background.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	start := time.Now()
+	gpus2, ok2 := c.collectGPUStatsAt(t0.Add(gpuSampleRefreshInterval+time.Second), false, func(_ string, _ bool) ([]GPUInfo, error) {
+		started <- struct{}{}
+		<-release
+		return []GPUInfo{{Index: 0, Name: "RTX 4090", UtilizationPercent: 85}}, nil
+	})
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected subsequent GPU refresh to be async and non-blocking, took %v", elapsed)
+	}
+	if !ok2 || len(gpus2) != 1 || gpus2[0].UtilizationPercent != 10 {
+		t.Fatalf("expected cached sample returned immediately, got ok=%v gpus=%+v", ok2, gpus2)
+	}
+
+	<-started
+	// Concurrent ForceStaticRefresh while background GPU refresh is running must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.ForceStaticRefresh()
+	}()
+	close(release)
+	wg.Wait()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.gpuMu.Lock()
+		refreshing := c.gpuRefreshing
+		c.gpuMu.Unlock()
+		if !refreshing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.gpuMu.Lock()
+	gotUtil := 0.0
+	if len(c.gpuSample) > 0 {
+		gotUtil = c.gpuSample[0].UtilizationPercent
+	}
+	c.gpuMu.Unlock()
+	if gotUtil != 85 {
+		t.Fatalf("expected async refresh to update cached utilization to 85, got %.1f", gotUtil)
+	}
+}
+
+func TestCollectGPUStatsPreservesStaticAcrossDynamicAndForceStaticRefresh(t *testing.T) {
+	c := NewCollector("node-gpu-static", "node-gpu-static", "", nil)
+	t0 := time.Now()
+
+	// 1. Initial static sample populates both ID-keyed and index-only GPUs.
+	gpus, ok := c.collectGPUStatsAt(t0, true, func(_ string, includeStatic bool) ([]GPUInfo, error) {
+		if !includeStatic {
+			t.Fatalf("expected initial sample includeStatic=true")
+		}
+		return []GPUInfo{
+			{
+				Index:              0,
+				ID:                 "GPU-rtx4090",
+				Name:               "NVIDIA GeForce RTX 4090",
+				Vendor:             "NVIDIA",
+				DriverVersion:      "576.80",
+				DriverDate:         "2025-06-12",
+				DirectXVersion:     "12",
+				SharedMemoryTotal:  68719476736,
+				UtilizationPercent: 15,
+			},
+			{
+				Index:              1,
+				Name:               "Apple M3 Max",
+				Vendor:             "Apple",
+				DriverVersion:      "15.0",
+				UtilizationPercent: 5,
+			},
+		}, nil
+	})
+	if !ok || len(gpus) != 2 {
+		t.Fatalf("unexpected initial GPU sample: ok=%v gpus=%+v", ok, gpus)
+	}
+
+	// 2. Dynamic async refresh (includeStatic=false) omits static fields; prior static metadata must be preserved.
+	dynDone := make(chan struct{})
+	_, _ = c.collectGPUStatsAt(t0.Add(gpuSampleRefreshInterval+time.Second), false, func(_ string, includeStatic bool) ([]GPUInfo, error) {
+		defer close(dynDone)
+		if includeStatic {
+			t.Fatalf("expected dynamic refresh includeStatic=false")
+		}
+		return []GPUInfo{
+			{Index: 0, ID: "GPU-rtx4090", UtilizationPercent: 72},
+			{Index: 1, UtilizationPercent: 40},
+		}, nil
+	})
+	<-dynDone
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.gpuMu.Lock()
+		refreshing := c.gpuRefreshing
+		c.gpuMu.Unlock()
+		if !refreshing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c.gpuMu.Lock()
+	cached := cloneGPUInfos(c.gpuSample)
+	c.gpuMu.Unlock()
+	if len(cached) != 2 {
+		t.Fatalf("expected 2 cached GPUs after dynamic refresh, got %+v", cached)
+	}
+	if cached[0].Name != "NVIDIA GeForce RTX 4090" ||
+		cached[0].Vendor != "NVIDIA" ||
+		cached[0].DriverVersion != "576.80" ||
+		cached[0].DriverDate != "2025-06-12" ||
+		cached[0].DirectXVersion != "12" ||
+		cached[0].SharedMemoryTotal != 68719476736 ||
+		cached[0].UtilizationPercent != 72 {
+		t.Fatalf("static metadata lost on ID-matched GPU after dynamic refresh: %+v", cached[0])
+	}
+	if cached[1].Name != "Apple M3 Max" ||
+		cached[1].Vendor != "Apple" ||
+		cached[1].DriverVersion != "15.0" ||
+		cached[1].UtilizationPercent != 40 {
+		t.Fatalf("static metadata lost on Index-matched GPU after dynamic refresh: %+v", cached[1])
+	}
+
+	// 3. ForceStaticRefresh while an async dynamic refresh is in flight must trigger an immediate follow-up static sample.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var staticCalls int
+	_, _ = c.collectGPUStatsAt(time.Now().Add(gpuSampleRefreshInterval+time.Second), false, func(_ string, includeStatic bool) ([]GPUInfo, error) {
+		if !includeStatic {
+			started <- struct{}{}
+			<-release
+			return []GPUInfo{{Index: 0, ID: "GPU-rtx4090", UtilizationPercent: 80}}, nil
+		}
+		mu.Lock()
+		staticCalls++
+		mu.Unlock()
+		return []GPUInfo{{
+			Index:              0,
+			ID:                 "GPU-rtx4090",
+			Name:               "NVIDIA GeForce RTX 4090",
+			Vendor:             "NVIDIA",
+			DriverVersion:      "577.00",
+			DriverDate:         "2025-07-01",
+			DirectXVersion:     "12",
+			SharedMemoryTotal:  68719476736,
+			UtilizationPercent: 82,
+		}}, nil
+	})
+	<-started
+	c.ForceStaticRefresh()
+	close(release)
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.gpuMu.Lock()
+		refreshing := c.gpuRefreshing
+		c.gpuMu.Unlock()
+		if !refreshing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotStaticCalls := staticCalls
+	mu.Unlock()
+	if gotStaticCalls != 1 {
+		t.Fatalf("expected 1 immediate follow-up static refresh, got %d", gotStaticCalls)
+	}
+	c.gpuMu.Lock()
+	gotSampleStatic := c.gpuSampleStatic
+	gotDriver := ""
+	if len(c.gpuSample) > 0 {
+		gotDriver = c.gpuSample[0].DriverVersion
+	}
+	c.gpuMu.Unlock()
+	if !gotSampleStatic || gotDriver != "577.00" {
+		t.Fatalf("expected follow-up static sample to update DriverVersion=577.00 and gpuSampleStatic=true, got static=%v driver=%q", gotSampleStatic, gotDriver)
+	}
+
+	// 4. Error in executeGPUSample must clear gpuSampleStatic to false.
+	c.gpuMu.Lock()
+	c.gpuRefreshing = true
+	c.gpuMu.Unlock()
+	_, okErr := c.executeGPUSample(time.Now(), true, func(_ string, _ bool) ([]GPUInfo, error) {
+		return nil, errors.New("gpu probe failed")
+	})
+	c.gpuMu.Lock()
+	errSampleStatic := c.gpuSampleStatic
+	c.gpuMu.Unlock()
+	if okErr || errSampleStatic {
+		t.Fatalf("expected err sample to set ok=false and gpuSampleStatic=false, got ok=%v static=%v", okErr, errSampleStatic)
 	}
 }

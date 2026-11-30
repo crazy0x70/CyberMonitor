@@ -109,6 +109,7 @@ type ResourceStore struct {
 	// （ingest 早于持久化），分桶与刷新都以这里的「已见最大时间」为准。
 	clock         time.Time
 	retentionDays int
+	closed        bool
 	// retentionMu 串行化「应用 TSDB 保留配置 → 更新内存保留期 → 安排清理」这一整段。
 	// ApplyConfig 只保护自己的保留字段，不与其他调用串行化：并发交错（A 写内存 1 天、
 	// B 写内存 30 天并 ApplyConfig(30)、A 再 ApplyConfig(1)）会让内存值与磁盘实际保留
@@ -257,13 +258,19 @@ func OpenResourceStore(dir string, retentionDays int) (*ResourceStore, error) {
 }
 
 func (s *ResourceStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
+	if s.closed || s.db == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
 	// 已完成的桶尽力落盘，未完成的桶（仍可能被后续样本补全）直接丢弃。
 	flushErr := s.flushCompletedLocked(time.Now().UTC())
 	s.accumulators = make(map[string]*resourceBucket)
+	db := s.db
 	s.mu.Unlock()
 	// 先取消并停掉后台清理，避免它在数据库关闭后继续 Delete。取消先于等待：
 	// 进行中的 DB.Delete 会等压缩锁，只能靠 context 打断。
@@ -274,7 +281,7 @@ func (s *ResourceStore) Close() error {
 		close(s.purgeStop)
 		<-s.purgeDone
 	})
-	return errors.Join(flushErr, s.db.Close())
+	return errors.Join(flushErr, db.Close())
 }
 
 // Observe 把一次上报计入 30 秒桶。分桶以存储内的单调时间为准，不信任调用方传入的
@@ -297,6 +304,9 @@ func (s *ResourceStore) Observe(nodeID string, stats metrics.NodeStats, now time
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errNilResourceStore
+	}
 
 	bucketStart := s.advanceClockLocked(now).Truncate(resourceBucketInterval)
 	if watermark, ok := s.committed[nodeID]; ok && bucketStart.UnixMilli() <= watermark {
@@ -325,6 +335,9 @@ func (s *ResourceStore) FlushExpired(now time.Time) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errNilResourceStore
+	}
 	return s.flushCompletedLocked(now)
 }
 
@@ -473,12 +486,20 @@ func (s *ResourceStore) DeleteNode(nodeID string) error {
 		return err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errNilResourceStore
+	}
 	delete(s.accumulators, nodeID)
 	delete(s.pending, nodeID)
 	delete(s.committed, nodeID)
+	deleteCtx := s.purgeCtx
 	s.mu.Unlock()
+	if deleteCtx == nil {
+		deleteCtx = context.Background()
+	}
 	// 不持有 s.mu 执行 DB.Delete：TSDB 删除会等待压缩锁，持锁会阻塞全部节点的 Observe。
-	return s.db.Delete(context.Background(), math.MinInt64, math.MaxInt64, matcher)
+	return s.db.Delete(deleteCtx, math.MinInt64, math.MaxInt64, matcher)
 }
 
 func (s *ResourceStore) Clear() error {
@@ -490,11 +511,19 @@ func (s *ResourceStore) Clear() error {
 		return err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errNilResourceStore
+	}
 	s.accumulators = make(map[string]*resourceBucket)
 	s.pending = make(map[string][]*resourceBucket)
 	s.committed = make(map[string]int64)
+	deleteCtx := s.purgeCtx
 	s.mu.Unlock()
-	return s.db.Delete(context.Background(), math.MinInt64, math.MaxInt64, matcher)
+	if deleteCtx == nil {
+		deleteCtx = context.Background()
+	}
+	return s.db.Delete(deleteCtx, math.MinInt64, math.MaxInt64, matcher)
 }
 
 func (s *ResourceStore) HasNodeHistory(nodeID string) (bool, error) {
@@ -650,6 +679,115 @@ func (s *ResourceStore) QueryResourceStats(ctx context.Context, nodeID string, f
 	return entry, nil
 }
 
+// ResourceWindowSpec 描述一次多窗口流式统计查询的子窗口（[From, to]）。
+type ResourceWindowSpec struct {
+	Key  string
+	From time.Time
+}
+
+// QueryResourceStatsWindows 在单次 TSDB 扫描中同时汇总多个子窗口的资源统计，
+// 供 AI 快照一次扫描 7d 同步推导 1h / 24h / 7d 窗口。
+func (s *ResourceStore) QueryResourceStatsWindows(ctx context.Context, nodeID string, to time.Time, windows []ResourceWindowSpec) (map[string]*ResourceStatsEntry, error) {
+	result := make(map[string]*ResourceStatsEntry, len(windows))
+	if s == nil || s.db == nil {
+		return nil, errNilResourceStore
+	}
+	nodeID = normalizeNodeID(nodeID)
+	if nodeID == "" || len(windows) == 0 {
+		return result, nil
+	}
+
+	type activeWindow struct {
+		key        string
+		fromMillis int64
+		entry      *ResourceStatsEntry
+	}
+	active := make([]activeWindow, 0, len(windows))
+	var earliestMillis int64
+	maxt := to.UnixMilli()
+	for _, w := range windows {
+		key := strings.TrimSpace(w.Key)
+		if key == "" || to.Before(w.From) {
+			continue
+		}
+		entry := &ResourceStatsEntry{}
+		result[key] = entry
+		fromMillis := w.From.UnixMilli()
+		if len(active) == 0 || fromMillis < earliestMillis {
+			earliestMillis = fromMillis
+		}
+		active = append(active, activeWindow{
+			key:        key,
+			fromMillis: fromMillis,
+			entry:      entry,
+		})
+	}
+	if len(active) == 0 {
+		return result, nil
+	}
+
+	cutoffMillis := s.retentionCutoffMillis(to.UTC())
+	querier, err := s.db.Querier(earliestMillis, maxt)
+	if err != nil {
+		return nil, err
+	}
+	defer querier.Close()
+
+	nameMatcher, err := newMetricNameMatcher(resourceMetricNames)
+	if err != nil {
+		return nil, err
+	}
+	nodeMatcher, err := labels.NewMatcher(labels.MatchEqual, "node_id", nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	seriesSet := querier.Select(ctx, false, &storage.SelectHints{
+		Start: earliestMillis,
+		End:   maxt,
+	}, nameMatcher, nodeMatcher)
+	for seriesSet.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		series := seriesSet.At()
+		metricName := series.Labels().Get(labels.MetricName)
+		if (&ResourceStatsEntry{}).statsFor(metricName) == nil {
+			continue
+		}
+		targets := make([]*ResourceSeriesStats, len(active))
+		for i := range active {
+			targets[i] = active[i].entry.statsFor(metricName)
+		}
+		iterator := series.Iterator(nil)
+		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			if valueType != chunkenc.ValFloat {
+				continue
+			}
+			tsMillis, value := iterator.At()
+			if cutoffMillis > 0 && tsMillis < cutoffMillis {
+				continue
+			}
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				continue
+			}
+			tsSec := tsMillis / 1000
+			for i := range active {
+				if tsMillis >= active[i].fromMillis && targets[i] != nil {
+					targets[i].add(tsSec, value)
+				}
+			}
+		}
+		if err := iterator.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := seriesSet.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *ResourceStore) retentionCutoffMillis(to time.Time) int64 {
 	if s == nil {
 		return 0
@@ -705,13 +843,14 @@ func resourceSampleFromStats(stats metrics.NodeStats) resourceSample {
 	return sample
 }
 
-// advanceClockLocked 推进存储的单调时间基准并返回当前值。
+// advanceClockLocked 推进存储的单调时间基准并返回当前值。若 clock 相对当前时间前偏
+// 超过 2 个桶间隔（例如系统时钟曾大幅前跳后经 NTP 回拨），则重新同步回当前时间。
 func (s *ResourceStore) advanceClockLocked(now time.Time) time.Time {
 	ts := now.UTC()
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	if ts.After(s.clock) {
+	if s.clock.IsZero() || ts.After(s.clock) || s.clock.Sub(ts) > 2*resourceBucketInterval {
 		s.clock = ts
 	}
 	return s.clock
@@ -757,8 +896,55 @@ func (s *ResourceStore) markCommittedLocked(nodeID string, bucket *resourceBucke
 	if bucket == nil {
 		return
 	}
-	if start := bucket.start.UnixMilli(); start > s.committed[nodeID] {
+	start := bucket.start.UnixMilli()
+	if existing, ok := s.committed[nodeID]; ok {
+		if start > existing {
+			s.committed[nodeID] = start
+		}
+		return
+	}
+	if len(s.committed) >= resourceAccumulatorLimit {
+		s.pruneCommittedLocked()
+	}
+	if len(s.committed) < resourceAccumulatorLimit {
 		s.committed[nodeID] = start
+	}
+}
+
+func (s *ResourceStore) pruneCommittedLocked() {
+	if len(s.committed) == 0 {
+		return
+	}
+	type committedEntry struct {
+		nodeID string
+		ts     int64
+		active bool
+	}
+	entries := make([]committedEntry, 0, len(s.committed))
+	for id, ts := range s.committed {
+		_, inAcc := s.accumulators[id]
+		_, inPending := s.pending[id]
+		entries = append(entries, committedEntry{
+			nodeID: id,
+			ts:     ts,
+			active: inAcc || inPending,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].active != entries[j].active {
+			return !entries[i].active
+		}
+		return entries[i].ts < entries[j].ts
+	})
+	evict := len(s.committed) - resourceAccumulatorLimit + 1
+	if batch := resourceAccumulatorLimit / 8; batch > evict {
+		evict = batch
+	}
+	if evict > len(entries) {
+		evict = len(entries)
+	}
+	for i := 0; i < evict; i++ {
+		delete(s.committed, entries[i].nodeID)
 	}
 }
 

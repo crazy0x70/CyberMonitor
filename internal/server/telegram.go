@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -89,11 +91,41 @@ type telegramChat struct {
 	Type string `json:"type,omitempty"`
 }
 
-func startTelegramBot(ctx context.Context, store *Store) {
+func telegramBotHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	dialContext := restrictedCallbackDialContext(defaultCallbackResolver, defaultCallbackDialer)
+	if allowPrivate {
+		dialContext = defaultCallbackDialer
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           dialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			IdleConnTimeout:       60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func normalizeTelegramBotAPIEndpoint(raw string) string {
+	endpoint := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if endpoint == "" {
+		return defaultTelegramAPIEndpoint
+	}
+	return endpoint
+}
+
+func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
-		client := noRedirectHTTPClient(12 * time.Second)
+		defer close(done)
+		restrictedClient := telegramBotHTTPClient(15*time.Second, false)
+		allowPrivateClient := telegramBotHTTPClient(15*time.Second, true)
 		var offset int64
-		var lastToken string
+		var lastTarget string
 		menuSetupPending := false
 		for {
 			select {
@@ -102,29 +134,48 @@ func startTelegramBot(ctx context.Context, store *Store) {
 			default:
 			}
 
-			token, userIDs := store.TelegramSettings()
-			userIDs = normalizeTelegramUserIDs(userIDs)
+			botCfg := store.TelegramBotConfig()
+			token := botCfg.Token
+			userIDs := normalizeTelegramUserIDs(botCfg.UserIDs)
 			if token == "" || len(userIDs) == 0 {
 				if !waitTelegramPoll(ctx, 2*time.Second) {
 					return
 				}
 				continue
 			}
-			if token != lastToken {
+			apiEndpoint := normalizeTelegramBotAPIEndpoint(botCfg.APIEndpoint)
+			client := restrictedClient
+			if botCfg.AllowPrivate {
+				client = allowPrivateClient
+			}
+			if apiEndpoint != defaultTelegramAPIEndpoint {
+				if err := validateNotifyBaseURL(apiEndpoint, botCfg.AllowPrivate); err != nil {
+					log.Printf("Telegram API 地址无效，跳过轮询: %v", err)
+					if !waitTelegramPoll(ctx, 30*time.Second) {
+						return
+					}
+					continue
+				}
+			}
+			targetKey := fmt.Sprintf("%s|%s|%t", apiEndpoint, token, botCfg.AllowPrivate)
+			if targetKey != lastTarget {
 				offset = 0
-				lastToken = token
+				lastTarget = targetKey
 				menuSetupPending = true
 			}
 			if menuSetupPending {
-				if err := setTelegramCommands(ctx, token); err != nil {
+				if err := setTelegramCommandsWithEndpoint(ctx, client, apiEndpoint, token); err != nil {
 					log.Printf("Telegram 菜单设置失败，将自动重试: %v", err)
 				} else {
 					menuSetupPending = false
 				}
 			}
 
-			updates, err := fetchTelegramUpdates(ctx, client, token, offset)
+			updates, err := fetchTelegramUpdatesWithEndpoint(ctx, client, apiEndpoint, token, offset)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Printf("Telegram 轮询失败: %v", err)
 				if !waitTelegramPoll(ctx, telegramBackoffDelay(err)) {
 					return
@@ -156,15 +207,13 @@ func startTelegramBot(ctx context.Context, store *Store) {
 				if reply == "" {
 					continue
 				}
-				if err := sendTelegramMessage(ctx, token, update.Message.Chat.ID, reply); err != nil {
+				if err := sendTelegramMessageWithEndpoint(ctx, client, apiEndpoint, token, update.Message.Chat.ID, reply); err != nil {
 					log.Printf("Telegram 回复失败: %v", err)
 				}
 			}
-			if !waitTelegramPoll(ctx, telegramPollIdleDelay) {
-				return
-			}
 		}
 	}()
+	return done
 }
 
 func waitTelegramPoll(ctx context.Context, delay time.Duration) bool {
@@ -182,19 +231,24 @@ func waitTelegramPoll(ctx context.Context, delay time.Duration) bool {
 }
 
 func fetchTelegramUpdates(ctx context.Context, client *http.Client, token string, offset int64) ([]telegramUpdate, error) {
+	return fetchTelegramUpdatesWithEndpoint(ctx, client, defaultTelegramAPIEndpoint, token, offset)
+}
+
+func fetchTelegramUpdatesWithEndpoint(ctx context.Context, client *http.Client, apiEndpoint, token string, offset int64) ([]telegramUpdate, error) {
 	if client == nil {
 		client = noRedirectHTTPClient(12 * time.Second)
 	}
 	if err := validateTelegramToken(token); err != nil {
 		return nil, err
 	}
+	baseURL := normalizeTelegramBotAPIEndpoint(apiEndpoint)
 	values := url.Values{}
 	values.Set("timeout", "10")
 	values.Set("allowed_updates", "[\"message\"]")
 	if offset > 0 {
 		values.Set("offset", fmt.Sprintf("%d", offset))
 	}
-	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?%s", token, values.Encode())
+	endpoint := fmt.Sprintf("%s/bot%s/getUpdates?%s", baseURL, token, values.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("请求更新失败: %s", telegramRequestErrorMessage(err))
@@ -216,7 +270,7 @@ func fetchTelegramUpdates(ctx context.Context, client *http.Client, token string
 		return nil, apiErr
 	}
 	var payload telegramUpdateResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("解析更新失败: %w", err)
 	}
 	if !payload.Ok {
@@ -263,6 +317,10 @@ func (e *telegramAPIError) permanent() bool {
 }
 
 func telegramBotAPICall(ctx context.Context, client *http.Client, token, method string, payload any, label string) (telegramSendResponse, error) {
+	return telegramBotAPICallWithEndpoint(ctx, client, defaultTelegramAPIEndpoint, token, method, payload, label)
+}
+
+func telegramBotAPICallWithEndpoint(ctx context.Context, client *http.Client, apiEndpoint, token, method string, payload any, label string) (telegramSendResponse, error) {
 	if err := validateTelegramToken(token); err != nil {
 		return telegramSendResponse{}, err
 	}
@@ -270,7 +328,8 @@ func telegramBotAPICall(ctx context.Context, client *http.Client, token, method 
 	if err != nil {
 		return telegramSendResponse{}, fmt.Errorf("telegram %s编码失败: %w", label, err)
 	}
-	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/%s", token, method)
+	baseURL := normalizeTelegramBotAPIEndpoint(apiEndpoint)
+	endpoint := fmt.Sprintf("%s/bot%s/%s", baseURL, token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return telegramSendResponse{}, fmt.Errorf("telegram %s请求创建失败: %s", label, telegramRequestErrorMessage(err))
@@ -292,7 +351,7 @@ func telegramBotAPICall(ctx context.Context, client *http.Client, token, method 
 		}
 	}
 	var result telegramSendResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return telegramSendResponse{}, fmt.Errorf("telegram %s响应解析失败: %w", label, err)
 	}
 	if !result.Ok {
@@ -302,6 +361,10 @@ func telegramBotAPICall(ctx context.Context, client *http.Client, token, method 
 }
 
 func sendTelegramMessage(ctx context.Context, token string, userID int64, text string) error {
+	return sendTelegramMessageWithEndpoint(ctx, nil, defaultTelegramAPIEndpoint, token, userID, text)
+}
+
+func sendTelegramMessageWithEndpoint(ctx context.Context, client *http.Client, apiEndpoint, token string, userID int64, text string) error {
 	if userID <= 0 {
 		return errors.New("telegram 用户 ID 无效")
 	}
@@ -314,7 +377,7 @@ func sendTelegramMessage(ctx context.Context, token string, userID int64, text s
 			"chat_id": userID,
 			"text":    chunk,
 		}
-		if _, err := telegramBotAPICall(ctx, nil, token, "sendMessage", payload, "消息"); err != nil {
+		if _, err := telegramBotAPICallWithEndpoint(ctx, client, apiEndpoint, token, "sendMessage", payload, "消息"); err != nil {
 			return err
 		}
 	}
@@ -642,6 +705,10 @@ func buildTelegramServerStatus(store *Store, serverID string) string {
 }
 
 func setTelegramCommands(ctx context.Context, token string) error {
+	return setTelegramCommandsWithEndpoint(ctx, nil, defaultTelegramAPIEndpoint, token)
+}
+
+func setTelegramCommandsWithEndpoint(ctx context.Context, client *http.Client, apiEndpoint, token string) error {
 	commands := []map[string]string{
 		{"command": "cmall", "description": "查看所有服务器统计"},
 		{"command": "server", "description": "查看服务器列表"},
@@ -652,7 +719,7 @@ func setTelegramCommands(ctx context.Context, token string) error {
 		{"command": "help", "description": "查看可用命令"},
 	}
 	payload := map[string]any{"commands": commands}
-	_, err := telegramBotAPICall(ctx, nil, token, "setMyCommands", payload, "菜单")
+	_, err := telegramBotAPICallWithEndpoint(ctx, client, apiEndpoint, token, "setMyCommands", payload, "菜单")
 	return err
 }
 
@@ -674,10 +741,10 @@ func formatTelegramTime(value int64) string {
 }
 
 func formatTelegramBytes(value float64) string {
-	if value < 0 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		value = 0
 	}
-	units := []string{"B", "KB", "MB", "GB", "TB"}
+	units := []string{"B", "KB", "MB", "GB", "TB", "PB", "EB"}
 	unitIndex := 0
 	for value >= 1024 && unitIndex < len(units)-1 {
 		value /= 1024

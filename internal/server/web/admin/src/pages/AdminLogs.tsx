@@ -27,7 +27,7 @@ import { cn } from "@/lib/utils";
 import { Radio, Search } from "lucide-react";
 import { toast } from "sonner";
 
-const LOG_LIMIT = 300;
+const LOG_LIMIT = 1000;
 const LOG_POLL_INTERVAL_MS = 2000;
 
 const levelOptions: Array<{ value: AdminLogLevel; label: string }> = [
@@ -242,10 +242,16 @@ export default function AdminLogs() {
     };
   }, []);
 
+  const toggleLevelFilter = (target: Exclude<AdminLogLevel, "all" | "silent">) => {
+    setLevel((current) => (current === target ? "all" : target));
+  };
+
   const metricItems = (["info", "warning", "error", "debug"] as const).map((item) => ({
     label: levelLabels[item],
     value: levelCounts[item] || 0,
     tone: levelBadgeTone(item),
+    active: level === item,
+    onClick: () => toggleLevelFilter(item),
   }));
 
   return (
@@ -307,10 +313,15 @@ export default function AdminLogs() {
         title="运行日志"
         icon={<Radio className="h-4 w-4 text-[var(--label-3)]" />}
         actions={
-          <div className={cn(adminSegmentedTrackClass, "sm:w-auto")}>
+          <div
+            role="group"
+            aria-label="日志级别"
+            className={cn(adminSegmentedTrackClass, "sm:w-auto")}
+          >
             {levelOptions.map((item) => (
               <Button
                 key={item.value}
+                aria-pressed={level === item.value}
                 className={cn(
                   adminSegmentedItemClass,
                   "sm:min-w-[52px] sm:flex-none",
@@ -341,7 +352,7 @@ export default function AdminLogs() {
           rowKey={(entry) => String(entry.id)}
           onRowClick={(entry) => setDetailEntry(entry)}
           emptyLabel="暂无日志"
-          className="[&>table>tbody>tr]:[content-visibility:auto] [&>table>tbody>tr]:[contain-intrinsic-size:auto_41px]"
+          className="[&_tbody_tr]:[content-visibility:auto] [&_tbody_tr]:[contain-intrinsic-size:auto_41px]"
         />
       </AdminPanel>
 

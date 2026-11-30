@@ -689,9 +689,13 @@ export default function NotificationAlert({
         nextErrors[channelFieldErrorKey(channel.id, fieldKey)] = message;
       }
     }
+    const channelIdSet = new Set(channels.map((channel) => channel.id));
     for (const rule of rules) {
       for (const [fieldKey, message] of Object.entries(validateRuleDraft(rule))) {
         nextErrors[`rule:${rule.id}:${fieldKey}`] = message;
+      }
+      if (rule.channelIds.some((id) => !channelIdSet.has(id))) {
+        nextErrors[`rule:${rule.id}:channels`] = "有渠道已删除，请取消勾选后再保存。";
       }
     }
     const firstField = (Object.keys(nextErrors) as string[]).find((field) => nextErrors[field]);
@@ -1019,7 +1023,10 @@ export default function NotificationAlert({
         return [...current, copyRuleDraft(form)];
       }
       const next = [...current];
-      next[index] = copyRuleDraft(form);
+      next[index] =
+        form.metric === OFFLINE_ALERT_RULE_ID
+          ? copyRuleDraft({ ...form, durationSec: current[index].durationSec })
+          : copyRuleDraft(form);
       return next;
     });
     clearRuleFieldErrors(form.id);
@@ -1116,6 +1123,30 @@ export default function NotificationAlert({
   };
 
   const offlineMinutesError = fieldErrors[OFFLINE_MINUTES_FIELD];
+  const effectiveOfflineDurationSec = useMemo(() => {
+    const parsed = Number.parseInt(offlineMinutes, 10);
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed * 60 : null;
+  }, [offlineMinutes]);
+  const effectiveRuleForm = useMemo(() => {
+    if (!ruleForm) {
+      return null;
+    }
+    if (ruleForm.metric === OFFLINE_ALERT_RULE_ID && effectiveOfflineDurationSec !== null) {
+      return { ...ruleForm, durationSec: effectiveOfflineDurationSec };
+    }
+    return ruleForm;
+  }, [effectiveOfflineDurationSec, ruleForm]);
+  const drawerInitialErrors = useMemo(() => {
+    if (!effectiveRuleForm) {
+      return {};
+    }
+    const prefix = `rule:${effectiveRuleForm.id}:`;
+    return Object.fromEntries(
+      Object.entries(fieldErrors)
+        .filter(([key, message]) => key.startsWith(prefix) && Boolean(message))
+        .map(([key, message]) => [key.slice(prefix.length), message]),
+    );
+  }, [effectiveRuleForm?.id, fieldErrors]);
 
   return (
     // E-03：设置页窄版外壳（页头、横幅、表单同宽 880px）；A-12：保存入口移入浮动保存条，
@@ -1210,7 +1241,11 @@ export default function NotificationAlert({
                     <span className="text-[13px] font-medium text-[var(--label-2)]">分钟</span>
                   </div>
                   {offlineMinutesError ? (
-                    <p id="offline-minutes-error" className="text-xs font-medium text-[var(--danger-text)] sm:text-right" aria-live="polite">
+                    <p
+                      id="offline-minutes-error"
+                      className={cn(adminFieldErrorClass, "sm:justify-end sm:text-right")}
+                      aria-live="polite"
+                    >
                       {offlineMinutesError}
                     </p>
                   ) : null}
@@ -1259,7 +1294,11 @@ export default function NotificationAlert({
                   label: "条件",
                   render: (rule) => (
                     <span className="text-[13px] text-[var(--label-2)]">
-                      {ruleConditionText(rule)}
+                      {ruleConditionText(
+                        rule.metric === OFFLINE_ALERT_RULE_ID && effectiveOfflineDurationSec !== null
+                          ? { ...rule, durationSec: effectiveOfflineDurationSec }
+                          : rule,
+                      )}
                     </span>
                   ),
                 },
@@ -1290,7 +1329,7 @@ export default function NotificationAlert({
                     const firing = settings?.alert_rule_status?.[rule.id]?.firing || 0;
                     return firing > 0 ? (
                       <span className={cn(adminStatusBadgeClass("danger"), "whitespace-nowrap tabular-nums")}>
-                        告警中 {firing} 台
+                        {`告警中 ${firing} 台`}
                       </span>
                     ) : (
                       <span className={cn(adminStatusBadgeClass("neutral"), "whitespace-nowrap")}>
@@ -1501,8 +1540,10 @@ export default function NotificationAlert({
         }
         description={
           editingChannel ? (
-            <span className="data-text">
-              {`${CHANNEL_TYPE_META[editingChannel.type].label} · ${editingChannel.id}`}
+            <span className="inline-flex items-center gap-1.5">
+              <span>{CHANNEL_TYPE_META[editingChannel.type].label}</span>
+              <span aria-hidden="true">·</span>
+              <span className="data-text" data-admin-i18n-skip="">{editingChannel.id}</span>
             </span>
           ) : null
         }
@@ -1793,22 +1834,22 @@ export default function NotificationAlert({
       {/* F4 规则抽屉（A-01 步骤 1 起为共享组件）：基础 / 范围 / 通知分组卡片 +
           底部「删除 → 模拟评估 → 完成」；「完成」只写回本页规则草稿，真正保存走
           浮动保存条。内置 offline 规则不传 onDelete（不显示删除）。 */}
-      {ruleForm ? (
+      {effectiveRuleForm ? (
         <AlertRuleDrawer
           open
-          rule={ruleForm}
-          isNew={!rules.some((item) => item.id === ruleForm.id)}
+          rule={effectiveRuleForm}
+          isNew={!rules.some((item) => item.id === effectiveRuleForm.id)}
           nodes={nodes}
           groupTree={settings?.group_tree || []}
           channels={channels}
           probes={settings?.test_catalog || []}
-          initialErrors={Object.fromEntries(
-            Object.entries(fieldErrors)
-              .filter(([key, message]) => key.startsWith(`rule:${ruleForm.id}:`) && Boolean(message))
-              .map(([key, message]) => [key.slice(`rule:${ruleForm.id}:`.length), message]),
-          )}
+          initialErrors={drawerInitialErrors}
           onDone={handleRuleDone}
-          onDelete={ruleForm.metric === OFFLINE_ALERT_RULE_ID ? undefined : () => removeRule(ruleForm.id)}
+          onDelete={
+            effectiveRuleForm.metric === OFFLINE_ALERT_RULE_ID
+              ? undefined
+              : () => removeRule(effectiveRuleForm.id)
+          }
           onClose={closeRuleDrawer}
         />
       ) : null}

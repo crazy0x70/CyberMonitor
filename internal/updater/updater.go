@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -223,6 +224,7 @@ func (c *Client) ApplyReleaseAsset(ctx context.Context, expectedVersion, downloa
 	if err := replaceExecutable(exePath, tmpBinary); err != nil {
 		return err
 	}
+	rememberReplacedExecutablePath(exePath)
 	return nil
 }
 
@@ -476,7 +478,7 @@ func lookupChecksum(contents, filename string) (string, error) {
 		if len(fields) != 2 {
 			continue
 		}
-		if fields[1] == filename {
+		if strings.TrimPrefix(fields[1], "*") == filename {
 			return fields[0], nil
 		}
 	}
@@ -539,6 +541,40 @@ func copyExecutableBackup(src, dst string) error {
 		_ = os.Remove(dst)
 		return err
 	}
+	return nil
+}
+
+var (
+	replacedExeMu              sync.Mutex
+	lastReplacedExecutablePath string
+)
+
+func rememberReplacedExecutablePath(path string) {
+	replacedExeMu.Lock()
+	lastReplacedExecutablePath = strings.TrimSpace(path)
+	replacedExeMu.Unlock()
+}
+
+func rememberedReplacedExecutablePath() string {
+	replacedExeMu.Lock()
+	defer replacedExeMu.Unlock()
+	return lastReplacedExecutablePath
+}
+
+func RestoreExecutableBackup() error {
+	targetPath := rememberedReplacedExecutablePath()
+	if targetPath == "" {
+		return fmt.Errorf("未记录待恢复的二进制路径")
+	}
+	backupPath := targetPath + ".backup"
+	if _, err := os.Stat(backupPath); err != nil {
+		return fmt.Errorf("读取二进制备份失败: %w", err)
+	}
+	if err := os.Rename(backupPath, targetPath); err != nil {
+		return fmt.Errorf("恢复二进制备份失败: %w", err)
+	}
+	syncDirForUpdate(filepath.Dir(targetPath))
+	rememberReplacedExecutablePath("")
 	return nil
 }
 

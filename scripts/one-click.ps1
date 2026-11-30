@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "crazy0x70/CyberMonitor"
 $InstallDir = Join-Path $env:ProgramData "CyberMonitor"
@@ -80,7 +80,7 @@ function Install-Binary([string]$Type, [string]$Ver) {
 
 function Protect-InstallDir {
   if (Test-Path $InstallDir) {
-    & icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+    & icacls $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
   }
 }
 
@@ -106,8 +106,9 @@ function Set-ServiceCommand([string]$Name, [string]$Display, [string]$CommandLin
     if ($result.ReturnValue -ne 0) { throw "Failed to update service $Name (code $($result.ReturnValue))" }
   } else {
     New-Service -Name $Name -DisplayName $Display -BinaryPathName $CommandLine -StartupType Automatic | Out-Null
-    & sc.exe failure $Name reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
   }
+  & sc.exe failure $Name reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+  & sc.exe failureflag $Name 1 | Out-Null
   Start-Service -Name $Name
 }
 
@@ -175,6 +176,7 @@ function Uninstall-Server([bool]$Keep) {
   if ($existing -match '-data-dir "([^"]*)"') { $dataDir = $Matches[1] }
   Remove-ServiceIfExists $ServerService
   Remove-Item -LiteralPath (Get-BinaryPath "server") -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath ((Get-BinaryPath "server") + ".backup") -Force -ErrorAction SilentlyContinue
   if ($Keep) {
     Write-Host "Data directory kept: $dataDir"
   } elseif ($dataDir -eq (Join-Path $InstallDir "data")) {
@@ -188,30 +190,96 @@ function Uninstall-Server([bool]$Keep) {
 
 # ---------- Agent ----------
 
+function Test-SmartctlInstalled {
+  return [bool]((Get-Command smartctl -ErrorAction SilentlyContinue) -or
+      (Test-Path "C:\Program Files\smartmontools\bin\smartctl.exe") -or
+      (Test-Path "C:\Program Files (x86)\smartmontools\bin\smartctl.exe"))
+}
+
 # Best-effort smartmontools installation for SMART disk metrics; never aborts install/upgrade.
 function Ensure-Smartmontools {
-  if ((Get-Command smartctl -ErrorAction SilentlyContinue) -or
-      (Test-Path "C:\Program Files\smartmontools\bin\smartctl.exe") -or
-      (Test-Path "C:\Program Files (x86)\smartmontools\bin\smartctl.exe")) {
+  if (Test-SmartctlInstalled) {
     return
   }
-  Write-Host "Attempting to install smartmontools (optional, for SMART disk details) ..."
+  Write-Host "Checking optional smartmontools for SMART disk telemetry ..."
   try {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-      & winget install --id smartmontools.smartmontools --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        Write-Warning "winget failed to install smartmontools (exit $LASTEXITCODE); continuing without SMART details."
+      $prevEAP = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        & winget install --id smartmontools.smartmontools --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+      } catch {} finally {
+        $ErrorActionPreference = $prevEAP
       }
-    } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
-      & choco install smartmontools -y --no-progress 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        Write-Warning "choco failed to install smartmontools (exit $LASTEXITCODE); continuing without SMART details."
+      if (Test-SmartctlInstalled) {
+        Write-Host "  smartmontools installed via winget."
+        return
       }
-    } else {
-      Write-Warning "Neither winget nor choco found; skipping smartmontools installation."
     }
+    if (Get-Command choco -ErrorAction SilentlyContinue) {
+      $prevEAP = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        & choco install smartmontools -y --no-progress 2>&1 | Out-Null
+      } catch {} finally {
+        $ErrorActionPreference = $prevEAP
+      }
+      if (Test-SmartctlInstalled) {
+        Write-Host "  smartmontools installed via Chocolatey."
+        return
+      }
+    }
+    # Fallback: download official Windows silent NSIS installer directly from GitHub Releases.
+    $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 "https://api.github.com/repos/smartmontools/smartmontools/releases/latest"
+    $asset = @($rel.assets) | Where-Object { $_.name -like "*.win32-setup.exe" } | Select-Object -First 1
+    if ($asset -and $asset.browser_download_url) {
+      New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+      Protect-InstallDir
+      $tmpExe = Join-Path $InstallDir (".smartmontools-setup-" + [guid]::NewGuid().ToString("N") + ".exe")
+      try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $asset.browser_download_url -OutFile $tmpExe
+        $verified = $false
+        $sig = Get-AuthenticodeSignature -LiteralPath $tmpExe -ErrorAction SilentlyContinue
+        if ($sig -and $sig.Status -eq "Valid") {
+          $verified = $true
+        } else {
+          $shaAsset = @($rel.assets) | Where-Object {
+            $_.name -eq ($asset.name + ".sha256") -or $_.name -eq ($asset.name + ".sha256sum") -or $_.name -eq "SHA256SUMS"
+          } | Select-Object -First 1
+          if ($shaAsset -and $shaAsset.browser_download_url) {
+            $shaRaw = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri $shaAsset.browser_download_url).Content
+            if ($shaRaw -is [byte[]]) { $shaRaw = [Text.Encoding]::ASCII.GetString($shaRaw) }
+            $expectedSha = ""
+            foreach ($line in ($shaRaw -split "`n")) {
+              if ($line -match '^([A-Fa-f0-9]{64})(?:\s+\*?(\S+))?') {
+                if (-not $Matches[2] -or $Matches[2] -eq $asset.name) {
+                  $expectedSha = $Matches[1].ToLowerInvariant()
+                  break
+                }
+              }
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmpExe).Hash.ToLowerInvariant()
+            if ($expectedSha -and $actualSha -eq $expectedSha) {
+              $verified = $true
+            }
+          }
+        }
+        if ($verified) {
+          Start-Process -FilePath $tmpExe -ArgumentList "/S" -Wait -WindowStyle Hidden
+        } else {
+          Write-Host "  Note: smartmontools installer verification failed; skipping."
+        }
+      } finally {
+        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-SmartctlInstalled) {
+        Write-Host "  smartmontools installed from official release."
+        return
+      }
+    }
+    Write-Host "  Note: smartmontools was skipped (optional); basic disk metrics remain enabled."
   } catch {
-    Write-Warning "Failed to install smartmontools (continuing without SMART details): $_"
+    Write-Host "  Note: smartmontools was skipped (optional); basic disk metrics remain enabled."
   }
 }
 
@@ -231,6 +299,7 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   Stop-IfRunning $AgentService
   Install-Binary "agent" $Ver
   Ensure-Smartmontools
+  Protect-InstallDir
   [IO.File]::WriteAllText($NodeIdFile, $Id)
   [IO.File]::WriteAllText($TokenFile, [string]$resp.agent_token)
 
@@ -246,7 +315,7 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
 
 function Uninstall-Agent {
   Remove-ServiceIfExists $AgentService
-  foreach ($f in @((Get-BinaryPath "agent"), $NodeIdFile, $TokenFile)) {
+  foreach ($f in @((Get-BinaryPath "agent"), ((Get-BinaryPath "agent") + ".backup"), $NodeIdFile, $TokenFile)) {
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
   }
   Remove-InstallDirIfEmpty

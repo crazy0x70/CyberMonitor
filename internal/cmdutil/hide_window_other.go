@@ -2,7 +2,16 @@
 
 package cmdutil
 
-import "os/exec"
+import (
+	"os/exec"
+	"time"
+)
 
-// HideWindow is a no-op on non-Windows platforms.
-func HideWindow(cmd *exec.Cmd) {}
+const defaultCmdWaitDelay = 500 * time.Millisecond
+
+// HideWindow configures subprocess wait safety on non-Windows platforms.
+func HideWindow(cmd *exec.Cmd) {
+	if cmd != nil && cmd.WaitDelay == 0 {
+		cmd.WaitDelay = defaultCmdWaitDelay
+	}
+}

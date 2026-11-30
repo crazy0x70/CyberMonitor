@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -41,7 +42,7 @@ func newTelegramNotifier(ch NotifyChannel) (Notifier, error) {
 	endpoint := strings.TrimSpace(ch.Config["api_endpoint"])
 	if endpoint == "" {
 		endpoint = defaultTelegramAPIEndpoint
-	} else if err := notifyValidateChannelURL(ch, endpoint); err != nil {
+	} else if err := validateNotifyBaseURL(endpoint, notifyChannelAllowsPrivate(ch)); err != nil {
 		// 保留静态校验的原因（含被拒地址与“允许内网地址”指引）。
 		return nil, fmt.Errorf("telegram API 地址无效: %w", err)
 	}
@@ -207,7 +208,7 @@ func (n *telegramNotifier) sendMessage(ctx context.Context, chatID int64, text s
 		}
 	}
 	var result telegramSendResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return fmt.Errorf("telegram 响应解析失败: %w", err)
 	}
 	if !result.Ok {

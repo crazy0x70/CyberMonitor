@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -248,13 +249,13 @@ func buildSystemStatus(store *Store, hub *Hub, monitor *systemStatusMonitor, now
 }
 
 // alertStatusCounts（A-10，只读、持读锁）计算当前告警聚合：
-//   - firing = 处于 FIRING 的 (阈值类规则, 节点) 数 + 当前离线告警中的节点数
-//     （s.alerted 中处于告警状态的条目；恢复通知补发挂起的不计）；
+//   - firing = 处于 FIRING 的 (已启用阈值类规则, 节点) 数 + 当前离线告警中的节点数
+//     （仅在内置 offline 规则启用且 AlertOfflineSec > 0 时统计 s.alerted；恢复通知补发挂起的不计）；
 //   - nodes = 上述涉及的去重节点数。
 //
-// 「阈值类规则」= metric 非 offline / expiry / traffic_quota 的规则（offline 由
+// 「阈值类规则」= 已启用且 metric 非 offline / expiry / traffic_quota 的规则（offline 由
 // s.alerted 驱动、从不写入 alertStates；expiry / traffic_quota 为提醒性质，不计入）。
-// 规则表中已不存在的规则 ID 同样不计。
+// 规则表中已停用或已不存在的规则 ID 同样不计。
 func (s *Store) alertStatusCounts() SystemStatusAlerts {
 	if s == nil {
 		return SystemStatusAlerts{}
@@ -264,6 +265,9 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 
 	thresholdRules := make(map[string]struct{}, len(s.settings.AlertRules))
 	for _, rule := range s.settings.AlertRules {
+		if !rule.Enabled {
+			continue
+		}
 		if rule.Metric == alertMetricOffline || rule.Metric == alertMetricExpiry || rule.Metric == alertMetricTrafficQuota {
 			continue
 		}
@@ -286,12 +290,14 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 		counts.Firing++
 		nodes[nodeID] = struct{}{}
 	}
-	for nodeID, state := range s.alerted {
-		if state.RecoveryPending {
-			continue
+	if s.offlineAlertRuleLocked().Enabled && s.settings.AlertOfflineSec > 0 {
+		for nodeID, state := range s.alerted {
+			if state.RecoveryPending {
+				continue
+			}
+			counts.Firing++
+			nodes[nodeID] = struct{}{}
 		}
-		counts.Firing++
-		nodes[nodeID] = struct{}{}
 	}
 	counts.Nodes = len(nodes)
 	return counts
@@ -318,8 +324,12 @@ func systemStatusDataDir(store *Store, monitor *systemStatusMonitor, now time.Ti
 	} else {
 		result.TSDBBytes = dirSizeBytes(historyDir)
 	}
-	if usage, err := disk.Usage(filepath.Dir(statePath)); err == nil && usage != nil && usage.Free >= 0 {
-		result.FreeBytes = int64(usage.Free)
+	if usage, err := disk.Usage(filepath.Dir(statePath)); err == nil && usage != nil {
+		if usage.Free > math.MaxInt64 {
+			result.FreeBytes = math.MaxInt64
+		} else {
+			result.FreeBytes = int64(usage.Free)
+		}
 	}
 	return result
 }

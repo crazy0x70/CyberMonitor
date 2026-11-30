@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -36,14 +37,15 @@ var (
 )
 
 var (
-	pingLossRegex           = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)%\s*(?:packet\s+)?loss`)
-	pingTxRxRegex           = regexp.MustCompile(`(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received`)
-	pingWindowsCountRegex   = regexp.MustCompile(`(?is)sent\s*=\s*(\d+).*received\s*=\s*(\d+)`)
-	pingChineseCountRegex   = regexp.MustCompile(`(?is)已发送\s*=\s*(\d+).*已接收\s*=\s*(\d+)`)
-	pingWindowsAverageRegex = regexp.MustCompile(`Average\s*=\s*(\d+(?:\.\d+)?)\s*ms`)
-	pingUnixAverageRegex    = regexp.MustCompile(`=\s*(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)`)
-	pingReplyTimeRegex      = regexp.MustCompile(`(?i)\btime[=<]\s*(\d+(?:\.\d+)?)\s*ms\b`)
-	pingCountRegexes        = []*regexp.Regexp{pingTxRxRegex, pingWindowsCountRegex, pingChineseCountRegex}
+	pingLossRegex             = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)%\s*(?:packet\s+)?loss`)
+	pingTxRxRegex             = regexp.MustCompile(`(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received`)
+	pingWindowsCountRegex     = regexp.MustCompile(`(?is)sent\s*=\s*(\d+).*received\s*=\s*(\d+)`)
+	pingChineseCountRegex     = regexp.MustCompile(`(?is)已发送\s*=\s*(\d+).*已接收\s*=\s*(\d+)`)
+	pingWindowsAverageRegex   = regexp.MustCompile(`(?i)(?:Average|平均)\s*=\s*(\d+(?:\.\d+)?)\s*ms`)
+	pingWindowsReplyTimeRegex = regexp.MustCompile(`(?i)([=<])\s*(\d+(?:\.\d+)?)\s*ms`)
+	pingUnixAverageRegex      = regexp.MustCompile(`=\s*(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)`)
+	pingReplyTimeRegex        = regexp.MustCompile(`(?i)\btime[=<]\s*(\d+(?:\.\d+)?)\s*ms\b`)
+	pingCountRegexes          = []*regexp.Regexp{pingTxRxRegex, pingWindowsCountRegex, pingChineseCountRegex}
 )
 
 func ParseNetTests(raw string) []metrics.NetworkTestConfig {
@@ -279,6 +281,16 @@ var pingPathOnce = sync.OnceValue(func() string {
 	return path
 })
 
+var ping6PathOnce = sync.OnceValue(func() string {
+	if path, err := exec.LookPath("ping6"); err == nil && path != "" {
+		return path
+	}
+	if _, err := os.Stat("/sbin/ping6"); err == nil {
+		return "/sbin/ping6"
+	}
+	return ""
+})
+
 // var 仅为允许测试注入 panic/故障探测函数。
 var pingHost = func(ctx context.Context, host string) (*float64, float64, string, string) {
 	if err := validateProbeHost(host); err != nil {
@@ -508,13 +520,32 @@ func isValidDNSLabel(label string) bool {
 }
 
 func newPingCommand(ctx context.Context, pingPath string, host string) *exec.Cmd {
+	return newPingCommandForOS(ctx, runtime.GOOS, pingPath, ping6PathOnce(), host)
+}
+
+func newPingCommandForOS(ctx context.Context, goos, pingPath, ping6Path, host string) *exec.Cmd {
 	count := strconv.Itoa(pingSampleCount)
+	isIPv6 := strings.Contains(host, ":")
 	var cmd *exec.Cmd
-	switch runtime.GOOS {
+	switch goos {
 	case "windows":
 		cmd = exec.CommandContext(ctx, pingPath, "-n", count, "-w", "2000", host)
 	case "darwin":
-		cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2000", host)
+		if isIPv6 {
+			p6 := strings.TrimSpace(ping6Path)
+			if p6 == "" {
+				p6 = "/sbin/ping6"
+			}
+			cmd = exec.CommandContext(ctx, p6, "-c", count, host)
+		} else {
+			cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2000", host)
+		}
+	case "freebsd":
+		if isIPv6 {
+			cmd = exec.CommandContext(ctx, pingPath, "-6", "-c", count, host)
+		} else {
+			cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2000", host)
+		}
 	default:
 		cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2", host)
 	}
@@ -523,8 +554,12 @@ func newPingCommand(ctx context.Context, pingPath string, host string) *exec.Cmd
 }
 
 func parsePingOutput(output string) (*float64, float64, string, string) {
-	packetLoss, lossParsed := parsePacketLoss(output)
-	latency := parsePingLatency(output)
+	return parsePingOutputForOS(runtime.GOOS, output)
+}
+
+func parsePingOutputForOS(goos, output string) (*float64, float64, string, string) {
+	packetLoss, lossParsed := parsePacketLossForOS(goos, output)
+	latency := parsePingLatencyForOS(goos, output)
 	status, loss := resolvePingStatus(output, packetLoss, lossParsed, latency)
 	if loss >= 100 || status != "ok" {
 		latency = nil
@@ -552,6 +587,10 @@ func resolvePingStatus(output string, packetLoss float64, lossParsed bool, laten
 }
 
 func parsePacketLoss(output string) (float64, bool) {
+	return parsePacketLossForOS(runtime.GOOS, output)
+}
+
+func parsePacketLossForOS(goos, output string) (float64, bool) {
 	loss, ok := parsePacketLossPercent(output)
 	if ok && loss != 0 {
 		return loss, true
@@ -563,6 +602,12 @@ func parsePacketLoss(output string) (float64, bool) {
 	}
 	if ok {
 		return loss, true
+	}
+	if goos == "windows" {
+		replyCount := len(extractWindowsReplyRTTs(output))
+		if replyCount > 0 && replyCount <= pingSampleCount {
+			return float64(pingSampleCount-replyCount) * 100 / float64(pingSampleCount), true
+		}
 	}
 	return 0, false
 }
@@ -590,9 +635,45 @@ func parsePacketLossCounts(output string, pattern *regexp.Regexp) (float64, bool
 	return packetLossFromCounts(matches[1], matches[2]), true
 }
 
+func extractWindowsReplyRTTs(output string) []float64 {
+	var rtts []float64
+	for _, line := range strings.Split(output, "\n") {
+		matches := pingWindowsReplyTimeRegex.FindAllStringSubmatch(line, -1)
+		// Summary lines contain three RTT values (Minimum/Maximum/Average); reply lines contain one.
+		if len(matches) != 1 {
+			continue
+		}
+		val, err := strconv.ParseFloat(matches[0][2], 64)
+		if err != nil {
+			continue
+		}
+		if matches[0][1] == "<" && val <= 1 {
+			val = 0.5
+		}
+		rtts = append(rtts, val)
+	}
+	return rtts
+}
+
 func parsePingLatency(output string) *float64 {
-	if runtime.GOOS == "windows" {
-		return parseLatencyFromPattern(output, pingWindowsAverageRegex, 1)
+	return parsePingLatencyForOS(runtime.GOOS, output)
+}
+
+func parsePingLatencyForOS(goos, output string) *float64 {
+	if goos == "windows" {
+		if latency := parseLatencyFromPattern(output, pingWindowsAverageRegex, 1); latency != nil {
+			return latency
+		}
+		rtts := extractWindowsReplyRTTs(output)
+		if len(rtts) == 0 {
+			return nil
+		}
+		var sum float64
+		for _, v := range rtts {
+			sum += v
+		}
+		avg := sum / float64(len(rtts))
+		return &avg
 	}
 	if latency := parseLatencyFromPattern(output, pingUnixAverageRegex, 2); latency != nil {
 		return latency

@@ -17,7 +17,10 @@ import (
 	"cyber_monitor/internal/cmdutil"
 )
 
-const windowsGPUDynamicThrottleInterval = 15 * time.Second
+const (
+	windowsGPUDynamicThrottleInterval = 15 * time.Second
+	windowsPowerShellUTF8Prefix       = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; "
+)
 
 type windowsGPUStaticAdapter struct {
 	Index             int
@@ -82,21 +85,52 @@ if ($sys -and $sys.TotalPhysicalMemory) {
 $dxReg = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\DirectX' -Name 'Version' -ErrorAction SilentlyContinue).Version
 $regMap = @{}
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
-  $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-  if ($p -and $p.DriverDesc) {
-    $mem = 0
-    if ($p.'HardwareInformation.qwMemorySize' -is [uint64] -or $p.'HardwareInformation.qwMemorySize' -is [int64] -or $p.'HardwareInformation.qwMemorySize' -is [int]) {
-      $mem = [uint64]$p.'HardwareInformation.qwMemorySize'
-    } elseif ($p.'HardwareInformation.MemorySize' -is [byte[]] -and $p.'HardwareInformation.MemorySize'.Length -ge 4) {
-      $mem = [uint64][BitConverter]::ToUInt32($p.'HardwareInformation.MemorySize', 0)
-    } elseif ($p.'HardwareInformation.MemorySize') {
-      $mem = [uint64]$p.'HardwareInformation.MemorySize'
+  try {
+    $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+    if ($p -and $p.DriverDesc) {
+      $mem = [uint64]0
+      if ($null -ne $p.'HardwareInformation.qwMemorySize') {
+        $rawMem = $p.'HardwareInformation.qwMemorySize'
+        if ($rawMem -is [byte[]]) {
+          if ($rawMem.Length -ge 8) {
+            $mem = [uint64][BitConverter]::ToUInt64($rawMem, 0)
+          } elseif ($rawMem.Length -ge 4) {
+            $mem = [uint64][BitConverter]::ToUInt32($rawMem, 0)
+          }
+        } elseif ($rawMem -is [uint64]) {
+          $mem = $rawMem
+        } elseif ($rawMem -is [int]) {
+          $mem = [uint64][BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawMem), 0)
+        } elseif ($rawMem -is [int64]) {
+          $mem = [uint64][BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$rawMem), 0)
+        } else {
+          $mem = [uint64]$rawMem
+        }
+      }
+      if ($mem -eq 0 -and $null -ne $p.'HardwareInformation.MemorySize') {
+        $rawMem = $p.'HardwareInformation.MemorySize'
+        if ($rawMem -is [byte[]]) {
+          if ($rawMem.Length -ge 8) {
+            $mem = [uint64][BitConverter]::ToUInt64($rawMem, 0)
+          } elseif ($rawMem.Length -ge 4) {
+            $mem = [uint64][BitConverter]::ToUInt32($rawMem, 0)
+          }
+        } elseif ($rawMem -is [uint64]) {
+          $mem = $rawMem
+        } elseif ($rawMem -is [int]) {
+          $mem = [uint64][BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawMem), 0)
+        } elseif ($rawMem -is [int64]) {
+          $mem = [uint64][BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$rawMem), 0)
+        } else {
+          $mem = [uint64]$rawMem
+        }
+      }
+      $key = ([string]$p.DriverDesc).Trim().ToLowerInvariant()
+      if (-not $regMap.ContainsKey($key) -or $mem -gt $regMap[$key].mem) {
+        $regMap[$key] = @{ mem = $mem; ver = [string]$p.DriverVersion; date = [string]$p.DriverDate }
+      }
     }
-    $key = ([string]$p.DriverDesc).Trim().ToLowerInvariant()
-    if (-not $regMap.ContainsKey($key) -or $mem -gt $regMap[$key].mem) {
-      $regMap[$key] = @{ mem = $mem; ver = [string]$p.DriverVersion; date = [string]$p.DriverDate }
-    }
-  }
+  } catch {}
 }
 $adapters = @()
 Get-CimInstance Win32_VideoController | ForEach-Object {
@@ -158,29 +192,106 @@ func isIgnoredVirtualGPUName(name, vendor string) bool {
 	if combined == "" {
 		return true
 	}
+	if strings.Contains(combined, "virtual") {
+		return true
+	}
 	ignored := []string{
 		"microsoft basic display",
+		"microsoft basic render",
 		"microsoft hyper-v",
 		"microsoft remote display",
 		"remote desktop",
-		"parsec virtual",
-		"virtual desktop monitor",
-		"vmware svga",
-		"red hat qxl",
-		"virtio",
-		"citrix",
-		"aspeed",
-		"matrox g200",
-		"bochs",
-		"cirrus",
+		"indirect display",
+		"iddsample",
+		"iddcx",
+		"mttvdd",
+		"luminoncore",
+		"gameviewer",
+		"uu远程",
+		"spacedesk",
+		"sunshine",
+		"moonlight",
+		"deskin",
+		"rustdesk",
+		"anydesk",
+		"teamviewer",
+		"splashtop",
+		"raylink",
+		"parsec",
 		"oray",
 		"sunlogin",
 		"todesk",
+		"citrix",
+		"duet display",
+		"amyuni",
+		"usb mobile monitor",
+		"usb display",
+		"displaylink",
+		"mirror driver",
+		"dummy",
+		"vmware",
+		"red hat",
+		"qxl",
+		"virtio",
+		"aspeed",
+		"matrox",
+		"bochs",
+		"cirrus",
 	}
 	for _, token := range ignored {
 		if strings.Contains(combined, token) {
 			return true
 		}
+	}
+	return false
+}
+
+func isHardwareWindowsGPUPnPID(pnpDeviceID, normalizedVendor string) bool {
+	pnp := strings.ToUpper(strings.TrimSpace(pnpDeviceID))
+	if pnp == "" {
+		// Defer to name/vendor filtering when PnP ID is absent (e.g. minimal fixtures).
+		return true
+	}
+	for _, softwarePrefix := range []string{`ROOT\`, `SWD\`, `UMB\`, `USB\`, `DISPLAY\`, `HID\`, `BTHENUM\`} {
+		if strings.HasPrefix(pnp, softwarePrefix) {
+			return false
+		}
+	}
+	if strings.HasPrefix(pnp, `PCI\`) {
+		for _, ven := range []string{
+			"VEN_10DE", // NVIDIA
+			"VEN_1002", // AMD / ATI
+			"VEN_8086", // Intel
+			"VEN_1ED5", // Moore Threads
+			"VEN_19E5", // Huawei
+			"VEN_1D94", // Hygon
+			"VEN_168C", // Qualcomm
+			"VEN_5143", // Qualcomm
+			"VEN_6766", // Glenfly / Zhaoxin
+		} {
+			if strings.Contains(pnp, ven) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(pnp, `VMBUS\`) {
+		// Allow Hyper-V GPU-PV pass-through only for real GPU silicon vendors.
+		switch normalizedVendor {
+		case "NVIDIA", "AMD", "Intel", "Moore Threads":
+			return true
+		default:
+			return false
+		}
+	}
+	if strings.HasPrefix(pnp, `ACPI\`) {
+		upperVendor := strings.ToUpper(normalizedVendor)
+		return strings.Contains(pnp, "QCOM") ||
+			strings.Contains(pnp, "ADRENO") ||
+			strings.Contains(upperVendor, "QUALCOMM") ||
+			strings.Contains(upperVendor, "ADRENO") ||
+			strings.Contains(upperVendor, "SNAPDRAGON") ||
+			strings.Contains(upperVendor, "APPLE")
 	}
 	return false
 }
@@ -194,6 +305,8 @@ func normalizeGPUVendor(raw, name string) string {
 		return "AMD"
 	case strings.Contains(combined, "intel") || strings.Contains(combined, "arc ") || strings.Contains(combined, "iris") || strings.Contains(combined, "uhd graphics"):
 		return "Intel"
+	case strings.Contains(combined, "moore threads") || strings.Contains(combined, "mthreads"):
+		return "Moore Threads"
 	case strings.Contains(combined, "apple"):
 		return "Apple"
 	default:
@@ -247,7 +360,7 @@ func parseWindowsGPUStaticJSON(raw string) ([]windowsGPUStaticAdapter, error) {
 	for _, rawAdapter := range payload.Adapters {
 		name := cleanGPUText(rawAdapter.Name, 160)
 		vendor := normalizeGPUVendor(rawAdapter.Vendor, name)
-		if name == "" || isIgnoredVirtualGPUName(name, vendor) {
+		if name == "" || isIgnoredVirtualGPUName(name, vendor) || !isHardwareWindowsGPUPnPID(rawAdapter.PNPDeviceID, vendor) {
 			continue
 		}
 		driverVer := cleanGPUText(rawAdapter.DriverVersion, 64)
@@ -271,9 +384,24 @@ func parseWindowsGPUDynamicJSON(raw string) (map[int]*windowsGPUDynamicAgg, erro
 	if trimmed == "" {
 		return nil, nil
 	}
-	var payload windowsGPUDynamicPayload
-	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+	var envelope struct {
+		Engines json.RawMessage `json:"engines"`
+		Memory  json.RawMessage `json:"memory"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
 		return nil, err
+	}
+	engines, err := unmarshalWindowsPayloadSlice[windowsGPUEngineSample](envelope.Engines)
+	if err != nil {
+		return nil, err
+	}
+	memory, err := unmarshalWindowsPayloadSlice[windowsGPUMemorySample](envelope.Memory)
+	if err != nil {
+		return nil, err
+	}
+	payload := windowsGPUDynamicPayload{
+		Engines: engines,
+		Memory:  memory,
 	}
 	result := make(map[int]*windowsGPUDynamicAgg)
 	getAgg := func(phys int) *windowsGPUDynamicAgg {
@@ -453,7 +581,8 @@ func mergeWindowsAndNVIDIAGPUs(
 func runPowerShellJSON(timeout time.Duration, script string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	fullScript := windowsPowerShellUTF8Prefix + script
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", fullScript)
 	cmdutil.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -494,7 +623,7 @@ func (c *Collector) collectWindowsGPUs(now time.Time, nvidiaPath string, include
 
 	var dynamic map[int]*windowsGPUDynamicAgg
 	if len(c.winGPUAdapters) > 0 {
-		needDynamic := len(nvidiaGPUs) == 0 || c.winGPUDynamicAt.IsZero() || now.Sub(c.winGPUDynamicAt) >= windowsGPUDynamicThrottleInterval
+		needDynamic := c.winGPUDynamicAt.IsZero() || now.Sub(c.winGPUDynamicAt) >= windowsGPUDynamicThrottleInterval
 		if needDynamic {
 			if rawDyn, err := runPowerShellJSON(2500*time.Millisecond, windowsGPUDynamicPS); err == nil {
 				if parsed, parseErr := parseWindowsGPUDynamicJSON(rawDyn); parseErr == nil {

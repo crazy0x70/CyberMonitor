@@ -9,6 +9,7 @@ import {
 } from "@/components/admin-section-panel";
 import { Button } from "@/components/ui/button";
 import {
+  adminPrimaryButtonClass,
   adminSegmentedItemActiveClass,
   adminSegmentedItemClass,
   adminSegmentedItemInactiveClass,
@@ -123,15 +124,18 @@ export interface DashboardResourceHotspot {
   valuePct: number;
 }
 
-// 资源热点：CPU / 内存 / 磁盘（B-06 D-02：磁盘 = Σ已用 / Σ总量，服务器总硬盘
-// 口径）使用率 ≥ threshold 的指标各占一行，按当前值降序；数据从节点快照派生
-// （离线节点按最后一次上报值参与）。
+// 资源热点：在线节点的 CPU / 内存 / 磁盘（B-06 D-02：磁盘 = Σ已用 / Σ总量，
+// 服务器总硬盘口径）使用率 ≥ threshold 的指标各占一行，按当前值降序；离线节点跳过，
+// 避免最后一次上报的陈旧高占用长期霸占热点榜。
 export function deriveDashboardResourceHotspots(
   nodes: readonly NodeView[],
   threshold = 80,
 ): DashboardResourceHotspot[] {
   const hotspots: DashboardResourceHotspot[] = [];
   for (const node of nodes) {
+    if (node.status !== "online") {
+      continue;
+    }
     const stats = node.stats;
     if (!stats) {
       continue;
@@ -734,7 +738,7 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
             </p>
           </div>
           <Button
-            className="h-11 w-full shrink-0 bg-[#0057e6] hover:bg-[#0048c2] sm:h-9 sm:w-auto dark:bg-[#0057e6] dark:hover:bg-[#0048c2]"
+            className={cn(adminPrimaryButtonClass, "h-11 w-full shrink-0 sm:h-9 sm:w-auto")}
             onClick={() =>
               onNavigate(endpointReady ? "servers" : "settings", endpointReady ? null : "agent")
             }
@@ -807,6 +811,7 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
                   key={item.value}
                   type="button"
                   variant={null}
+                  aria-pressed={probeRange === item.value}
                   className={cn(
                     adminSegmentedItemClass,
                     "sm:min-w-[64px] sm:flex-none",

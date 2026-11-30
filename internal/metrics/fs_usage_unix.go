@@ -2,7 +2,10 @@
 
 package metrics
 
-import "syscall"
+import (
+	"fmt"
+	"syscall"
+)
 
 var statFilesystemUsage = defaultStatFilesystemUsage
 
@@ -11,9 +14,21 @@ func defaultStatFilesystemUsage(path string) (filesystemUsage, error) {
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return filesystemUsage{}, err
 	}
-	total := stat.Blocks * uint64(stat.Bsize)
-	used := (stat.Blocks - stat.Bfree) * uint64(stat.Bsize)
-	free := stat.Bfree * uint64(stat.Bsize)
+	return computeFilesystemUsage(stat.Blocks, stat.Bfree, statfsBlockSize(&stat))
+}
+
+func computeFilesystemUsage(blocks, bfree uint64, bsize int64) (filesystemUsage, error) {
+	if bsize <= 0 {
+		return filesystemUsage{}, fmt.Errorf("invalid filesystem block size: %d", bsize)
+	}
+	unit := uint64(bsize)
+	var usedBlocks uint64
+	if blocks > bfree {
+		usedBlocks = blocks - bfree
+	}
+	total := blocks * unit
+	used := usedBlocks * unit
+	free := bfree * unit
 	return filesystemUsage{
 		Total:       total,
 		Used:        used,

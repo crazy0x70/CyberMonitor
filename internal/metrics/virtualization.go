@@ -17,6 +17,28 @@ import (
 
 const virtCmdTimeout = 1500 * time.Millisecond
 
+const azureHyperVChassisAssetTag = "7783-7084-3265-9085-8269-3286-77"
+
+type dmiSnapshot struct {
+	ProductName     string
+	ProductFamily   string
+	SysVendor       string
+	BoardVendor     string
+	BoardName       string
+	BIOSVendor      string
+	BIOSVersion     string
+	ChassisVendor   string
+	ChassisAssetTag string
+	Clocksource     string
+}
+
+type windowsVirtProbe struct {
+	HyperVGuestKVP    bool
+	HyperVGenCounter  bool
+	DMI               dmiSnapshot
+	PCIDeviceIDs      []string
+}
+
 // IsPhysicalHostMarker reports whether raw represents an explicit "physical / bare-metal / none"
 // value that should hide virtualization on the public status page.
 func IsPhysicalHostMarker(raw string) bool {
@@ -37,28 +59,31 @@ func NormalizeVirtualizationLabel(raw string) string {
 	}
 	lower := strings.ToLower(trimmed)
 	switch lower {
-	case "kvm", "kvm-clock", "proxmox", "ovirt", "rhev", "openstack", "nutanix", "ahv",
+	case "kvm", "kvm-clock", "proxmox", "pve", "ovirt", "rhev", "openstack", "nutanix", "ahv",
 		"google", "gce", "google compute engine", "amazon", "amazon ec2",
 		"alibaba", "alibaba cloud", "aliyun", "tencent", "tencent cloud",
-		"digitalocean", "vultr", "linode", "akamai", "hetzner":
+		"huawei", "huawei cloud", "volcengine", "bytedance", "ucloud", "baidu cloud", "oracle cloud",
+		"digitalocean", "vultr", "linode", "akamai", "hetzner", "ovh", "scaleway", "upcloud", "contabo":
 		return "KVM"
-	case "xen", "xen-hvm", "xen-pv", "xen-domu", "xenhvm", "hvm domu":
+	case "xen", "xen-hvm", "xen-pv", "xen-domu", "xenhvm", "hvm domu", "xenserver", "xcp-ng":
 		return "Xen"
 	case "lxc", "lxc-libvirt":
 		return "LXC"
 	case "lxd":
 		return "LXD"
+	case "incus":
+		return "Incus"
 	case "openvz", "vz", "virtuozzo":
 		return "OpenVZ"
-	case "vmware", "esxi", "vsphere":
+	case "vmware", "esxi", "vsphere", "vmware workstation", "vmware fusion":
 		return "VMware"
-	case "microsoft", "hyperv", "hyper-v", "hv", "virtualpc":
+	case "microsoft", "hyperv", "hyper-v", "hv", "virtualpc", "azure", "microsoft azure":
 		return "Hyper-V"
 	case "oracle", "vbox", "virtualbox", "innotek":
 		return "VirtualBox"
 	case "qemu", "bochs", "tcg":
 		return "QEMU"
-	case "parallels":
+	case "parallels", "prl_hyperv":
 		return "Parallels"
 	case "bhyve":
 		return "bhyve"
@@ -68,19 +93,37 @@ func NormalizeVirtualizationLabel(raw string) string {
 		return "Podman"
 	case "kubepods", "kubernetes":
 		return "Kubernetes"
+	case "containerd":
+		return "containerd"
 	case "systemd-nspawn", "nspawn":
 		return "systemd-nspawn"
-	case "wsl":
+	case "wsl", "wsl2":
 		return "WSL"
 	case "jail", "freebsd-jail":
 		return "Jail"
-	case "apple", "apple virtualization", "virtualmac", "vz-macos":
+	case "zone", "solaris-zone", "smartos-zone":
+		return "Zone"
+	case "apple", "apple virtualization", "virtualmac", "vz-macos", "utm", "tart":
 		return "Apple Virtualization"
+	case "firecracker":
+		return "Firecracker"
+	case "cloud-hypervisor", "cloud hypervisor":
+		return "Cloud Hypervisor"
+	case "acrn":
+		return "ACRN"
+	case "vmm", "openbsd vmm":
+		return "OpenBSD VMM"
+	case "nvmm":
+		return "NVMM"
+	case "gvisor", "runsc":
+		return "gVisor"
+	case "kata", "kata-containers":
+		return "Kata"
 	case "uml":
 		return "UML"
 	case "zvm", "z/vm":
 		return "z/VM"
-	case "powervm", "pseries":
+	case "powervm", "pseries", "ibm powervm":
 		return "PowerVM"
 	default:
 		return ""
@@ -127,20 +170,32 @@ func detectVirtualizationLinux(hostRoot string, hostInfo *host.InfoStat) string 
 	}
 
 	// 3. DMI / SMBIOS + clocksource inspection.
-	productName := readLinuxDMIField(root, "product_name")
-	sysVendor := readLinuxDMIField(root, "sys_vendor")
-	boardVendor := readLinuxDMIField(root, "board_vendor")
-	biosVendor := readLinuxDMIField(root, "bios_vendor")
-	chassisVendor := readLinuxDMIField(root, "chassis_vendor")
 	clocksource := strings.ToLower(
 		readSmallTextFile(filepath.Join(root, "sys", "devices", "system", "clocksource", "clocksource0", "current_clocksource"), 512) + " " +
 			readSmallTextFile(filepath.Join(root, "sys", "devices", "system", "clocksource", "clocksource0", "available_clocksource"), 1024),
 	)
-	if virt := classifyDMIAndClocksource(productName, sysVendor, boardVendor, biosVendor, chassisVendor, clocksource); virt != "" {
+	snap := dmiSnapshot{
+		ProductName:     readLinuxDMIField(root, "product_name"),
+		ProductFamily:   readLinuxDMIField(root, "product_family"),
+		SysVendor:       readLinuxDMIField(root, "sys_vendor"),
+		BoardVendor:     readLinuxDMIField(root, "board_vendor"),
+		BoardName:       readLinuxDMIField(root, "board_name"),
+		BIOSVendor:      readLinuxDMIField(root, "bios_vendor"),
+		BIOSVersion:     readLinuxDMIField(root, "bios_version"),
+		ChassisVendor:   readLinuxDMIField(root, "chassis_vendor"),
+		ChassisAssetTag: readLinuxDMIField(root, "chassis_asset_tag"),
+		Clocksource:     clocksource,
+	}
+	if virt := classifyDMIInfo(snap); virt != "" {
 		return virt
 	}
 
-	// 4. ARM64 / Device-Tree hypervisor node.
+	// 4. Hyper-V VMBus sysfs check (Linux is never a Hyper-V Root Partition).
+	if hasNonEmptyDir(filepath.Join(root, "sys", "bus", "vmbus", "devices")) {
+		return "Hyper-V"
+	}
+
+	// 5. ARM64 / Device-Tree hypervisor node.
 	if dt := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "device-tree", "hypervisor", "compatible"), 4096)); dt != "" {
 		switch {
 		case strings.Contains(dt, "kvm"):
@@ -151,10 +206,12 @@ func detectVirtualizationLinux(hostRoot string, hostInfo *host.InfoStat) string 
 			return "VMware"
 		case strings.Contains(dt, "microsoft,hyperv") || strings.Contains(dt, "hyperv"):
 			return "Hyper-V"
+		case strings.Contains(dt, "apple"):
+			return "Apple Virtualization"
 		}
 	}
 
-	// 5. Clocksource fallback.
+	// 6. Clocksource fallback.
 	switch {
 	case strings.Contains(clocksource, "kvm-clock"):
 		return "KVM"
@@ -164,7 +221,26 @@ func detectVirtualizationLinux(hostRoot string, hostInfo *host.InfoStat) string 
 		return "Xen"
 	}
 
-	// 6. Native-only fallbacks (never run inside -host-root container so container markers cannot leak onto host).
+	// 7. PCI hypervisor vendor fallback (covers VPS providers that overwrite SMBIOS strings).
+	if virt := detectLinuxPCIVirtualization(root); virt != "" {
+		return virt
+	}
+
+	// 8. IBM PowerVM / z/VM / UML fallbacks via /proc/cpuinfo & /proc/sysinfo.
+	if cpuinfo := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "cpuinfo"), 16384)); cpuinfo != "" {
+		switch {
+		case strings.Contains(cpuinfo, "powervm") || strings.Contains(cpuinfo, "ibm pseries"):
+			return "PowerVM"
+		case strings.Contains(cpuinfo, "ibm/s390"):
+			if sysinfo := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "sysinfo"), 8192)); strings.Contains(sysinfo, "z/vm") {
+				return "z/VM"
+			}
+		case strings.Contains(cpuinfo, "user mode linux"):
+			return "UML"
+		}
+	}
+
+	// 9. Native-only fallbacks (never run inside -host-root container so container markers cannot leak onto host).
 	if !hasHostRoot {
 		if bin, err := exec.LookPath("systemd-detect-virt"); err == nil && bin != "" {
 			out, _ := runQuickCommand(virtCmdTimeout, bin)
@@ -186,6 +262,22 @@ func detectVirtualizationLinux(hostRoot string, hostInfo *host.InfoStat) string 
 	return ""
 }
 
+func detectLinuxPCIVirtualization(root string) string {
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	entries, err := os.ReadDir(pciDir)
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	vendors := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		v := strings.TrimSpace(readSmallTextFile(filepath.Join(pciDir, entry.Name(), "vendor"), 64))
+		if v != "" {
+			vendors = append(vendors, v)
+		}
+	}
+	return classifyPCIVendorIDs(vendors)
+}
+
 func detectLinuxContainer(root string) string {
 	// Check PID 1 environ for container=<val>.
 	if envBytes := readSmallBytes(filepath.Join(root, "proc", "1", "environ"), 16384); len(envBytes) > 0 {
@@ -204,9 +296,12 @@ func detectLinuxContainer(root string) string {
 		return "OpenVZ"
 	}
 
-	// WSL: kernel osrelease or /proc/version mentions microsoft/wsl.
+	// WSL & gVisor: inspect kernel osrelease and /proc/version.
 	osRelease := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "sys", "kernel", "osrelease"), 512))
 	procVersion := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "version"), 1024))
+	if strings.Contains(procVersion, "gvisor") || strings.Contains(osRelease, "gvisor") {
+		return "gVisor"
+	}
 	if strings.Contains(osRelease, "microsoft") || strings.Contains(osRelease, "wsl") ||
 		strings.Contains(procVersion, "microsoft") || strings.Contains(procVersion, "wsl") {
 		return "WSL"
@@ -230,6 +325,8 @@ func detectLinuxContainer(root string) string {
 	// PID 1 cgroup patterns.
 	if cgroup := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "1", "cgroup"), 16384)); cgroup != "" {
 		switch {
+		case strings.Contains(cgroup, "incus.payload") || strings.Contains(cgroup, "/incus/"):
+			return "Incus"
 		case strings.Contains(cgroup, "lxc.payload") || strings.Contains(cgroup, "/lxc/"):
 			return "LXC"
 		case strings.Contains(cgroup, "/lxd/"):
@@ -240,6 +337,8 @@ func detectLinuxContainer(root string) string {
 			return "Podman"
 		case strings.Contains(cgroup, "/docker/") || strings.Contains(cgroup, "/docker-"):
 			return "Docker"
+		case strings.Contains(cgroup, "/containerd/"):
+			return "containerd"
 		}
 	}
 
@@ -254,14 +353,51 @@ func readLinuxDMIField(root, field string) string {
 }
 
 func classifyDMIAndClocksource(productName, sysVendor, boardVendor, biosVendor, chassisVendor, clocksource string) string {
-	prodLower := strings.ToLower(strings.TrimSpace(productName))
-	biosLower := strings.ToLower(strings.TrimSpace(biosVendor))
-	combined := strings.ToLower(strings.Join([]string{productName, sysVendor, boardVendor, biosVendor, chassisVendor}, " "))
+	return classifyDMIInfo(dmiSnapshot{
+		ProductName:   productName,
+		SysVendor:     sysVendor,
+		BoardVendor:   boardVendor,
+		BIOSVendor:    biosVendor,
+		ChassisVendor: chassisVendor,
+		Clocksource:   clocksource,
+	})
+}
+
+func classifyDMIInfo(snap dmiSnapshot) string {
+	assetTag := strings.TrimSpace(snap.ChassisAssetTag)
+	if assetTag == azureHyperVChassisAssetTag {
+		return "Hyper-V"
+	}
+
+	prodLower := strings.ToLower(strings.TrimSpace(snap.ProductName))
+	familyLower := strings.ToLower(strings.TrimSpace(snap.ProductFamily))
+	boardNameLower := strings.ToLower(strings.TrimSpace(snap.BoardName))
+	biosLower := strings.ToLower(strings.TrimSpace(snap.BIOSVendor + " " + snap.BIOSVersion))
+	clockLower := strings.ToLower(strings.TrimSpace(snap.Clocksource))
+	combined := strings.ToLower(strings.Join([]string{
+		snap.ProductName,
+		snap.ProductFamily,
+		snap.SysVendor,
+		snap.BoardVendor,
+		snap.BoardName,
+		snap.BIOSVendor,
+		snap.BIOSVersion,
+		snap.ChassisVendor,
+		snap.ChassisAssetTag,
+	}, " "))
 	if strings.TrimSpace(combined) == "" {
 		return ""
 	}
 
 	switch {
+	case strings.Contains(combined, "firecracker"):
+		return "Firecracker"
+	case strings.Contains(combined, "cloud-hypervisor") || strings.Contains(combined, "cloud hypervisor"):
+		return "Cloud Hypervisor"
+	case containsWord(combined, "acrn"):
+		return "ACRN"
+	case strings.Contains(combined, "kata"):
+		return "Kata"
 	case strings.Contains(combined, "vmware"):
 		return "VMware"
 	case strings.Contains(combined, "virtualbox") || strings.Contains(combined, "innotek"):
@@ -270,13 +406,19 @@ func classifyDMIAndClocksource(productName, sysVendor, boardVendor, biosVendor, 
 		return "Parallels"
 	case strings.Contains(combined, "bhyve"):
 		return "bhyve"
+	case strings.Contains(combined, "openbsd") && containsWord(combined, "vmm"):
+		return "OpenBSD VMM"
 	case strings.Contains(combined, "hvm domu") || containsWord(combined, "xen"):
 		return "Xen"
-	case strings.Contains(combined, "microsoft corporation") &&
-		(strings.Contains(prodLower, "virtual machine") || strings.Contains(biosLower, "hyper-v")):
+	case strings.Contains(biosLower, "hyper-v") || strings.Contains(biosLower, "vrtual"):
+		return "Hyper-V"
+	case strings.Contains(combined, "microsoft") &&
+		(strings.Contains(prodLower, "virtual machine") ||
+			strings.Contains(familyLower, "virtual machine") ||
+			strings.Contains(boardNameLower, "virtual machine")):
 		return "Hyper-V"
 	case strings.Contains(combined, "apple") &&
-		(strings.Contains(prodLower, "virtual") || strings.Contains(prodLower, "virtualmac")):
+		(strings.Contains(prodLower, "virtual") || strings.Contains(prodLower, "virtualmac") || strings.Contains(combined, "utm")):
 		return "Apple Virtualization"
 	case strings.Contains(combined, "kvm") ||
 		strings.Contains(combined, "ovirt") ||
@@ -287,25 +429,80 @@ func classifyDMIAndClocksource(productName, sysVendor, boardVendor, biosVendor, 
 		strings.Contains(combined, "google compute engine") ||
 		strings.Contains(combined, "alibaba cloud") ||
 		strings.Contains(combined, "tencent cloud") ||
+		strings.Contains(combined, "huawei cloud") ||
+		strings.Contains(combined, "volcengine") ||
+		strings.Contains(combined, "ucloud") ||
+		strings.Contains(combined, "oraclecloud") ||
 		strings.Contains(combined, "digitalocean") ||
 		strings.Contains(combined, "vultr") ||
-		strings.Contains(combined, "linode"):
+		strings.Contains(combined, "linode") ||
+		strings.Contains(combined, "hetzner") ||
+		strings.Contains(combined, "ovh") ||
+		strings.Contains(combined, "scaleway") ||
+		strings.Contains(combined, "upcloud") ||
+		strings.Contains(combined, "contabo"):
 		return "KVM"
 	case strings.Contains(combined, "amazon ec2"):
-		if strings.Contains(biosLower, "xen") || strings.Contains(clocksource, "xen") {
+		if strings.Contains(biosLower, "xen") || strings.Contains(clockLower, "xen") {
 			return "Xen"
 		}
 		return "KVM"
 	case strings.Contains(combined, "qemu") ||
 		strings.Contains(combined, "bochs") ||
 		strings.Contains(prodLower, "standard pc ("):
-		if strings.Contains(clocksource, "kvm") {
+		if strings.Contains(clockLower, "kvm") {
 			return "KVM"
 		}
 		return "QEMU"
 	default:
 		return ""
 	}
+}
+
+func classifyPCIVendorIDs(vendors []string) string {
+	hasKVM := false
+	for _, raw := range vendors {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		switch v {
+		case "0x15ad", "15ad":
+			return "VMware"
+		case "0x80ee", "80ee":
+			return "VirtualBox"
+		case "0x1ab8", "1ab8":
+			return "Parallels"
+		case "0x5853", "5853":
+			return "Xen"
+		case "0x1af4", "1af4", "0x1b36", "1b36", "0x1d0f", "1d0f":
+			hasKVM = true
+		}
+	}
+	if hasKVM {
+		return "KVM"
+	}
+	return ""
+}
+
+func classifyPCIDeviceIDs(deviceIDs []string) string {
+	hasKVM := false
+	for _, raw := range deviceIDs {
+		upper := strings.ToUpper(strings.TrimSpace(raw))
+		switch {
+		case strings.Contains(upper, "VEN_15AD"):
+			return "VMware"
+		case strings.Contains(upper, "VEN_80EE"):
+			return "VirtualBox"
+		case strings.Contains(upper, "VEN_1AB8"):
+			return "Parallels"
+		case strings.Contains(upper, "VEN_5853"):
+			return "Xen"
+		case strings.Contains(upper, "VEN_1AF4") || strings.Contains(upper, "VEN_1B36") || strings.Contains(upper, "VEN_1D0F"):
+			hasKVM = true
+		}
+	}
+	if hasKVM {
+		return "KVM"
+	}
+	return ""
 }
 
 func containsWord(text, word string) bool {
@@ -338,34 +535,17 @@ func detectVirtualizationDarwin() string {
 		return "VirtualBox"
 	case strings.Contains(lower, "qemu"):
 		return "QEMU"
+	case strings.Contains(lower, "utm") || strings.Contains(lower, "tart") || strings.Contains(lower, "virtualization"):
+		return "Apple Virtualization"
 	default:
 		return "Apple Virtualization"
 	}
 }
 
 func detectVirtualizationWindows(hostInfo *host.InfoStat) string {
-	out, err := runQuickCommand(virtCmdTimeout, "reg", "query", `HKLM\HARDWARE\DESCRIPTION\System\BIOS`)
-	if err == nil && strings.TrimSpace(out) != "" {
-		var manufacturer, product, biosVendor string
-		for _, line := range strings.Split(out, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 3 {
-				continue
-			}
-			key := strings.ToLower(fields[0])
-			val := strings.Join(fields[2:], " ")
-			switch key {
-			case "systemmanufacturer":
-				manufacturer = val
-			case "systemproductname":
-				product = val
-			case "biosvendor":
-				biosVendor = val
-			}
-		}
-		if virt := classifyWindowsBIOS(product, manufacturer, biosVendor); virt != "" {
-			return virt
-		}
+	probe := readWindowsVirtualizationProbe()
+	if virt := classifyWindowsVirtualization(probe); virt != "" {
+		return virt
 	}
 	if hostInfo != nil && strings.EqualFold(strings.TrimSpace(hostInfo.VirtualizationRole), "guest") {
 		return NormalizeVirtualizationLabel(hostInfo.VirtualizationSystem)
@@ -373,22 +553,43 @@ func detectVirtualizationWindows(hostInfo *host.InfoStat) string {
 	return ""
 }
 
-func classifyWindowsBIOS(product, manufacturer, biosVendor string) string {
-	if virt := classifyDMIAndClocksource(product, manufacturer, "", biosVendor, "", ""); virt != "" {
+func classifyWindowsVirtualization(probe windowsVirtProbe) string {
+	if probe.HyperVGuestKVP || probe.HyperVGenCounter {
+		return "Hyper-V"
+	}
+	if virt := classifyWindowsDMI(probe.DMI); virt != "" {
+		return virt
+	}
+	if virt := classifyPCIDeviceIDs(probe.PCIDeviceIDs); virt != "" {
+		return virt
+	}
+	return ""
+}
+
+func classifyWindowsDMI(snap dmiSnapshot) string {
+	if virt := classifyDMIInfo(snap); virt != "" {
 		// On Windows VMs hosted on Proxmox / libvirt / cloud KVM, QEMU/Red Hat BIOS strings indicate KVM.
 		if virt == "QEMU" {
-			combined := strings.ToLower(manufacturer + " " + product + " " + biosVendor)
+			combined := strings.ToLower(snap.SysVendor + " " + snap.ProductName + " " + snap.BIOSVendor + " " + snap.BIOSVersion)
 			if strings.Contains(combined, "red hat") || strings.Contains(combined, "seabios") || strings.Contains(combined, "edk ii") {
 				return "KVM"
 			}
 		}
 		return virt
 	}
-	combined := strings.ToLower(manufacturer + " " + product + " " + biosVendor)
+	combined := strings.ToLower(snap.SysVendor + " " + snap.ProductName + " " + snap.BoardVendor + " " + snap.BoardName + " " + snap.BIOSVendor + " " + snap.BIOSVersion)
 	if strings.Contains(combined, "red hat") {
 		return "KVM"
 	}
 	return ""
+}
+
+func classifyWindowsBIOS(product, manufacturer, biosVendor string) string {
+	return classifyWindowsDMI(dmiSnapshot{
+		ProductName: product,
+		SysVendor:   manufacturer,
+		BIOSVendor:  biosVendor,
+	})
 }
 
 func detectVirtualizationFreeBSD() string {
@@ -430,4 +631,9 @@ func readSmallTextFile(path string, maxBytes int64) string {
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+func hasNonEmptyDir(path string) bool {
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) > 0
 }

@@ -139,5 +139,5 @@
   <rect x="828" y="352" width="4" height="84" rx="2" fill="#0d9488" />
   <text x="844" y="375" class="font-sans col-title">AI 运维助手</text>
   <text x="844" y="396" class="font-sans card-text">融合实时硬件与 1H / 1D / 7D 历史趋势</text>
-  <text x="844" y="414" class="font-sans card-text">兼容 OpenAI / Anthropic / Gemini API</text>
+  <text x="844" y="414" class="font-sans card-text">支持 OpenAI 及 OpenAI 兼容接口</text>
 </svg>

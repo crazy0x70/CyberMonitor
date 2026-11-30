@@ -423,6 +423,24 @@ func newAgentRPCServer(api *agentAPI) *grpc.Server {
 	return server
 }
 
+func stopGRPCServer(server *grpc.Server, timeout time.Duration) {
+	if server == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		server.Stop()
+	}
+}
+
 func wrapPublicHandler(httpHandler http.Handler, grpcServer *grpc.Server) http.Handler {
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isAgentGRPCRequest(r) {
@@ -436,7 +454,10 @@ func wrapPublicHandler(httpHandler http.Handler, grpcServer *grpc.Server) http.H
 	// 文档要求，用 http.MaxBytesHandler 包在最外层给这条入口加上界。
 	// prior-knowledge 连接（gRPC）由 h2c hijack 后交给 http2 重新解析请求，不经过
 	// 这层 MaxBytesReader，gRPC 消息体大小不受该上限约束。
-	return http.MaxBytesHandler(h2c.NewHandler(mux, &http2.Server{}), maxPublicRequestBodySize)
+	return http.MaxBytesHandler(h2c.NewHandler(mux, &http2.Server{
+		IdleTimeout:          60 * time.Second,
+		MaxConcurrentStreams: 250,
+	}), maxPublicRequestBodySize)
 }
 
 func isAgentGRPCRequest(r *http.Request) bool {

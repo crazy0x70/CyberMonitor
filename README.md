@@ -11,7 +11,7 @@
 - **Hardware & SMART Telemetry**: Automatically detects host virtualization (`KVM`, `Xen`, `LXC`, `VMware`, `Hyper-V`, etc.) with manual admin override and bare-metal suppression. Clickable detail dialogs expose per-disk model, media type, capacity, SMART power-on hours, and cumulative/live R/W, alongside GPU model, dedicated/shared memory, engine utilization, temperature, power draw, and driver metadata.
 - **Unified Admin Console**: Central dashboard featuring online rate, active alerts, aggregate network throughput, control-server load, full-width node overview, and resource hotspots. Supports hierarchical groups/tags, expiry & renewal tracking, monthly traffic quotas, per-node disk SMART intervals (`1d` / `1w` / `1m`), and per-node probe assignments.
 - **Multi-Metric Alerting & Notifications**: Windowed rules across CPU, memory, disk, GPU, bandwidth, connection counts, probe latency/loss, offline state, expiry, and traffic quotas. Delivers structured alert and recovery notices via Telegram (with interactive `/status` and `/ai` bot commands), Feishu, DingTalk, WeCom, Slack, Bark, and SMTP email.
-- **AI Operations Assistant**: Reasons over live hardware/SMART/GPU snapshots and `1H` / `1D` / `7D` resource and network time-series summaries through OpenAI-, Anthropic-, or Gemini-compatible APIs.
+- **AI Operations Assistant**: Reasons over live hardware/SMART/GPU snapshots and `1H` / `1D` / `7D` resource and network time-series summaries through OpenAI and OpenAI-compatible APIs.
 - **One-Click Fleet Updates**: Upgrade the control server and all connected agents directly from the admin console (supported on Linux, macOS, and Docker deployments with Docker socket access).
 - **Low Overhead & Hardened Access**: ~35 MB idle server memory footprint with direct OS counter collection. Includes randomized admin path, GitHub / OIDC SSO, Cloudflare Turnstile verification, and brute-force lockout.
 
@@ -23,7 +23,7 @@
   <img src="./docs/dataflow-en.svg" width="100%" alt="CyberMonitor Architecture and Data Flow" />
 </p>
 
-- **Tiered Collection Cadence**: Agents sample live system and GPU counters every second, execute ICMP / TCP probes asynchronously on background workers, and run physical disk & SMART sweeps on a configurable low-frequency schedule (`1d` / `7d` / `30d`) so slow hardware probes never block 1s heartbeats.
+- **Tiered Collection Cadence**: Agents sample live system and GPU counters every second, execute ICMP / TCP probes asynchronously on background workers, and run physical disk & SMART sweeps on a configurable low-frequency schedule (default `7d`; configurable to `1d` / `7d` / `30d`) so slow hardware probes never block 1s heartbeats.
 - **Single-Port Transport**: Agents enroll with a bootstrap token to obtain an isolated per-node credential and communicate over a single port (default `25012`), preferring gRPC with automatic fallback to plain HTTP when traversing proxies without gRPC support.
 - **Zero-Dependency Local Storage**: Configuration, node profiles, and traffic quota counters are persisted in `data/state.json`, while probe metrics, resource trends, and offline sessions are stored in embedded TSDB directories under `data/history/`. Backing up or migrating only requires copying the `data/` directory.
 
@@ -64,7 +64,7 @@ See [server-example.yml](./server-example.yml) for a complete Docker Compose con
 
 ### 2. Enroll Monitored Nodes (Agent)
 
-Open **Nodes** in the admin console and copy the pre-filled command from the **Quick Agent onboarding** panel (automatically collapses to **Connect new node** once at least one node is registered):
+Open **Nodes** in the admin console and click the pre-filled command in the **Quick Agent onboarding** panel to copy it:
 
 #### Linux / macOS
 

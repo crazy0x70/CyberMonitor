@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -338,8 +342,13 @@ func TestCollectAndReportAsyncDiskDetailsDeliveryAndAck(t *testing.T) {
 
 func TestRemoteConfigDiskCheckIntervalNormalization(t *testing.T) {
 	rc := newRuntimeConfig(Config{})
+	if got := rc.DiskCheckInterval(); got != 604800*time.Second {
+		t.Fatalf("expected default disk check interval 604800s, got %v", got)
+	}
+
+	rc.Update(RemoteConfig{DiskCheckIntervalSec: 86400})
 	if got := rc.DiskCheckInterval(); got != 86400*time.Second {
-		t.Fatalf("expected default disk check interval 86400s, got %v", got)
+		t.Fatalf("expected daily disk check interval 86400s, got %v", got)
 	}
 
 	rc.Update(RemoteConfig{DiskCheckIntervalSec: 604800})
@@ -354,8 +363,8 @@ func TestRemoteConfigDiskCheckIntervalNormalization(t *testing.T) {
 
 	for _, invalid := range []int{-10, 0, 60, 3600, 999999} {
 		rc.Update(RemoteConfig{DiskCheckIntervalSec: invalid})
-		if got := rc.DiskCheckInterval(); got != 86400*time.Second {
-			t.Fatalf("expected invalid disk_check_interval_sec=%d normalized to 86400s, got %v", invalid, got)
+		if got := rc.DiskCheckInterval(); got != 604800*time.Second {
+			t.Fatalf("expected invalid disk_check_interval_sec=%d normalized to 604800s, got %v", invalid, got)
 		}
 	}
 }
@@ -417,5 +426,209 @@ func TestStaticInfoRetriedUntilAckedAndEmptyDiskSweepPreservesSnapshot(t *testin
 	delay := nextDue.Sub(before)
 	if delay < 50*time.Second || delay > 75*time.Second {
 		t.Fatalf("expected ~60s retry delay after empty disk sweep, got %v", delay)
+	}
+}
+
+func TestParseWindowsPingChineseAndGBKOutput(t *testing.T) {
+	t.Run("Chinese UTF-8 output with <1ms and 平均 summary", func(t *testing.T) {
+		output := `正在 Ping 1.1.1.1 具有 32 字节的数据:
+来自 1.1.1.1 的回复: 字节=32 时间<1ms TTL=57
+来自 1.1.1.1 的回复: 字节=32 时间=12ms TTL=57
+来自 1.1.1.1 的回复: 字节=32 时间=14ms TTL=57
+
+1.1.1.1 的 Ping 统计信息:
+    数据包: 已发送 = 3，已接收 = 3，丢失 = 0 (0% 丢失)，
+往返行程的估计时间(以毫秒为单位):
+    最短 = 0ms，最长 = 14ms，平均 = 8ms`
+		lat, loss, status, _ := parsePingOutputForOS("windows", output)
+		if status != "ok" || loss != 0 {
+			t.Fatalf("expected ok/0%% loss, got status=%q loss=%.2f", status, loss)
+		}
+		if lat == nil || math.Abs(*lat-8.0) > 0.01 {
+			t.Fatalf("expected latency=8.0, got %v", lat)
+		}
+	})
+
+	t.Run("Chinese GBK garbled output with <1ms and =12ms replies", func(t *testing.T) {
+		// Simulate raw GBK bytes where Chinese keywords do not match UTF-8 regexes.
+		output := "\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4<1ms TTL=57\r\n" +
+			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=12ms TTL=57\r\n" +
+			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=12ms TTL=57\r\n" +
+			"\r\n" +
+			"    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 3\xa3\xac\xb6\xaa\xca\xa7 = 0 (0% \xb6\xaa\xca\xa7)\r\n" +
+			"    \xd7\xee\xb6\xcc = 0ms\xa3\xac\xd7\xee\xb3\xa4 = 12ms\xa3\xac\xc6\xbd\xbe\xf9 = 8ms\r\n"
+		lat, loss, status, _ := parsePingOutputForOS("windows", output)
+		if status != "ok" || loss != 0 {
+			t.Fatalf("expected ok/0%% loss for GBK replies, got status=%q loss=%.2f", status, loss)
+		}
+		wantAvg := (0.5 + 12.0 + 12.0) / 3.0
+		if lat == nil || math.Abs(*lat-wantAvg) > 0.01 {
+			t.Fatalf("expected avg latency≈%.2f, got %v", wantAvg, lat)
+		}
+	})
+
+	t.Run("Chinese GBK partial packet loss falls back to reply count", func(t *testing.T) {
+		output := "\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=10ms TTL=57\r\n" +
+			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
+			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=20ms TTL=57\r\n" +
+			"    \xd7\xee\xb6\xcc = 10ms\xa3\xac\xd7\xee\xb3\xa4 = 20ms\xa3\xac\xc6\xbd\xbe\xf9 = 15ms\r\n"
+		lat, loss, status, _ := parsePingOutputForOS("windows", output)
+		if status != "ok" {
+			t.Fatalf("expected ok for GBK partial loss, got status=%q loss=%.2f", status, loss)
+		}
+		if math.Abs(loss-33.33) > 0.1 {
+			t.Fatalf("expected loss≈33.33%%, got %.2f", loss)
+		}
+		if lat == nil || math.Abs(*lat-15.0) > 0.01 {
+			t.Fatalf("expected latency=15.0, got %v", lat)
+		}
+	})
+
+	t.Run("Chinese GBK 100% timeout", func(t *testing.T) {
+		output := "\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
+			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
+			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
+			"    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 0\xa3\xac\xb6\xaa\xca\xa7 = 3 (100% \xb6\xaa\xca\xa7)\r\n"
+		lat, loss, status, _ := parsePingOutputForOS("windows", output)
+		if status != "timeout" || loss != 100 || lat != nil {
+			t.Fatalf("expected timeout/100%%/nil, got status=%q loss=%.2f lat=%v", status, loss, lat)
+		}
+	})
+}
+
+func TestNewPingCommandForOSDarwinAndFreeBSD(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("darwin IPv4 uses -W 2000", func(t *testing.T) {
+		cmd := newPingCommandForOS(ctx, "darwin", "/sbin/ping", "/sbin/ping6", "1.1.1.1")
+		want := []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}
+		if !slices.Equal(cmd.Args, want) {
+			t.Fatalf("got args %v, want %v", cmd.Args, want)
+		}
+	})
+
+	t.Run("darwin IPv6 uses ping6 without -W", func(t *testing.T) {
+		cmd := newPingCommandForOS(ctx, "darwin", "/sbin/ping", "/sbin/ping6", "2606:4700:4700::1111")
+		want := []string{"/sbin/ping6", "-c", "3", "2606:4700:4700::1111"}
+		if !slices.Equal(cmd.Args, want) {
+			t.Fatalf("got args %v, want %v", cmd.Args, want)
+		}
+	})
+
+	t.Run("freebsd IPv4 uses -W 2000 milliseconds", func(t *testing.T) {
+		cmd := newPingCommandForOS(ctx, "freebsd", "/sbin/ping", "", "1.1.1.1")
+		want := []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}
+		if !slices.Equal(cmd.Args, want) {
+			t.Fatalf("got args %v, want %v", cmd.Args, want)
+		}
+	})
+
+	t.Run("freebsd IPv6 uses -6 without -W", func(t *testing.T) {
+		cmd := newPingCommandForOS(ctx, "freebsd", "/sbin/ping", "", "2606:4700:4700::1111")
+		want := []string{"/sbin/ping", "-6", "-c", "3", "2606:4700:4700::1111"}
+		if !slices.Equal(cmd.Args, want) {
+			t.Fatalf("got args %v, want %v", cmd.Args, want)
+		}
+	})
+}
+
+func TestRemoteUpdateCapableRespectsCanCurrentDeployUpdate(t *testing.T) {
+	orig := canCurrentDeployUpdate
+	defer func() { canCurrentDeployUpdate = orig }()
+
+	cfg := Config{
+		ServerURL: "https://monitor.example.com",
+		NodeID:    "node-cap",
+	}
+
+	canCurrentDeployUpdate = func() bool { return false }
+	if remoteUpdateCapableForConfig(cfg) {
+		t.Fatalf("expected remoteUpdateCapableForConfig=false when deployment cannot update")
+	}
+	runner := newAgentRunner(cfg, &fakeControlPlane{}, nil)
+	if runner.updateCapable {
+		t.Fatalf("expected runner.updateCapable=false when deployment cannot update")
+	}
+
+	canCurrentDeployUpdate = func() bool { return true }
+	if !remoteUpdateCapableForConfig(cfg) {
+		t.Fatalf("expected remoteUpdateCapableForConfig=true when deployment can update")
+	}
+	runner2 := newAgentRunner(cfg, &fakeControlPlane{}, nil)
+	if !runner2.updateCapable {
+		t.Fatalf("expected runner.updateCapable=true when deployment can update")
+	}
+}
+
+func TestApplyBinarySelfUpdateRestoresBackupAndReportsFailedOnRestartError(t *testing.T) {
+	origCanSelfUpdate := canSelfUpdate
+	origApplyAsset := applyBinaryReleaseAsset
+	origRestart := restartSelf
+	origRestore := restoreExecutableBackup
+	defer func() {
+		canSelfUpdate = origCanSelfUpdate
+		applyBinaryReleaseAsset = origApplyAsset
+		restartSelf = origRestart
+		restoreExecutableBackup = origRestore
+	}()
+
+	canSelfUpdate = func() bool { return true }
+	applyBinaryReleaseAsset = func(context.Context, string, string, string, string) error {
+		return nil
+	}
+	wantErr := errors.New("exec format error")
+	restartSelf = func() error { return wantErr }
+	restored := 0
+	restoreExecutableBackup = func() error {
+		restored++
+		return nil
+	}
+
+	type reportedState struct {
+		state   string
+		version string
+		message string
+	}
+	var states []reportedState
+	report := func(_ context.Context, _ string, state, version, message string) error {
+		states = append(states, reportedState{state: state, version: version, message: message})
+		return nil
+	}
+
+	err := applyBinarySelfUpdate(
+		context.Background(),
+		report,
+		&RemoteUpdateInstruction{ID: "upd-restart-fail", Version: "v1.2.3"},
+		"v1.2.2",
+		"v1.2.3",
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected restart error %v, got %v", wantErr, err)
+	}
+	if restored != 1 {
+		t.Fatalf("expected RestoreExecutableBackup called once, got %d", restored)
+	}
+	if len(states) != 3 || states[0].state != "updating" || states[1].state != "restarting" || states[2].state != "failed" || states[2].message != wantErr.Error() {
+		t.Fatalf("unexpected reported update states: %+v", states)
+	}
+}
+
+func TestReadTrimmedFileStripsUTF8BOM(t *testing.T) {
+	dir := t.TempDir()
+	withBOM := filepath.Join(dir, "node-id")
+	if err := os.WriteFile(withBOM, []byte("\ufeff  node-abc-123 \r\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	got, err := readTrimmedFile(withBOM)
+	if err != nil || got != "node-abc-123" {
+		t.Fatalf("expected BOM stripped to node-abc-123, got %q err=%v", got, err)
+	}
+
+	bomOnly := filepath.Join(dir, "bom-only")
+	if err := os.WriteFile(bomOnly, []byte("\ufeff   \r\n"), 0o600); err != nil {
+		t.Fatalf("write bom-only: %v", err)
+	}
+	if _, err := readTrimmedFile(bomOnly); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("expected os.ErrInvalid for BOM-only file, got %v", err)
 	}
 }

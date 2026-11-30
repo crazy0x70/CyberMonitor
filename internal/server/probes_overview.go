@@ -19,7 +19,16 @@ import (
 )
 
 // probesOverviewConcurrency 是单次 overview 请求内并发查询节点历史的上限。
-const probesOverviewConcurrency = 4
+const (
+	probesOverviewConcurrency = 4
+	probesOverviewCacheTTL    = 5 * time.Second
+)
+
+type cachedProbesOverview struct {
+	response  ProbesOverviewResponse
+	expiresAt time.Time
+	gen       uint64
+}
 
 // ProbesOverviewResponse 是 GET /api/v1/admin/probes/overview 的响应。
 type ProbesOverviewResponse struct {
@@ -58,16 +67,30 @@ type ProbeNodeOverview struct {
 }
 
 func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc {
+	var cacheMu sync.Mutex
+	cache := make(map[string]cachedProbesOverview, 2)
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		rangeKey, from, to, err := parsePublicHistoryRange(r.URL.Query().Get("range"), time.Now())
+		now := time.Now()
+		rangeKey, from, to, err := parsePublicHistoryRange(r.URL.Query().Get("range"), now)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid range"})
 			return
 		}
+		gen := store.ProbesOverviewGen()
+		cacheMu.Lock()
+		if cached, ok := cache[rangeKey]; ok && cached.gen == gen && now.Before(cached.expiresAt) {
+			resp := cached.response
+			cacheMu.Unlock()
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		cacheMu.Unlock()
+
 		response := ProbesOverviewResponse{
 			RangeKey: rangeKey,
 			From:     from.Unix(),
@@ -77,6 +100,15 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 		}
 		nodeIDs := store.AdminNodeIDs()
 		if len(nodeIDs) == 0 {
+			cacheMu.Lock()
+			if store.ProbesOverviewGen() == gen {
+				cache[rangeKey] = cachedProbesOverview{
+					response:  response,
+					expiresAt: time.Now().Add(probesOverviewCacheTTL),
+					gen:       gen,
+				}
+			}
+			cacheMu.Unlock()
 			writeJSON(w, http.StatusOK, response)
 			return
 		}
@@ -132,6 +164,15 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 		// B-07：序列键中的 Name 已被规范化为小写，展示名用当前 TestCatalog 的
 		// 原始名称覆盖；目录中已删除的目标保持聚合名不变。
 		applyProbeCatalogDisplayNames(response.Targets, catalog)
+		cacheMu.Lock()
+		if store.ProbesOverviewGen() == gen {
+			cache[rangeKey] = cachedProbesOverview{
+				response:  response,
+				expiresAt: time.Now().Add(probesOverviewCacheTTL),
+				gen:       gen,
+			}
+		}
+		cacheMu.Unlock()
 		writeJSON(w, http.StatusOK, response)
 	}
 }
@@ -155,6 +196,18 @@ type probeCatalogKey struct {
 	Port int
 }
 
+func canonicalProbeCatalogKey(testType, host string, port int) probeCatalogKey {
+	kind := strings.ToLower(strings.TrimSpace(testType))
+	if kind == "icmp" {
+		port = 0
+	}
+	return probeCatalogKey{
+		Type: kind,
+		Host: strings.ToLower(strings.TrimSpace(host)),
+		Port: port,
+	}
+}
+
 // applyProbeCatalogDisplayNames 按 (type, 小写 host, port) 用目录里的原始 Name
 // 覆盖聚合展示名；目录里已删除（或不再对应）的目标保持原样。纯函数，便于测试。
 func applyProbeCatalogDisplayNames(targets []ProbeTargetOverview, catalog []TestCatalogItem) {
@@ -163,22 +216,14 @@ func applyProbeCatalogDisplayNames(targets []ProbeTargetOverview, catalog []Test
 	}
 	index := make(map[probeCatalogKey]string, len(catalog))
 	for _, item := range catalog {
-		key := probeCatalogKey{
-			Type: strings.ToLower(strings.TrimSpace(item.Type)),
-			Host: strings.ToLower(strings.TrimSpace(item.Host)),
-			Port: item.Port,
-		}
+		key := canonicalProbeCatalogKey(item.Type, item.Host, item.Port)
 		if key.Host == "" {
 			continue
 		}
 		index[key] = strings.TrimSpace(item.Name)
 	}
 	for i := range targets {
-		name, ok := index[probeCatalogKey{
-			Type: strings.ToLower(strings.TrimSpace(targets[i].Type)),
-			Host: strings.ToLower(strings.TrimSpace(targets[i].Host)),
-			Port: targets[i].Port,
-		}]
+		name, ok := index[canonicalProbeCatalogKey(targets[i].Type, targets[i].Host, targets[i].Port)]
 		if ok && name != "" {
 			targets[i].Name = name
 		}
@@ -199,6 +244,7 @@ const maxMergedOverviewLatencies = 8192
 type latencyReservoir struct {
 	samples []float64
 	seen    int
+	exact   bool
 	state   uint64
 }
 
@@ -214,18 +260,61 @@ func (r *latencyReservoir) nextRand() uint64 {
 	return x
 }
 
-func (r *latencyReservoir) addAll(values []float64) {
-	for _, value := range values {
-		r.seen++
-		if len(r.samples) < maxMergedOverviewLatencies {
-			r.samples = append(r.samples, value)
-			continue
+func (r *latencyReservoir) addWeighted(values []float64, totalCount int) {
+	if len(values) == 0 {
+		return
+	}
+	if totalCount < len(values) {
+		totalCount = len(values)
+	}
+	incomingExact := totalCount == len(values)
+	if r.seen == 0 {
+		if len(values) <= maxMergedOverviewLatencies {
+			r.samples = append(r.samples[:0], values...)
+			r.seen = totalCount
+			r.exact = incomingExact
+			return
 		}
-		idx := int(r.nextRand() % uint64(r.seen))
-		if idx < maxMergedOverviewLatencies {
-			r.samples[idx] = value
+		r.samples = make([]float64, 0, maxMergedOverviewLatencies)
+		for i, value := range values {
+			if len(r.samples) < maxMergedOverviewLatencies {
+				r.samples = append(r.samples, value)
+				continue
+			}
+			idx := int(r.nextRand() % uint64(i+1))
+			if idx < maxMergedOverviewLatencies {
+				r.samples[idx] = value
+			}
+		}
+		r.seen = totalCount
+		r.exact = false
+		return
+	}
+	if r.exact && incomingExact && len(r.samples)+len(values) <= maxMergedOverviewLatencies {
+		r.samples = append(r.samples, values...)
+		r.seen += totalCount
+		return
+	}
+	w1 := uint64(r.seen)
+	w2 := uint64(totalCount)
+	totalWeight := w1 + w2
+	targetSize := maxMergedOverviewLatencies
+	if totalWeight < uint64(targetSize) {
+		targetSize = int(totalWeight)
+	}
+	merged := make([]float64, targetSize)
+	n1 := uint64(len(r.samples))
+	n2 := uint64(len(values))
+	for i := 0; i < targetSize; i++ {
+		if r.nextRand()%totalWeight < w1 {
+			merged[i] = r.samples[r.nextRand()%n1]
+		} else {
+			merged[i] = values[r.nextRand()%n2]
 		}
 	}
+	r.samples = merged
+	r.seen += totalCount
+	r.exact = false
 }
 
 // probeEntrySamples 是从单条探测原始统计提取的样本统计（目标聚合与节点聚合共用）。
@@ -286,13 +375,20 @@ func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.
 		lossCount    int
 	}
 
+	type targetGroupKey struct {
+		Type string
+		Host string
+		Port int
+		Name string // 仅 Host 为空时区分
+	}
+
 	nodeIDs := make([]string, 0, len(nodeStats))
 	for nodeID := range nodeStats {
 		nodeIDs = append(nodeIDs, nodeID)
 	}
 	sort.Strings(nodeIDs)
 
-	targets := make(map[string]*targetAccumulator)
+	targets := make(map[targetGroupKey]*targetAccumulator)
 	for _, nodeID := range nodeIDs {
 		series := nodeStats[nodeID]
 		seriesKeys := make([]string, 0, len(series))
@@ -314,23 +410,34 @@ func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.
 			if !ok {
 				continue
 			}
-			acc := targets[key]
+			canonical := canonicalProbeCatalogKey(parsed.Type, parsed.Host, parsed.Port)
+			groupKey := targetGroupKey{
+				Type: canonical.Type,
+				Host: canonical.Host,
+				Port: canonical.Port,
+			}
+			if groupKey.Host == "" {
+				groupKey.Name = strings.ToLower(strings.TrimSpace(parsed.Name))
+			}
+			acc := targets[groupKey]
 			if acc == nil {
 				acc = &targetAccumulator{
 					identity: probeTargetIdentity{
-						Type: parsed.Type,
-						Host: parsed.Host,
-						Port: parsed.Port,
+						Type: canonical.Type,
+						Host: canonical.Host,
+						Port: canonical.Port,
 						Name: parsed.Name,
 					},
 					nodes: make(map[string]struct{}),
 				}
-				targets[key] = acc
+				targets[groupKey] = acc
+			} else if acc.identity.Name == "" && parsed.Name != "" {
+				acc.identity.Name = parsed.Name
 			}
 			acc.nodes[nodeID] = struct{}{}
 			acc.samples += samples.samples
 			acc.okSamples += samples.okSamples
-			acc.latencies.addAll(samples.latencies)
+			acc.latencies.addWeighted(samples.latencies, samples.latencyCount)
 			acc.latencySum += samples.latencySum
 			acc.latencyCount += samples.latencyCount
 			acc.lossSum += samples.lossSum
@@ -338,11 +445,22 @@ func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.
 		}
 	}
 
-	keys := make([]string, 0, len(targets))
+	keys := make([]targetGroupKey, 0, len(targets))
 	for key := range targets {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Type != keys[j].Type {
+			return keys[i].Type < keys[j].Type
+		}
+		if keys[i].Host != keys[j].Host {
+			return keys[i].Host < keys[j].Host
+		}
+		if keys[i].Port != keys[j].Port {
+			return keys[i].Port < keys[j].Port
+		}
+		return keys[i].Name < keys[j].Name
+	})
 
 	overviews := make([]ProbeTargetOverview, 0, len(keys))
 	for _, key := range keys {
@@ -382,11 +500,7 @@ func aggregateProbeNodeOverviewStats(
 ) []ProbeNodeOverview {
 	catalogIndex := make(map[probeCatalogKey]struct{}, len(catalog))
 	for _, item := range catalog {
-		key := probeCatalogKey{
-			Type: strings.ToLower(strings.TrimSpace(item.Type)),
-			Host: strings.ToLower(strings.TrimSpace(item.Host)),
-			Port: item.Port,
-		}
+		key := canonicalProbeCatalogKey(item.Type, item.Host, item.Port)
 		if key.Host == "" {
 			continue
 		}
@@ -409,9 +523,9 @@ func aggregateProbeNodeOverviewStats(
 		sort.Strings(seriesKeys)
 
 		var (
-			acc       probeEntrySamples
-			reservoir latencyReservoir
-			targets   int
+			acc         probeEntrySamples
+			reservoir   latencyReservoir
+			seenTargets = make(map[probeCatalogKey]struct{})
 		)
 		for _, key := range seriesKeys {
 			entry := series[key]
@@ -422,21 +536,18 @@ func aggregateProbeNodeOverviewStats(
 			if err != nil {
 				continue
 			}
-			if _, ok := catalogIndex[probeCatalogKey{
-				Type: strings.ToLower(strings.TrimSpace(parsed.Type)),
-				Host: strings.ToLower(strings.TrimSpace(parsed.Host)),
-				Port: parsed.Port,
-			}]; !ok {
+			canonical := canonicalProbeCatalogKey(parsed.Type, parsed.Host, parsed.Port)
+			if _, ok := catalogIndex[canonical]; !ok {
 				continue
 			}
 			samples, ok := collectProbeOverviewSamples(entry)
 			if !ok {
 				continue
 			}
-			targets++
+			seenTargets[canonical] = struct{}{}
 			acc.samples += samples.samples
 			acc.okSamples += samples.okSamples
-			reservoir.addAll(samples.latencies)
+			reservoir.addWeighted(samples.latencies, samples.latencyCount)
 			acc.latencySum += samples.latencySum
 			acc.latencyCount += samples.latencyCount
 			acc.lossSum += samples.lossSum
@@ -444,7 +555,7 @@ func aggregateProbeNodeOverviewStats(
 		}
 		overview := ProbeNodeOverview{
 			NodeID:  nodeID,
-			Targets: targets,
+			Targets: len(seenTargets),
 			Samples: acc.samples,
 		}
 		if acc.samples > 0 {

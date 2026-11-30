@@ -20,25 +20,33 @@ import { cn } from "@/lib/utils";
 const ADMIN_SKELETON_STYLE = `
 @keyframes admin-skeleton-sweep {
   from {
-    background-position: 200% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 .cm-admin-skeleton-block {
+  position: relative;
+  overflow: hidden;
   background-color: var(--surface-sunken);
+}
+.cm-admin-skeleton-block::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
   background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
-  background-size: 200% 100%;
-  background-repeat: no-repeat;
+  transform: translateX(-100%);
   animation: admin-skeleton-sweep 1.2s linear infinite;
 }
-.dark .cm-admin-skeleton-block {
+.dark .cm-admin-skeleton-block::after {
   background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  .cm-admin-skeleton-block {
+  .cm-admin-skeleton-block::after {
     animation: none;
+    display: none;
   }
 }
 `;

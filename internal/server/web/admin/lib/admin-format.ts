@@ -12,9 +12,9 @@ export function formatVersionLabel(value?: string | null) {
   return /^\d/.test(normalized) ? `v${normalized}` : normalized;
 }
 
-// 与前台 monitor.js formatBytes 同规格（1024 进制，B→TB）。
+// 与前台 monitor.js formatBytes 同规格（1024 进制，B→EB，含四舍五入进位）。
 export function formatBinaryBytes(bytes: number | null | undefined) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
   let value = Number(bytes || 0);
   if (!Number.isFinite(value) || value < 0) {
     value = 0;
@@ -24,7 +24,13 @@ export function formatBinaryBytes(bytes: number | null | undefined) {
     value /= 1024;
     index += 1;
   }
-  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[index]}`;
+  let decimals = value >= 100 ? 0 : 1;
+  if (Number(value.toFixed(decimals)) >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+    decimals = value >= 100 ? 0 : 1;
+  }
+  return `${value.toFixed(decimals)} ${units[index]}`;
 }
 
 // 运行时长（中文单位）：「1 天 5 小时」/「3 小时 12 分钟」/「5 分钟」/「42 秒」。

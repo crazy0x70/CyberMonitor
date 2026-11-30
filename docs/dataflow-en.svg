@@ -139,5 +139,5 @@
   <rect x="828" y="352" width="4" height="84" rx="2" fill="#0d9488" />
   <text x="844" y="375" class="font-sans col-title">AI Operations Assistant</text>
   <text x="844" y="396" class="font-sans card-text">Live hardware + 1H / 1D / 7D TSDB trends</text>
-  <text x="844" y="414" class="font-sans card-text">OpenAI / Anthropic / Gemini compatible APIs</text>
+  <text x="844" y="414" class="font-sans card-text">OpenAI &amp; OpenAI-compatible APIs</text>
 </svg>

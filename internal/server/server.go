@@ -86,11 +86,13 @@ const (
 	// loginAttemptEvictBatch 是表达到上限时按最旧活跃时间淘汰的批大小。
 	loginAttemptEvictBatch = 256
 	// loginGlobalAttemptKey 是进程级登录尝试预算的固定键：不含任何攻击者可控字段，
-	// 使任意用户名/IP 轮换下的 bcrypt 总次数在 defaultLoginFailWindow 窗口内有上界。
-	loginGlobalAttemptKey = "login-global"
-	// defaultLoginGlobalLimit 是全局登录尝试预算：取单 IP 阈值的 10 倍，宽松到不误伤
-	// 正常运维，同时把全进程每窗口的 bcrypt 次数封顶（单 IP 键已被 IP 分桶约束）。
-	defaultLoginGlobalLimit       = 10 * defaultLoginFailLimit
+	// 使用短窗口（10s）突发限流保护 bcrypt CPU，避免长窗口被单攻击者用来锁死所有管理员。
+	loginGlobalAttemptKey    = "login-global"
+	defaultLoginGlobalWindow = 10 * time.Second
+	defaultLoginGlobalLimit  = 30
+	// maxAgentRateEntries 是 agentIngestRate / agentRegisterRate 单表条目硬上限。
+	maxAgentRateEntries = 8192
+	agentRateEvictBatch = 512
 	nodeStaleGraceSeconds         = 12
 	nodeStatusOnline              = "online"
 	nodeStatusOffline             = "offline"
@@ -180,6 +182,20 @@ func (w *sizeLimitedWriter) rotateLocked() error {
 	return nil
 }
 
+func (w *sizeLimitedWriter) Close() error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
 func rotateLogFile(path string, backups int) error {
 	if path == "" || backups <= 0 {
 		return nil
@@ -203,7 +219,7 @@ func rotateLogFile(path string, backups int) error {
 	return nil
 }
 
-func setupLogger(dataDir string) {
+func setupLogger(dataDir string) func() {
 	runtimeAdminLogs.Reset()
 	serverOutput := io.Writer(os.Stdout)
 	reportOutput := io.Writer(os.Stdout)
@@ -212,7 +228,7 @@ func setupLogger(dataDir string) {
 	if dataDir == "" {
 		log.SetOutput(io.MultiWriter(serverOutput, serverCapture))
 		reportLogger.SetOutput(io.MultiWriter(reportOutput, reportCapture))
-		return
+		return func() {}
 	}
 	serverPath := filepath.Join(dataDir, "server.log")
 	reportPath := filepath.Join(dataDir, "report.log")
@@ -224,6 +240,12 @@ func setupLogger(dataDir string) {
 	reportOutput = io.MultiWriter(reportWriter, reportCapture)
 	log.SetOutput(serverOutput)
 	reportLogger.SetOutput(reportOutput)
+	return func() {
+		log.SetOutput(io.MultiWriter(os.Stdout, serverCapture))
+		reportLogger.SetOutput(io.MultiWriter(os.Stdout, reportCapture))
+		_ = serverWriter.Close()
+		_ = reportWriter.Close()
+	}
 }
 
 func wrapDataPathError(action, path string, err error) error {
@@ -239,13 +261,13 @@ func wrapDataPathError(action, path string, err error) error {
 const (
 	defaultAddr                 = ":25012"
 	defaultTestIntervalSec      = 5
-	defaultDiskCheckIntervalSec = 86400
+	defaultDiskCheckIntervalSec = 604800
 	defaultPersistInterval      = 10 * time.Second
 )
 
 func normalizeDiskCheckIntervalSec(sec int) int {
 	switch sec {
-	case 604800, 2592000:
+	case 86400, 604800, 2592000:
 		return sec
 	default:
 		return defaultDiskCheckIntervalSec
@@ -334,6 +356,36 @@ type Store struct {
 	// alertDeliveryWG 跟踪 tick 循环派生的告警投递 goroutine：关闭时在释放
 	// historyManager/数据目录锁之前做有界等待。
 	alertDeliveryWG sync.WaitGroup
+	// restartHook 由 server.Run 挂载：自更新落盘新二进制后触发优雅关闭并在
+	// 资源全部清理完毕后执行 updater.RestartSelf。
+	restartHook func()
+	// expiryConfigGen 在节点到期时间或 expiry 告警规则变更时递增，触发 tickRunner
+	// 重置 lastExpiryScan，确保 09:00 后新配置的到期规则也能立即评估。
+	expiryConfigGen atomic.Uint64
+	// probesOverviewGen 在探测目录或节点集合变更时递增，用于使
+	// handleAdminProbesOverview 的短时内存缓存立即失效。
+	probesOverviewGen atomic.Uint64
+}
+
+func (s *Store) bumpExpiryConfigGen() {
+	if s == nil {
+		return
+	}
+	s.expiryConfigGen.Add(1)
+}
+
+func (s *Store) ProbesOverviewGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.probesOverviewGen.Load()
+}
+
+func (s *Store) bumpProbesOverviewGen() {
+	if s == nil {
+		return
+	}
+	s.probesOverviewGen.Add(1)
 }
 
 type nodeMutationLock struct {
@@ -525,6 +577,7 @@ type hubClient struct {
 	conn           *websocket.Conn
 	variant        string
 	adminTokenSalt string
+	adminExpiresAt time.Time
 	mu             sync.Mutex
 	send           chan hubMessage
 	done           chan struct{}
@@ -598,15 +651,39 @@ const shutdownGraceTimeout = 5 * time.Second
 // 阻塞逻辑；historyManagerCloseHook 允许测试观测 historyManager 关闭时序。二者仅用于
 // 验证关闭排空顺序，不改变生产行为。
 var (
-	publicHandlerDecorator  func(http.Handler) http.Handler
-	historyManagerCloseHook func()
+	publicHandlerDecorator        func(http.Handler) http.Handler
+	historyManagerCloseHook       func()
+	serverRestartSelf             = updater.RestartSelf
+	serverRestoreExecutableBackup = updater.RestoreExecutableBackup
 )
 
+func restartServerSelfWithRollback() error {
+	if err := serverRestartSelf(); err != nil {
+		if restoreErr := serverRestoreExecutableBackup(); restoreErr != nil {
+			log.Printf("服务端重启失败后恢复二进制备份失败: %v", restoreErr)
+		}
+		return err
+	}
+	return nil
+}
+
 func Run(ctx context.Context, cfg Config) error {
+	var restartRequested atomic.Bool
+	err := runServer(ctx, cfg, &restartRequested)
+	if err == nil && restartRequested.Load() {
+		return restartServerSelfWithRollback()
+	}
+	return err
+}
+
+func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) error {
 	if err := applyDefaults(&cfg); err != nil {
 		return err
 	}
-	setupLogger(cfg.DataDir)
+	closeLogs := setupLogger(cfg.DataDir)
+	var closeLogsOnce sync.Once
+	finishLogs := func() { closeLogsOnce.Do(closeLogs) }
+	defer finishLogs()
 
 	if err := verifyEmbeddedWebAssets(); err != nil {
 		return err
@@ -617,7 +694,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return wrapDataPathError("获取数据目录锁失败", lockPath, err)
 	}
-	defer lockFile.Close()
+	defer func() {
+		finishLogs()
+		_ = lockFile.Close()
+	}()
 
 	dataPath := filepath.Join(cfg.DataDir, "state.json")
 	persisted, loaded, err := loadPersistedData(dataPath)
@@ -755,17 +835,23 @@ func Run(ctx context.Context, cfg Config) error {
 	if publicHandlerDecorator != nil {
 		publicHandler = publicHandlerDecorator(publicHandler)
 	}
-	publicServer := newHTTPServer(cfg.PublicAddr, withSecurityHeaders(publicHandler))
+	publicServer := newHTTPServer(cfg.PublicAddr, withSecurityHeaders(publicHandler, trustedProxyHeaders))
 
 	adminServer := &http.Server{}
 	if splitMode {
-		adminServer = newHTTPServer(cfg.Addr, withSecurityHeaders(stripForwardedPrefixPath(adminMux, trustedProxyHeaders)))
+		adminServer = newHTTPServer(cfg.Addr, withSecurityHeaders(stripForwardedPrefixPath(adminMux, trustedProxyHeaders), trustedProxyHeaders))
 	}
 
 	tickDone := make(chan struct{})
 	defer func() { <-tickDone }()
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
+	store.setRestartHook(func() {
+		if restartRequested != nil {
+			restartRequested.Store(true)
+		}
+		runCancel()
+	})
 	// F7 system/status：CPU 百分比每 5s 采样一次并缓存，请求只读缓存。
 	statusMonitor.start(runCtx)
 	go func() {
@@ -773,10 +859,10 @@ func Run(ctx context.Context, cfg Config) error {
 		runTickLoop(runCtx, store, hub)
 	}()
 
-	startTelegramBot(ctx, store)
+	telegramDone := startTelegramBot(runCtx, store)
 
-	// shutdownDone 在 HTTP Shutdown 完成排空（或 5s 宽限到期）后关闭：Run 必须等它关闭
-	// 后才能返回，否则在途请求与告警投递 goroutine 会踩到随后释放的 TSDB 与锁文件。
+	// shutdownDone 在 HTTP Shutdown、gRPC 停机与 Hub WS 断开完成（或宽限到期）后关闭：
+	// Run 必须等它关闭后才能返回，否则在途请求与告警投递 goroutine 会踩到随后释放的 TSDB 与锁文件。
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -784,10 +870,26 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-ctx.Done():
 		case <-runCtx.Done():
 		}
-		shutdownHTTPServer(publicServer)
+		hub.CloseAll()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			shutdownHTTPServer(publicServer)
+		}()
 		if splitMode {
-			shutdownHTTPServer(adminServer)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				shutdownHTTPServer(adminServer)
+			}()
 		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stopGRPCServer(grpcServer, 3*time.Second)
+		}()
+		wg.Wait()
 	}()
 
 	log.Printf("管理后台路径已初始化")
@@ -811,11 +913,13 @@ func Run(ctx context.Context, cfg Config) error {
 	if splitMode {
 		adminListener, err := net.Listen("tcp", adminServer.Addr)
 		if err != nil {
+			awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
 			return err
 		}
 		defer adminListener.Close()
 		publicListener, err := net.Listen("tcp", publicServer.Addr)
 		if err != nil {
+			awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
 			return err
 		}
 		defer publicListener.Close()
@@ -838,21 +942,23 @@ func Run(ctx context.Context, cfg Config) error {
 
 		for i := 0; i < 2; i++ {
 			if err := <-serverErr; err != nil {
-				awaitGracefulDrain(shutdownDone, runCancel, tickDone, &store.alertDeliveryWG)
+				awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
+				store.persistLogged()
 				return err
 			}
 		}
-		awaitGracefulDrain(shutdownDone, runCancel, tickDone, &store.alertDeliveryWG)
+		awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
 		// B-02：普通累加不再逐次落盘后，退出前做一次最终落盘（含至多 10s 节流窗口内的
 		// 流量计数增量）。
 		store.persistLogged()
 		return nil
 	}
 	if err := publicServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		awaitGracefulDrain(shutdownDone, runCancel, tickDone, &store.alertDeliveryWG)
+		awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
+		store.persistLogged()
 		return err
 	}
-	awaitGracefulDrain(shutdownDone, runCancel, tickDone, &store.alertDeliveryWG)
+	awaitGracefulDrain(shutdownDone, runCancel, tickDone, telegramDone, &store.alertDeliveryWG)
 	// B-02：同上，退出前最终落盘。
 	store.persistLogged()
 	return nil
@@ -874,8 +980,9 @@ type tickRunner struct {
 	lastAdminDigest    string
 	lastRateSweep      time.Time
 	// F4 评估节奏：expiry 每天本地 09:00（启动后立即一次）、traffic_quota 每分钟。
-	lastExpiryScan  time.Time
-	lastTrafficEval time.Time
+	lastExpiryScan      time.Time
+	lastExpiryConfigGen uint64
+	lastTrafficEval     time.Time
 }
 
 func runTickLoop(ctx context.Context, store *Store, hub *Hub) {
@@ -974,6 +1081,10 @@ func (t *tickRunner) runOnce(store *Store, hub *Hub, now time.Time) {
 
 	// F4：CollectAlertEvents 之后评估告警规则（阈值类每 tick；expiry/traffic_quota
 	// 按节奏），同一 tick 同一规则的多节点事件合并为一条消息投递。
+	if gen := store.expiryConfigGen.Load(); gen != t.lastExpiryConfigGen {
+		t.lastExpiryScan = time.Time{}
+		t.lastExpiryConfigGen = gen
+	}
 	cadence := RuleEvalCadence{
 		ExpiryScan:  t.expiryScanDue(now),
 		TrafficScan: t.trafficEvalDue(now),
@@ -1016,11 +1127,26 @@ func (s *Store) offlineGraceElapsed(now time.Time) bool {
 // HTTP Shutdown 完成（或 5s 宽限到期），最后对告警投递 goroutine 做有界等待。返回后
 // Run 的 defer 才会释放 historyManager、数据目录锁与 TSDB，避免在途请求/告警 goroutine
 // 踩到已关闭的存储。
-func awaitGracefulDrain(shutdownDone <-chan struct{}, runCancel context.CancelFunc, tickDone <-chan struct{}, alerts *sync.WaitGroup) {
+func awaitGracefulDrain(shutdownDone <-chan struct{}, runCancel context.CancelFunc, tickDone <-chan struct{}, telegramDone <-chan struct{}, alerts *sync.WaitGroup) {
 	runCancel()
 	<-shutdownDone
 	<-tickDone
+	waitDoneWithTimeout(telegramDone, alertDeliveryDrainTimeout)
 	waitGroupWithTimeout(alerts, alertDeliveryDrainTimeout)
+}
+
+func waitDoneWithTimeout(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // waitGroupWithTimeout 等待 wg 归零，超时返回 false（不阻塞关闭）。
@@ -1033,12 +1159,7 @@ func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 		wg.Wait()
 		close(done)
 	}()
-	select {
-	case <-done:
-		return true
-	case <-time.After(timeout):
-		return false
-	}
+	return waitDoneWithTimeout(done, timeout)
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
@@ -1275,7 +1396,7 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 
 	s.mu.Lock()
 
-	prev := s.nodes[stats.NodeID]
+	prev, nodeExisted := s.nodes[stats.NodeID]
 
 	var newServerID string
 	if profile := s.profiles[stats.NodeID]; profile == nil || strings.TrimSpace(profile.ServerID) == "" {
@@ -1305,6 +1426,9 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 		Stats:     storedStats,
 		LastSeen:  now,
 		FirstSeen: firstSeen,
+	}
+	if !nodeExisted {
+		s.bumpProbesOverviewGen()
 	}
 
 	profile := s.ensureProfileLocked(stats.NodeID)
@@ -1360,7 +1484,7 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 	// 合并结果全部带上 StaticInfo=true，此前计数被守卫整体阻断（真实部署永不累计）。
 	// B-02：只有周期重置立即落盘；普通累加交给 shouldPersistLocked 的 10s 周期落盘。
 	if acceptStats {
-		if _, cycleReset := s.applyTrafficCounterLocked(stats.NodeID, profile, stats, now); cycleReset {
+		if _, cycleReset := s.applyTrafficCounterLocked(stats.NodeID, profile, stats, prev.Stats.UptimeSec, now); cycleReset {
 			persist = true
 		}
 	}
@@ -3108,11 +3232,12 @@ func (s *Store) AdminNodeIDs() []string {
 	return ids
 }
 
-func (h *Hub) Add(conn *websocket.Conn, variant string, adminTokenSalt string, initialPayload []byte) (*hubClient, error) {
+func (h *Hub) Add(conn *websocket.Conn, variant string, adminTokenSalt string, adminExpiresAt time.Time, initialPayload []byte) (*hubClient, error) {
 	client := &hubClient{
 		conn:           conn,
 		variant:        variant,
 		adminTokenSalt: strings.TrimSpace(adminTokenSalt),
+		adminExpiresAt: adminExpiresAt,
 		send:           make(chan hubMessage, wsSendQueueSize),
 		done:           make(chan struct{}),
 	}
@@ -3149,6 +3274,15 @@ func (h *Hub) CloseAdminClients() {
 	}
 }
 
+func (h *Hub) CloseAll() {
+	if h == nil {
+		return
+	}
+	for _, client := range h.snapshotClients() {
+		h.removeClient(client)
+	}
+}
+
 func (h *Hub) broadcast(payload []byte, salt string, include func(client *hubClient, currentSalt string) bool) {
 	clients := h.snapshotClients()
 	if len(clients) == 0 {
@@ -3171,6 +3305,10 @@ func (h *Hub) adminClientAllowed(client *hubClient, currentSalt string) bool {
 		return false
 	}
 	if client.adminTokenSalt != currentSalt {
+		h.removeClient(client)
+		return false
+	}
+	if !client.adminExpiresAt.IsZero() && !time.Now().Before(client.adminExpiresAt) {
 		h.removeClient(client)
 		return false
 	}
@@ -3329,6 +3467,10 @@ func heartbeatLoop(client *hubClient, hub *Hub) {
 			return
 		case <-ticker.C:
 		}
+		if client.variant == adminVariant && !client.adminExpiresAt.IsZero() && !time.Now().Before(client.adminExpiresAt) {
+			hub.removeClient(client)
+			return
+		}
 		if err := client.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)); err != nil {
 			hub.removeClient(client)
 			return
@@ -3366,19 +3508,64 @@ func readLoop(client *hubClient, hub *Hub) {
 	}
 }
 
-func isSameOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
+func normalizeOriginHost(scheme, host string) string {
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	h, port, err := net.SplitHostPort(host)
+	if err == nil {
+		hLower := strings.ToLower(strings.Trim(h, "[]"))
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			if strings.Contains(hLower, ":") {
+				return "[" + hLower + "]"
+			}
+			return hLower
+		}
+		if strings.Contains(hLower, ":") {
+			return "[" + hLower + "]:" + port
+		}
+		return hLower + ":" + port
+	}
+	return strings.ToLower(host)
+}
+
+func isSameOrigin(r *http.Request, trustedProxyHeaders bool) bool {
+	if r == nil {
+		return false
+	}
+	raw := strings.TrimSpace(r.Header.Get("Origin"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("Referer"))
+	}
+	if raw == "" {
 		return true
 	}
-	parsed, err := url.Parse(origin)
-	if err != nil {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
 		return false
 	}
-	if parsed.Host == "" {
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
+	expectedScheme := "http"
+	if requestIsSecure(r, trustedProxyHeaders) {
+		expectedScheme = "https"
+	}
+	if expectedScheme == "https" && scheme != "https" {
+		return false
+	}
+	compareScheme := expectedScheme
+	if expectedScheme == "http" && scheme == "https" {
+		compareScheme = "https"
+	}
+	expectedHost := requestExternalHost(r, trustedProxyHeaders)
+	if expectedHost == "" {
+		return false
+	}
+	return normalizeOriginHost(scheme, parsed.Host) == normalizeOriginHost(compareScheme, expectedHost)
 }
 
 func stripForwardedPrefixPath(next http.Handler, trustedProxyHeaders bool) http.Handler {
@@ -3498,12 +3685,12 @@ func invalidForwardedPrefix(value string) bool {
 	return false
 }
 
-func withSecurityHeaders(next http.Handler) http.Handler {
+func withSecurityHeaders(next http.Handler, trustedProxyHeaders bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil {
+		if requestIsSecure(r, trustedProxyHeaders) {
 			w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' ws: wss: https://challenges.cloudflare.com")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https: http:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' ws: wss: https://challenges.cloudflare.com")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		w.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
@@ -3727,11 +3914,10 @@ func (s *Store) clearLoginAttempts(key string) {
 	s.mu.Unlock()
 }
 
-// allowLoginGlobalAttempt 施加进程级登录尝试预算：键固定为 loginGlobalAttemptKey（不含
-// 攻击者可控字段），使换用户名/换 IP 都无法突破全进程每窗口的 bcrypt 次数上界。超限时
-// 返回 false 与建议的 Retry-After。窗口复用 agent 限速窗口，由 runTickLoop 定期回收。
+// allowLoginGlobalAttempt 施加短窗口进程级 bcrypt 突发限流：键固定为 loginGlobalAttemptKey
+// （不含攻击者可控字段），限制瞬时 CPU 消耗同时避免长窗口锁死全部管理员。
 func (s *Store) allowLoginGlobalAttempt(now time.Time) (bool, time.Duration) {
-	window := time.Duration(defaultLoginFailWindow) * time.Second
+	window := defaultLoginGlobalWindow
 	if !s.allowAgentRate(loginGlobalAttemptKey, window, loginGlobalAttemptLimit, now, false) {
 		return false, window
 	}
@@ -3856,6 +4042,36 @@ func (s *Store) allowAgentRateLocked(key string, window time.Duration, limit int
 		exists = false
 	}
 	if !exists {
+		if len(rates) >= maxAgentRateEntries {
+			for k, v := range rates {
+				if !v.until.IsZero() && !now.Before(v.until) {
+					delete(rates, k)
+				}
+			}
+			if len(rates) >= maxAgentRateEntries {
+				type rateEntry struct {
+					key   string
+					until time.Time
+				}
+				entries := make([]rateEntry, 0, len(rates))
+				for k, v := range rates {
+					entries = append(entries, rateEntry{key: k, until: v.until})
+				}
+				sort.Slice(entries, func(i, j int) bool {
+					return entries[i].until.Before(entries[j].until)
+				})
+				evictCount := agentRateEvictBatch
+				if excess := len(rates) - maxAgentRateEntries + 1; excess > evictCount {
+					evictCount = excess
+				}
+				if evictCount > len(entries) {
+					evictCount = len(entries)
+				}
+				for i := 0; i < evictCount; i++ {
+					delete(rates, entries[i].key)
+				}
+			}
+		}
 		rates[key] = agentRateWindow{count: 1, until: now.Add(window)}
 		return true
 	}
@@ -3867,16 +4083,32 @@ func (s *Store) allowAgentRateLocked(key string, window time.Duration, limit int
 	return true
 }
 
+func sweepAndCompactAgentRateMap(rates map[string]agentRateWindow, now time.Time) map[string]agentRateWindow {
+	if len(rates) == 0 {
+		return rates
+	}
+	before := len(rates)
+	for rateKey, windowState := range rates {
+		if !windowState.until.IsZero() && !now.Before(windowState.until) {
+			delete(rates, rateKey)
+		}
+	}
+	after := len(rates)
+	if before >= 256 && (after == 0 || after*4 <= before) {
+		compacted := make(map[string]agentRateWindow, after)
+		for k, v := range rates {
+			compacted[k] = v
+		}
+		return compacted
+	}
+	return rates
+}
+
 func (s *Store) sweepExpiredAgentRateWindows(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, rates := range []map[string]agentRateWindow{s.agentIngestRate, s.agentRegisterRate} {
-		for rateKey, windowState := range rates {
-			if !windowState.until.IsZero() && !now.Before(windowState.until) {
-				delete(rates, rateKey)
-			}
-		}
-	}
+	s.agentIngestRate = sweepAndCompactAgentRateMap(s.agentIngestRate, now)
+	s.agentRegisterRate = sweepAndCompactAgentRateMap(s.agentRegisterRate, now)
 }
 
 func (s *Store) upgradeAdminPasswordHash(password, stored string) {
@@ -3973,12 +4205,17 @@ func (s *Store) settingsViewLocked() SettingsView {
 // 供前端「正常 / 告警中 N 台」徽标直接取用）。
 func (s *Store) alertRuleStatusLocked() map[string]AlertRuleStatusView {
 	status := make(map[string]AlertRuleStatusView, len(s.settings.AlertRules))
+	enabledRules := make(map[string]bool, len(s.settings.AlertRules))
 	for _, rule := range s.settings.AlertRules {
 		status[rule.ID] = AlertRuleStatusView{}
+		if rule.Enabled {
+			enabledRules[rule.ID] = true
+		}
 	}
 	// B-03：内置 offline 规则由离线引擎（s.alerted）驱动，firing = 处于离线告警
 	// 状态的节点数；RecoveryPending 条目处于恢复通知补发阶段，不计入。
-	if _, hasOffline := status[offlineAlertRuleID]; hasOffline {
+	// 仅在规则启用且离线阈值 > 0 时统计，避免停用规则或关闭离线告警后残留幽灵计数。
+	if enabledRules[offlineAlertRuleID] && s.settings.AlertOfflineSec > 0 {
 		entry := status[offlineAlertRuleID]
 		for _, state := range s.alerted {
 			if !state.RecoveryPending {
@@ -3992,14 +4229,10 @@ func (s *Store) alertRuleStatusLocked() map[string]AlertRuleStatusView {
 			continue
 		}
 		_, ruleID, ok := parseRuleStateKey(key)
-		if !ok {
+		if !ok || !enabledRules[ruleID] {
 			continue
 		}
-		entry, exists := status[ruleID]
-		if !exists {
-			entry = AlertRuleStatusView{}
-			status[ruleID] = entry
-		}
+		entry := status[ruleID]
 		entry.Firing++
 		status[ruleID] = entry
 	}
@@ -4121,7 +4354,15 @@ func requestIsSecure(r *http.Request, trustedProxyHeaders bool) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(trustedForwardedHeader(r, trustedProxyHeaders, "X-Forwarded-Proto"), "https")
+	raw := trustedForwardedHeader(r, trustedProxyHeaders, "X-Forwarded-Proto")
+	for _, part := range strings.Split(raw, ",") {
+		proto := strings.TrimSpace(part)
+		if proto == "" {
+			continue
+		}
+		return strings.EqualFold(proto, "https")
+	}
+	return false
 }
 
 // suggestAgentEndpoint 推断 Agent 对接地址，仅用于展示与生成安装命令：不写回
@@ -4326,6 +4567,67 @@ func (s *Store) TelegramSettings() (string, []int64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return strings.TrimSpace(s.settings.AlertTelegramToken), slices.Clone(s.settings.AlertTelegramUserIDs)
+}
+
+type telegramBotConfig struct {
+	Token        string
+	UserIDs      []int64
+	APIEndpoint  string
+	AllowPrivate bool
+}
+
+func (s *Store) TelegramBotConfig() telegramBotConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, channel := range s.settings.NotifyChannels {
+		if !channel.Enabled || channel.Type != notifyChannelTypeTelegram {
+			continue
+		}
+		token := strings.TrimSpace(channel.Secrets["bot_token"])
+		userIDs := normalizeTelegramUserIDs(parseNotifyChatIDs(channel.Config["chat_ids"]))
+		if token == "" || len(userIDs) == 0 {
+			continue
+		}
+		endpoint := strings.TrimRight(strings.TrimSpace(channel.Config["api_endpoint"]), "/")
+		if endpoint == "" {
+			endpoint = defaultTelegramAPIEndpoint
+		}
+		return telegramBotConfig{
+			Token:        token,
+			UserIDs:      userIDs,
+			APIEndpoint:  endpoint,
+			AllowPrivate: notifyChannelAllowsPrivate(channel),
+		}
+	}
+	return telegramBotConfig{
+		Token:        strings.TrimSpace(s.settings.AlertTelegramToken),
+		UserIDs:      slices.Clone(s.settings.AlertTelegramUserIDs),
+		APIEndpoint:  defaultTelegramAPIEndpoint,
+		AllowPrivate: false,
+	}
+}
+
+func (s *Store) setRestartHook(fn func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.restartHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) requestRestart() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.restartHook
+	s.mu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	fn()
+	return true
 }
 
 // NotifyChannelByID 返回指定 ID 渠道的深拷贝（不存在时返回 nil）。
@@ -4589,6 +4891,18 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 		if err != nil {
 			return fail(err)
 		}
+		for _, ch := range normalized {
+			if !ch.Enabled {
+				continue
+			}
+			if _, err := newNotifier(ch); err != nil {
+				name := strings.TrimSpace(ch.Name)
+				if name == "" {
+					name = ch.ID
+				}
+				return fail(fmt.Errorf("通知渠道「%s」配置无效: %w", name, err))
+			}
+		}
 		s.settings.NotifyChannels = normalized
 	}
 	// 规则引用的渠道必须存在：删除/替换渠道后规则会静默失去投递目标，等于改写
@@ -4710,6 +5024,7 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 		// 会影响没有手动选择的节点，含新接入节点）。
 		s.markAgentConfigRefreshForScopeChangeLocked(previousCatalog, normalizedCatalog)
 		s.pruneProfileTestSelectionsLocked()
+		s.bumpProbesOverviewGen()
 	}
 	if update.Groups != nil || update.GroupTree != nil || update.GroupMoves != nil {
 		s.pruneProfileGroupSelectionsLocked()
@@ -4719,6 +5034,7 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 	// 会让「保存失败、规则实际未变」的全部节点重新预热、漏报一整个窗口。
 	if update.AlertRules != nil {
 		s.clearRuleSamplesLocked()
+		s.bumpExpiryConfigGen()
 	}
 	view = s.settingsViewLocked()
 	s.mu.Unlock()
@@ -4782,6 +5098,8 @@ func (s *Store) ImportConfig(payload ConfigTransferData) (SettingsView, error) {
 	// 已失效；与 UpdateSettings 保存规则一致，提交后清空正式 Store 的样本环，
 	// 让窗口重新预热，避免用旧样本直接判定告警/恢复。
 	s.clearRuleSamplesLocked()
+	s.bumpExpiryConfigGen()
+	s.bumpProbesOverviewGen()
 	s.profiles = normalizedProfiles
 	s.reconcileAgentConfigRefreshLocked(previousAgentConfigs, now)
 	s.mu.Unlock()
@@ -4869,7 +5187,12 @@ func preserveRedactedSensitiveSettings(update *SettingsUpdate, imported Settings
 func mergeRedactedAISettings(imported, existing AISettings) AISettings {
 	imported = cloneAISettings(imported)
 	existing = cloneAISettings(existing)
-	imported.OpenAI.APIKey = preserveRedactedString(imported.OpenAI.APIKey, existing.OpenAI.APIKey)
+	if sameAIBaseURL(
+		applyAIProviderDefaults(aiProviderOpenAI, imported.OpenAI).BaseURL,
+		applyAIProviderDefaults(aiProviderOpenAI, existing.OpenAI).BaseURL,
+	) {
+		imported.OpenAI.APIKey = preserveRedactedString(imported.OpenAI.APIKey, existing.OpenAI.APIKey)
+	}
 
 	existingCompatibles := make(map[string]AIProviderProfile, len(existing.OpenAICompatibles))
 	for _, item := range existing.OpenAICompatibles {
@@ -4881,7 +5204,9 @@ func mergeRedactedAISettings(imported, existing AISettings) AISettings {
 	for i := range imported.OpenAICompatibles {
 		id := strings.TrimSpace(imported.OpenAICompatibles[i].ID)
 		if existingItem, ok := existingCompatibles[id]; ok {
-			imported.OpenAICompatibles[i].APIKey = preserveRedactedString(imported.OpenAICompatibles[i].APIKey, existingItem.APIKey)
+			if sameAIBaseURL(imported.OpenAICompatibles[i].BaseURL, existingItem.BaseURL) {
+				imported.OpenAICompatibles[i].APIKey = preserveRedactedString(imported.OpenAICompatibles[i].APIKey, existingItem.APIKey)
+			}
 		}
 	}
 	return imported
@@ -4927,7 +5252,7 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 			*profile = *rawProfile
 		}
 
-		profile.Alias = strings.TrimSpace(profile.Alias)
+		profile.Alias = cleanAdminProfileText(profile.Alias, 120)
 		profile.Group = strings.TrimSpace(profile.Group)
 		profile.Tags = normalizeGroups(profile.Tags)
 		profile.Groups = normalizeGroupSelections(profile.Groups)
@@ -4943,7 +5268,11 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 			profile.Group = ""
 			profile.Tags = nil
 		}
-		profile.Region = strings.ToUpper(strings.TrimSpace(profile.Region))
+		if region, ok := normalizeRegionCode(profile.Region); ok {
+			profile.Region = region
+		} else {
+			profile.Region = ""
+		}
 		profile.Virtualization = cleanAgentText(profile.Virtualization, 64)
 		profile.DiskType = strings.TrimSpace(profile.DiskType)
 		if profile.NetSpeedMbps < 0 {
@@ -4955,8 +5284,18 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 		if profile.RenewIntervalSec < 0 {
 			profile.RenewIntervalSec = 0
 		}
+		if strings.TrimSpace(profile.TrafficLimitType) != "" {
+			profile.TrafficLimitType = normalizeTrafficLimitType(profile.TrafficLimitType)
+		} else {
+			profile.TrafficLimitType = ""
+		}
+		if profile.TrafficResetDay != 0 {
+			profile.TrafficResetDay = normalizeTrafficResetDay(profile.TrafficResetDay)
+		}
 		if profile.TestIntervalSec <= 0 {
 			profile.TestIntervalSec = defaultTestIntervalSec
+		} else if profile.TestIntervalSec > 3600 {
+			profile.TestIntervalSec = 3600
 		}
 		profile.DiskCheckIntervalSec = normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec)
 		profile.TestSelections = s.normalizeSelectionsLocked(slices.Clone(profile.TestSelections))
@@ -4973,6 +5312,36 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 	}
 	if existing != nil {
 		preserveRedactedProfileRuntimeForImport(normalized, existing)
+		// 备份中缺失的在线/已接入节点：保留其 AgentAuthToken、ServerID、TrafficCounter
+		// 及运行期升级状态，避免导入配置把现有 Agent 踢下线或丢失当月流量累计。
+		for nodeID := range s.nodes {
+			if _, exists := normalized[nodeID]; exists {
+				continue
+			}
+			existingProfile := existing[nodeID]
+			if existingProfile == nil {
+				continue
+			}
+			carried := &NodeProfile{
+				ServerID:                 strings.TrimSpace(existingProfile.ServerID),
+				AgentAuthToken:           strings.TrimSpace(existingProfile.AgentAuthToken),
+				TestIntervalSec:          defaultTestIntervalSec,
+				DiskCheckIntervalSec:     defaultDiskCheckIntervalSec,
+				AlertEnabled:             boolPointer(true),
+				AgentUpdate:              cloneAgentUpdateInstruction(existingProfile.AgentUpdate),
+				AgentUpdateState:         strings.TrimSpace(existingProfile.AgentUpdateState),
+				AgentUpdateTargetVersion: strings.TrimSpace(existingProfile.AgentUpdateTargetVersion),
+				AgentUpdateMessage:       strings.TrimSpace(existingProfile.AgentUpdateMessage),
+				AgentUpdateLeaseUntil:    existingProfile.AgentUpdateLeaseUntil,
+				AgentUpdateReportedAt:    existingProfile.AgentUpdateReportedAt,
+				UpdatedAt:                now,
+			}
+			if existingProfile.TrafficCounter != nil {
+				copied := *existingProfile.TrafficCounter
+				carried.TrafficCounter = &copied
+			}
+			normalized[nodeID] = carried
+		}
 	}
 	if err := ensureServerIDsForProfiles(normalized, s.nodes); err != nil {
 		return nil, err
@@ -5331,13 +5700,21 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 		profile.HideFromAll = *update.HideFromDisplay
 		profile.HideFromDisplay = *update.HideFromDisplay
 	}
+	expiryChanged := false
 	if update.AutoRenew != nil {
+		if profile.AutoRenew != *update.AutoRenew {
+			expiryChanged = true
+		}
 		profile.AutoRenew = *update.AutoRenew
-		if profile.AutoRenew && profile.ExpireAt > 0 && profile.RenewIntervalSec <= 0 {
-			renew := profile.ExpireAt - time.Now().Unix()
-			if renew > 0 {
-				profile.RenewIntervalSec = renew
-			}
+		if !profile.AutoRenew {
+			profile.RenewIntervalSec = 0
+		}
+	}
+	if update.RenewIntervalSec != nil {
+		if *update.RenewIntervalSec <= 0 {
+			profile.RenewIntervalSec = 0
+		} else {
+			profile.RenewIntervalSec = *update.RenewIntervalSec
 		}
 	}
 	if update.ExpireAt != nil {
@@ -5345,11 +5722,14 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 		if expireAt < 0 {
 			expireAt = 0
 		}
+		if profile.ExpireAt != expireAt {
+			expiryChanged = true
+		}
 		profile.ExpireAt = expireAt
 		if profile.AutoRenew && expireAt > 0 {
 			if update.RenewIntervalSec != nil && *update.RenewIntervalSec > 0 {
 				profile.RenewIntervalSec = *update.RenewIntervalSec
-			} else {
+			} else if profile.RenewIntervalSec <= 0 && update.RenewIntervalSec == nil {
 				renew := expireAt - time.Now().Unix()
 				if renew > 0 {
 					profile.RenewIntervalSec = renew
@@ -5357,11 +5737,17 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 			}
 		}
 	}
-	if update.RenewIntervalSec != nil && *update.RenewIntervalSec > 0 {
-		profile.RenewIntervalSec = *update.RenewIntervalSec
+	if profile.AutoRenew && profile.ExpireAt > 0 && profile.RenewIntervalSec <= 0 && update.RenewIntervalSec == nil {
+		renew := profile.ExpireAt - time.Now().Unix()
+		if renew > 0 {
+			profile.RenewIntervalSec = renew
+		}
+	}
+	if !profile.AutoRenew {
+		profile.RenewIntervalSec = 0
 	}
 	// F4：流量配额配置（校验在 handler 完成：limit_type ∈ sum|max|up|down，
-	// reset_day ∈ 1–28 或 0 表示清空恢复默认）。
+	// reset_day ∈ 1–31 或 0 表示清空恢复默认）。
 	if update.TrafficLimitBytes != nil {
 		profile.TrafficLimitBytes = *update.TrafficLimitBytes
 	}
@@ -5395,7 +5781,12 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 		if !value {
 			delete(s.alerted, nodeID)
 			s.clearNodeRuleStatesLocked(nodeID)
+		} else {
+			expiryChanged = true
 		}
+	}
+	if expiryChanged {
+		s.bumpExpiryConfigGen()
 	}
 	if configChanged {
 		s.markAgentConfigRefreshLocked(nodeID)
@@ -5447,6 +5838,8 @@ func (s *Store) UpdateAlertEnabledByServerID(serverID string, enabled bool) (str
 	if !enabled {
 		delete(s.alerted, nodeID)
 		s.clearNodeRuleStatesLocked(nodeID)
+	} else {
+		s.bumpExpiryConfigGen()
 	}
 	if node, ok := s.nodes[nodeID]; ok {
 		display = resolveAlertDisplay(profile, node.Stats, nodeID)
@@ -5806,6 +6199,44 @@ func (s *Store) unmarkPendingNodeDeleteLocked(nodeID string) {
 	}
 }
 
+func removeNodeFromAlertScope(scope *AlertScope, nodeID string) {
+	if scope == nil {
+		return
+	}
+	if len(scope.Nodes) > 0 {
+		scope.Nodes = slices.DeleteFunc(slices.Clone(scope.Nodes), func(id string) bool { return id == nodeID })
+	}
+	if len(scope.Exclude) > 0 {
+		scope.Exclude = slices.DeleteFunc(slices.Clone(scope.Exclude), func(id string) bool { return id == nodeID })
+	}
+}
+
+func clearNodesFromAlertScope(scope *AlertScope) {
+	if scope == nil {
+		return
+	}
+	scope.Nodes = nil
+	scope.Exclude = nil
+}
+
+func (s *Store) pruneDeletedNodeFromScopesLocked(nodeID string) {
+	for i := range s.settings.AlertRules {
+		removeNodeFromAlertScope(&s.settings.AlertRules[i].Scope, nodeID)
+	}
+	for i := range s.settings.TestCatalog {
+		removeNodeFromAlertScope(s.settings.TestCatalog[i].Scope, nodeID)
+	}
+}
+
+func (s *Store) clearNodesFromScopesLocked() {
+	for i := range s.settings.AlertRules {
+		clearNodesFromAlertScope(&s.settings.AlertRules[i].Scope)
+	}
+	for i := range s.settings.TestCatalog {
+		clearNodesFromAlertScope(s.settings.TestCatalog[i].Scope)
+	}
+}
+
 func (s *Store) deleteNodeMemoryLocked(nodeID string) {
 	delete(s.nodes, nodeID)
 	delete(s.profiles, nodeID)
@@ -5813,6 +6244,8 @@ func (s *Store) deleteNodeMemoryLocked(nodeID string) {
 	s.clearNodeRuleStatesLocked(nodeID)
 	delete(s.offlineSessions, nodeID)
 	delete(s.configRefresh, nodeID)
+	s.pruneDeletedNodeFromScopesLocked(nodeID)
+	s.bumpProbesOverviewGen()
 }
 
 func (s *Store) clearNodesMemoryLocked() {
@@ -5823,6 +6256,8 @@ func (s *Store) clearNodesMemoryLocked() {
 	s.ruleSamples = make(map[string][]ruleSample)
 	s.offlineSessions = make(map[string]OfflineSessionState)
 	s.configRefresh = make(map[string]struct{})
+	s.clearNodesFromScopesLocked()
+	s.bumpProbesOverviewGen()
 }
 
 type AgentUpdateReport struct {
@@ -6278,6 +6713,34 @@ func (s *Store) shouldPersistLocked(now time.Time) bool {
 	return now.Sub(s.lastPersist) >= s.persistInterval
 }
 
+func renewIntervalCalendarMonths(intervalSec int64) int {
+	switch intervalSec {
+	case 30 * 86400:
+		return 1
+	case 90 * 86400:
+		return 3
+	case 180 * 86400:
+		return 6
+	case 365 * 86400:
+		return 12
+	default:
+		return 0
+	}
+}
+
+func addCalendarMonthsClamped(base time.Time, months int) time.Time {
+	totalMonths := (base.Year()*12 + int(base.Month()) - 1) + months
+	year := totalMonths / 12
+	monthIdx := totalMonths % 12
+	if monthIdx < 0 {
+		monthIdx += 12
+		year--
+	}
+	month := time.Month(monthIdx + 1)
+	day := min(base.Day(), daysInMonth(year, month))
+	return time.Date(year, month, day, base.Hour(), base.Minute(), base.Second(), base.Nanosecond(), base.Location())
+}
+
 func (s *Store) applyAutoRenewLocked(profile *NodeProfile, now time.Time) bool {
 	if profile == nil || !profile.AutoRenew {
 		return false
@@ -6285,10 +6748,29 @@ func (s *Store) applyAutoRenewLocked(profile *NodeProfile, now time.Time) bool {
 	if profile.ExpireAt <= 0 || profile.RenewIntervalSec <= 0 {
 		return false
 	}
-	if now.Unix() < profile.ExpireAt {
+	nowUnix := now.Unix()
+	if nowUnix < profile.ExpireAt {
 		return false
 	}
-	profile.ExpireAt = now.Unix() + profile.RenewIntervalSec
+	if months := renewIntervalCalendarMonths(profile.RenewIntervalSec); months > 0 {
+		anchor := time.Unix(profile.ExpireAt, 0).In(now.Location())
+		step := 1
+		if yearDiff := now.Year() - anchor.Year(); yearDiff > 1 {
+			if approxSteps := ((yearDiff - 1) * 12) / months; approxSteps > 1 {
+				step = approxSteps
+			}
+		}
+		next := addCalendarMonthsClamped(anchor, step*months)
+		for next.Unix() <= nowUnix {
+			step++
+			next = addCalendarMonthsClamped(anchor, step*months)
+		}
+		profile.ExpireAt = next.Unix()
+		return true
+	}
+	elapsed := nowUnix - profile.ExpireAt
+	steps := elapsed/profile.RenewIntervalSec + 1
+	profile.ExpireAt += steps * profile.RenewIntervalSec
 	return true
 }
 
@@ -6649,13 +7131,13 @@ func generateToken(secret, subject, tokenSalt string) (string, int64, error) {
 	return str, exp.Unix(), err
 }
 
-func requireAdminJWT(store *Store, secret string, next http.HandlerFunc) http.HandlerFunc {
+func requireAdminJWT(store *Store, secret string, trustedProxyHeaders bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := validateAdminJWT(store, secret, r); err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		if requestUsesCookieAdminAuth(r) && isStateChangingMethod(r.Method) && !isSameOrigin(r) {
+		if requestUsesCookieAdminAuth(r) && isStateChangingMethod(r.Method) && !isSameOrigin(r, trustedProxyHeaders) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin admin request rejected"})
 			return
 		}
@@ -6681,9 +7163,14 @@ func isStateChangingMethod(method string) bool {
 }
 
 func validateAdminJWT(store *Store, secret string, r *http.Request) error {
+	_, err := validateAdminJWTClaims(store, secret, r)
+	return err
+}
+
+func validateAdminJWTClaims(store *Store, secret string, r *http.Request) (*jwt.RegisteredClaims, error) {
 	token := extractToken(r)
 	if token == "" {
-		return errors.New("token required")
+		return nil, errors.New("token required")
 	}
 	claims := &jwt.RegisteredClaims{}
 	parsed, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (interface{}, error) {
@@ -6693,19 +7180,19 @@ func validateAdminJWT(store *Store, secret string, r *http.Request) error {
 		return []byte(secret), nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if parsed == nil || !parsed.Valid {
-		return errors.New("token invalid")
+		return nil, errors.New("token invalid")
 	}
 	creds := store.Credentials()
 	if creds.AdminUser != "" && claims.Subject != creds.AdminUser {
-		return errors.New("token subject mismatch")
+		return nil, errors.New("token subject mismatch")
 	}
 	if creds.TokenSalt != "" && claims.ID != creds.TokenSalt {
-		return errors.New("token revoked")
+		return nil, errors.New("token revoked")
 	}
-	return nil
+	return claims, nil
 }
 
 func extractExplicitToken(r *http.Request) string {
@@ -7163,8 +7650,8 @@ func handleAdminUpdateNodeProfileRequest(w http.ResponseWriter, r *http.Request,
 	}
 	if update.TrafficResetDay != nil {
 		day := *update.TrafficResetDay
-		if day != 0 && (day < 1 || day > 28) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "traffic_reset_day 需在 1 - 28 之间"})
+		if day != 0 && (day < 1 || day > 31) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "traffic_reset_day 需在 1 - 31 之间"})
 			return
 		}
 	}

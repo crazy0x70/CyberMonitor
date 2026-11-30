@@ -318,6 +318,39 @@ export default function Login({
         </div>
 
         <div className="space-y-5">
+          {errorType === "invalid" && (
+            <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
+              <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-300" />
+              <AlertTitle className="text-rose-800 dark:text-rose-100">登录失败</AlertTitle>
+              <AlertDescription className="text-rose-700 dark:text-rose-200">
+                {errorMessage || "账号或密码错误，请检查后重试。"}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {errorType === "expired" && (
+            <Alert className="rounded-xl border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
+              <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-300" />
+              <AlertTitle className="text-amber-800 dark:text-amber-100">登录已失效</AlertTitle>
+              <AlertDescription className="text-amber-700 dark:text-amber-200">
+                {errorMessage || "您的登录状态已过期或后台凭证已被修改，请重新登录。"}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {errorType === "locked" && (
+            <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
+              <Lock className="h-4 w-4 text-rose-600 dark:text-rose-300" />
+              <AlertTitle className="text-rose-800 dark:text-rose-100">账号已锁定</AlertTitle>
+              <AlertDescription className="text-rose-700 dark:text-rose-200">
+                {errorMessage || "连续登录失败次数过多，触发防爆破保护。"}
+                {lockTimeLeft > 0 ? (
+                  <span>{` 请在 ${Math.floor(lockTimeLeft / 60)} 分 ${(lockTimeLeft % 60).toString().padStart(2, "0")} 秒后重试。`}</span>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          )}
+
           {oauthProviders.length > 0 ? (
             <div className="space-y-5">
               <div className="grid gap-2">
@@ -406,40 +439,6 @@ export default function Login({
                     )}
                 </div>
               ) : null}
-
-              {/* A-20 第 5 条：错误文字出现在按钮上方（错误状态原样复用，只挪了呈现位置） */}
-              {errorType === "invalid" && (
-                <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
-                  <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-300" />
-                  <AlertTitle className="text-rose-800 dark:text-rose-100">登录失败</AlertTitle>
-                  <AlertDescription className="text-rose-700 dark:text-rose-200">
-                    {errorMessage || "账号或密码错误，请检查后重试。"}
-                  </AlertDescription>
-                </Alert>
-              )}
-
-              {errorType === "expired" && (
-                <Alert className="rounded-xl border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
-                  <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-300" />
-                  <AlertTitle className="text-amber-800 dark:text-amber-100">登录已失效</AlertTitle>
-                  <AlertDescription className="text-amber-700 dark:text-amber-200">
-                    {errorMessage || "您的登录状态已过期或后台凭证已被修改，请重新登录。"}
-                  </AlertDescription>
-                </Alert>
-              )}
-
-              {errorType === "locked" && (
-                <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
-                  <Lock className="h-4 w-4 text-rose-600 dark:text-rose-300" />
-                  <AlertTitle className="text-rose-800 dark:text-rose-100">账号已锁定</AlertTitle>
-                  <AlertDescription className="text-rose-700 dark:text-rose-200">
-                    {errorMessage || "连续登录失败次数过多，触发防爆破保护。"}
-                    {lockTimeLeft > 0 ? (
-                      <span>{` 请在 ${Math.floor(lockTimeLeft / 60)} 分 ${(lockTimeLeft % 60).toString().padStart(2, "0")} 秒后重试。`}</span>
-                    ) : null}
-                  </AlertDescription>
-                </Alert>
-              )}
 
               <Button
                 type="submit"

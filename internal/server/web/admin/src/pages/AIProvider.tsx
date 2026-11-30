@@ -56,6 +56,8 @@ import {
   adminTextareaClass,
   adminWarningBadgeClass,
 } from "@/lib/admin-ui";
+import { AdminApiError } from "@/lib/admin-api";
+import { getErrorMessage } from "@/lib/admin-format";
 import type { AIProviderConfig, SettingsUpdate, SettingsView } from "@/lib/admin-types";
 
 export interface AIProviderProps {
@@ -63,8 +65,16 @@ export interface AIProviderProps {
   onDirtyChange?: (dirty: boolean) => void;
   saving?: boolean;
   onSave: (payload: SettingsUpdate) => Promise<SettingsView>;
-  onTestProvider: (provider: string, config: AIProviderConfig | null) => Promise<void>;
-  onFetchModels: (provider: string, config: AIProviderConfig | null) => Promise<string[]>;
+  onTestProvider: (
+    provider: string,
+    config: AIProviderConfig | null,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  onFetchModels: (
+    provider: string,
+    config: AIProviderConfig | null,
+    signal?: AbortSignal,
+  ) => Promise<string[]>;
 }
 
 type ProviderStatus = "unconfigured" | "unverified" | "verified";
@@ -330,7 +340,7 @@ export default function AIProvider({
     return savedCompatibleIDs.has(item.id) ? `openai_compatible:${item.id}` : "openai_compatible";
   };
 
-  const endpointEditNeedsSave = (item: ProviderDraft) => {
+  const endpointEditNeedsSave = (item: ProviderDraft, includeModel = true) => {
     if (!item.keyConfigured || item.apiKey.trim()) {
       return false;
     }
@@ -343,7 +353,7 @@ export default function AIProvider({
     }
     return (
       item.baseURL.trim() !== (source.base_url || "").trim() ||
-      item.model.trim() !== (source.model || "").trim() ||
+      (includeModel && item.model.trim() !== (source.model || "").trim()) ||
       item.allowPrivateBaseURL !== Boolean(source.allow_private_base_url)
     );
   };
@@ -373,6 +383,17 @@ export default function AIProvider({
     setProviders(updater);
   };
 
+  const requestAbortRef = useRef<AbortController | null>(null);
+  const pendingNewProviderIdRef = useRef<string | null>(null);
+  const abortActiveRequest = () => {
+    if (requestAbortRef.current) {
+      requestAbortRef.current.abort();
+      requestAbortRef.current = null;
+    }
+  };
+
+  useEffect(() => () => abortActiveRequest(), []);
+
   const openProviderDialog = (item: ProviderDraft) => {
     if (isBusy) {
       return;
@@ -392,7 +413,15 @@ export default function AIProvider({
   };
 
   const closeProviderDialog = () => {
+    abortActiveRequest();
     dialogSessionRef.current += 1;
+    const pendingId = pendingNewProviderIdRef.current;
+    if (pendingId !== null) {
+      pendingNewProviderIdRef.current = null;
+      setProviderDrafts((current) => current.filter((item) => item.id !== pendingId));
+    }
+    setTestingId(null);
+    setFetchingModelsId(null);
     setIsDialogOpen(false);
     setEditingId(null);
     setVerifiedSnapshot(null);
@@ -405,8 +434,10 @@ export default function AIProvider({
     }
     setProviderForm((current) => ({ ...current, [field]: value }));
 
-    setVerifiedSnapshot(null);
-    setVerifiedScope(null);
+    if (field !== "name") {
+      setVerifiedSnapshot(null);
+      setVerifiedScope(null);
+    }
   };
 
   const updateProviderAllowPrivateForm = (value: boolean) => {
@@ -431,7 +462,6 @@ export default function AIProvider({
     if (verifiedSnapshot && verifiedScope === editingId) {
       const earned = { ...providerForm };
       const matchesSnapshot =
-        earned.name === verifiedSnapshot.name &&
         earned.apiKey === verifiedSnapshot.apiKey &&
         earned.baseURL === verifiedSnapshot.baseURL &&
         earned.model === verifiedSnapshot.model &&
@@ -440,6 +470,7 @@ export default function AIProvider({
         updateProviderDraft(editingId, (current) => ({ ...current, status: "verified" }));
       }
     }
+    pendingNewProviderIdRef.current = null;
     closeProviderDialog();
   };
 
@@ -491,31 +522,38 @@ export default function AIProvider({
     if (isBusy) {
       return;
     }
-    updateProviderDraft(id, (current) => ({ ...current, allowPrivateBaseURL: value }));
+    updateProviderDraft(id, (current) => {
+      if (value === current.allowPrivateBaseURL) {
+        return current;
+      }
+      const configured = Boolean(current.apiKey.trim()) || current.keyConfigured;
+      return {
+        ...current,
+        allowPrivateBaseURL: value,
+        status: configured ? "unverified" : current.status,
+      };
+    });
   };
 
   const addCompatible = () => {
     if (isBusy) {
       return;
     }
-    const id = `compatible-${Date.now()}`;
-    setProviderDrafts(
-      (current) => [
-        ...current,
-        {
-          id,
-          name: "新兼容服务商",
-          provider: "openai_compatible",
-          apiKey: "",
-          baseURL: "",
-          model: "",
-          allowPrivateBaseURL: false,
-          models: [],
-          keyConfigured: false,
-          status: "unconfigured",
-        },
-      ]
-    );
+    const nextProvider: ProviderDraft = {
+      id: `compatible-${Date.now()}`,
+      name: "新兼容服务商",
+      provider: "openai_compatible",
+      apiKey: "",
+      baseURL: "",
+      model: "",
+      allowPrivateBaseURL: false,
+      models: [],
+      keyConfigured: false,
+      status: "unconfigured",
+    };
+    pendingNewProviderIdRef.current = nextProvider.id;
+    setProviderDrafts((current) => [...current, nextProvider]);
+    openProviderDialog(nextProvider);
   };
 
   const removeCompatible = (id: string) => {
@@ -543,19 +581,22 @@ export default function AIProvider({
     if (isBusy) {
       return;
     }
-    if (endpointEditNeedsSave(item)) {
+    if (endpointEditNeedsSave(item, true)) {
       toast.warning("端点或模型有未保存修改，请先保存后再测试。");
       return;
     }
     const session = dialogSessionRef.current;
-    void runAction({
-      action: () => onTestProvider(toProviderRequestKey(item), toTestConfig(item)),
-      fallbackError: "验证失败",
-      successToast: `${item.name} 验证成功`,
-      onSuccess: () => {
-        if (session !== dialogSessionRef.current) {
+    abortActiveRequest();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+    setTestingId(item.id);
+    void (async () => {
+      try {
+        await onTestProvider(toProviderRequestKey(item), toTestConfig(item), controller.signal);
+        if (controller.signal.aborted || session !== dialogSessionRef.current) {
           return;
         }
+        toast.success(`${item.name} 验证成功`);
         setVerifiedSnapshot({
           name: item.name,
           apiKey: item.apiKey,
@@ -564,37 +605,99 @@ export default function AIProvider({
           allowPrivateBaseURL: item.allowPrivateBaseURL,
         });
         setVerifiedScope(item.id);
-      },
-      setBusy: (on) => setTestingId(on ? item.id : null),
-    });
+      } catch (error) {
+        if (
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === "AbortError")
+        ) {
+          return;
+        }
+        if (!(error instanceof AdminApiError && error.status === 401)) {
+          toast.error(getErrorMessage(error, "验证失败"));
+        }
+      } finally {
+        if (requestAbortRef.current === controller) {
+          requestAbortRef.current = null;
+        }
+        setTestingId((current) => (current === item.id ? null : current));
+      }
+    })();
   };
 
   const handleFetchModels = (item: ProviderDraft) => {
     if (isBusy) {
       return;
     }
-    if (endpointEditNeedsSave(item)) {
+    if (endpointEditNeedsSave(item, false)) {
       toast.warning("端点或模型有未保存修改，请先保存后再获取模型。");
       return;
     }
     const sessionAtStart = dialogSessionRef.current;
-    void runAction({
-      action: () => onFetchModels(toProviderRequestKey(item), toTestConfig(item)),
-      fallbackError: "获取模型列表失败",
-      successToast: `${item.name} 模型列表已刷新`,
-      onSuccess: (models) => {
+    abortActiveRequest();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+    setFetchingModelsId(item.id);
+    void (async () => {
+      try {
+        const models = await onFetchModels(
+          toProviderRequestKey(item),
+          toTestConfig(item),
+          controller.signal,
+        );
+        if (controller.signal.aborted || sessionAtStart !== dialogSessionRef.current) {
+          return;
+        }
+        toast.success(`${item.name} 模型列表已刷新`);
         updateProviderDraft(item.id, (current) => ({ ...current, models }));
-        const shouldFillModel =
-          dialogSessionRef.current === sessionAtStart && models.length > 0 && !item.model;
-        if (shouldFillModel) {
+        if (models.length > 0 && !item.model) {
           setProviderForm((current) => ({ ...current, model: models[0] }));
         }
-      },
-      setBusy: (on) => setFetchingModelsId(on ? item.id : null),
-    });
+      } catch (error) {
+        if (
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === "AbortError")
+        ) {
+          return;
+        }
+        if (!(error instanceof AdminApiError && error.status === 401)) {
+          toast.error(getErrorMessage(error, "获取模型列表失败"));
+        }
+      } finally {
+        if (requestAbortRef.current === controller) {
+          requestAbortRef.current = null;
+        }
+        setFetchingModelsId((current) => (current === item.id ? null : current));
+      }
+    })();
   };
 
   const editingItem = providers.find((item) => item.id === editingId) ?? null;
+  const editingDrawerStatus: ProviderStatus = (() => {
+    if (!editingItem) {
+      return "unconfigured";
+    }
+    if (
+      verifiedSnapshot &&
+      verifiedScope === editingItem.id &&
+      providerForm.apiKey === verifiedSnapshot.apiKey &&
+      providerForm.baseURL === verifiedSnapshot.baseURL &&
+      providerForm.model === verifiedSnapshot.model &&
+      providerForm.allowPrivateBaseURL === verifiedSnapshot.allowPrivateBaseURL
+    ) {
+      return "verified";
+    }
+    const connectionChanged =
+      providerForm.apiKey !== editingItem.apiKey ||
+      providerForm.baseURL !== editingItem.baseURL ||
+      providerForm.model !== editingItem.model ||
+      providerForm.allowPrivateBaseURL !== editingItem.allowPrivateBaseURL;
+    if (editingItem.status === "verified" && connectionChanged) {
+      return !providerForm.apiKey.trim() && !editingItem.keyConfigured
+        ? "unconfigured"
+        : "unverified";
+    }
+    return editingItem.status;
+  })();
   const formItem: ProviderDraft | null = editingItem
     ? { ...editingItem, name: providerForm.name, apiKey: providerForm.apiKey, baseURL: providerForm.baseURL, model: providerForm.model, allowPrivateBaseURL: providerForm.allowPrivateBaseURL }
     : null;
@@ -602,14 +705,12 @@ export default function AIProvider({
   // A-07：指令服务商下拉显式渲染当前选中项的中文标签（原 <SelectValue /> 不传
   // children 时 Base UI 直接渲染原始 value，如 openai / openai_compatible:…）。
   const selectedCommandProvider = providerOptions.find((item) => item.value === commandProvider);
-  const selectedCommandProviderLabel = selectedCommandProvider
-    ? `${selectedCommandProvider.label}${selectedCommandProvider.configured ? "" : "（未配置）"}`
-    : "选择命令服务商…";
 
   const handleSave = () => {
     if (isBusy || !settingsLoaded) {
       return;
     }
+    const submittedById = new Map(providers.map((item) => [item.id, item]));
     const openai = providers.find((item) => item.provider === "openai");
     const compatibles = providers.filter((item) => item.provider === "openai_compatible");
     void runAction({
@@ -630,10 +731,39 @@ export default function AIProvider({
       successToast: "运维助手配置已保存",
       onSuccess: (savedSettings) => {
         const canonicalDraft = makeAISettingsDraft(savedSettings);
-        setProviders(canonicalDraft.providers);
+        const mergedProviders = canonicalDraft.providers.map((nextItem) => {
+          const prev = submittedById.get(nextItem.id);
+          if (!prev) {
+            return nextItem;
+          }
+          const configUnchanged =
+            prev.baseURL.trim() === nextItem.baseURL.trim() &&
+            prev.model.trim() === nextItem.model.trim() &&
+            prev.allowPrivateBaseURL === nextItem.allowPrivateBaseURL &&
+            (nextItem.keyConfigured || (!prev.apiKey.trim() && !prev.keyConfigured));
+          if (!configUnchanged) {
+            return nextItem;
+          }
+          return {
+            ...nextItem,
+            models: prev.models,
+            status:
+              prev.status === "verified" && nextItem.keyConfigured
+                ? "verified"
+                : nextItem.status,
+          };
+        });
+        setProviders(mergedProviders);
         setCommandProvider(canonicalDraft.commandProvider);
         setPrompt(canonicalDraft.prompt);
-        absorbSourceSignature(draftSignature(projectAISettingsDraft(canonicalDraft)));
+        absorbSourceSignature(
+          draftSignature(
+            projectAISettingsDraft({
+              ...canonicalDraft,
+              providers: mergedProviders,
+            }),
+          ),
+        );
       },
       setBusy: setIsSaving,
     });
@@ -670,12 +800,22 @@ export default function AIProvider({
                   size="sm"
                   className={`w-full sm:w-56 ${adminSelectTriggerClass}`}
                 >
-                  <SelectValue placeholder="选择命令服务商…">{selectedCommandProviderLabel}</SelectValue>
+                  <SelectValue placeholder="选择命令服务商…">
+                    {selectedCommandProvider ? (
+                      <>
+                        <span>{selectedCommandProvider.label}</span>
+                        {selectedCommandProvider.configured ? null : <span>（未配置）</span>}
+                      </>
+                    ) : (
+                      "选择命令服务商…"
+                    )}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent className={adminSelectContentClass}>
                   {providerOptions.map((item) => (
                     <SelectItem key={`command-${item.value}`} value={item.value}>
-                      {item.label}{item.configured ? "" : "（未配置）"}
+                      <span>{item.label}</span>
+                      {item.configured ? null : <span>（未配置）</span>}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -752,7 +892,7 @@ export default function AIProvider({
       <AdminDrawer
         open={isDialogOpen && editingItem !== null}
         onOpenChange={(open) => {
-          if (!open && !isBusy) {
+          if (!open && !isSaving && !externalSaving) {
             closeProviderDialog();
           }
         }}
@@ -760,16 +900,7 @@ export default function AIProvider({
           editingItem ? (
             <span className="flex flex-wrap items-center gap-2">
               {providerForm.name || editingItem.name}
-              {renderStatusBadge(
-                verifiedSnapshot &&
-                  providerForm.name === verifiedSnapshot.name &&
-                  providerForm.apiKey === verifiedSnapshot.apiKey &&
-                  providerForm.baseURL === verifiedSnapshot.baseURL &&
-                  providerForm.model === verifiedSnapshot.model &&
-                  providerForm.allowPrivateBaseURL === verifiedSnapshot.allowPrivateBaseURL
-                  ? "verified"
-                  : editingItem.status,
-              )}
+              {renderStatusBadge(editingDrawerStatus)}
             </span>
           ) : (
             "编辑服务商"
@@ -804,7 +935,7 @@ export default function AIProvider({
                   variant="outline"
                   className={`${adminOutlineButtonClass} h-9 min-w-[84px] px-4`}
                   onClick={closeProviderDialog}
-                  disabled={isBusy}
+                  disabled={isSaving || externalSaving}
                 >
                   取消
                 </Button>

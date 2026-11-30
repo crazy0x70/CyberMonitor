@@ -31,6 +31,7 @@ type MigrationSample struct {
 type NetworkStore struct {
 	db               *tsdb.DB
 	appendMu         sync.Mutex
+	closed           bool
 	latestSeriesTime map[string]int64
 	latestLoaded     bool
 	capLogUntil      atomic.Int64
@@ -87,10 +88,18 @@ func OpenNetworkStore(dir string) (*NetworkStore, error) {
 }
 
 func (s *NetworkStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.appendMu.Lock()
+	if s.closed || s.db == nil {
+		s.appendMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	db := s.db
+	s.appendMu.Unlock()
+	return db.Close()
 }
 
 func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestResult, now time.Time) error {
@@ -109,6 +118,9 @@ func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestRes
 
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilNetworkStore
+	}
 
 	ctx := context.Background()
 	appender := s.db.Appender(ctx)
@@ -152,6 +164,9 @@ func (s *NetworkStore) AppendMigrationSamples(samples []MigrationSample) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilNetworkStore
+	}
 
 	now := time.Now()
 	appender := s.db.Appender(context.Background())
@@ -394,6 +409,11 @@ func (s *NetworkStore) queryRangeWithOptions(
 	}
 	defer querier.Close()
 
+	cutoffSeconds := to.UTC().Add(-networkRetentionDays * 24 * time.Hour).Unix()
+	if bucketMillis == 0 {
+		cutoffSeconds = 0
+	}
+
 	accumulators := make(map[string]*seriesAccumulator)
 	dropped, err := collectMetricSeriesBatch(
 		ctx,
@@ -403,6 +423,7 @@ func (s *NetworkStore) queryRangeWithOptions(
 		mint,
 		maxt,
 		bucketMillis,
+		cutoffSeconds,
 		accumulators,
 	)
 	if err != nil {
@@ -413,12 +434,8 @@ func (s *NetworkStore) queryRangeWithOptions(
 	}
 
 	result := make(map[string]*NetworkHistoryEntry, len(accumulators))
-	cutoffSeconds := to.UTC().Add(-networkRetentionDays * 24 * time.Hour).Unix()
-	if bucketMillis == 0 {
-		cutoffSeconds = 0
-	}
 	for key, acc := range accumulators {
-		entry := buildNetworkHistoryEntryWithCutoff(acc, cutoffSeconds)
+		entry := buildNetworkHistoryEntryWithCutoff(acc, 0)
 		if entry != nil {
 			result[key] = entry
 		}
@@ -432,6 +449,9 @@ func (s *NetworkStore) Clear() error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilNetworkStore
+	}
 	if err := s.deleteMetricSeries(networkMetricNames(true)); err != nil {
 		return err
 	}
@@ -453,6 +473,9 @@ func (s *NetworkStore) DeleteNode(nodeID string) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilNetworkStore
+	}
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "node_id", nodeID)
 	if err != nil {
 		return err
@@ -810,6 +833,7 @@ func collectMetricSeriesBatch(
 	mint int64,
 	maxt int64,
 	bucketMillis int64,
+	cutoffSeconds int64,
 	accumulators map[string]*seriesAccumulator,
 ) (int, error) {
 	if len(metricNames) == 0 {
@@ -848,6 +872,9 @@ func collectMetricSeriesBatch(
 			}
 			tsMillis, value := iterator.At()
 			tsSeconds := tsMillis / 1000
+			if cutoffSeconds > 0 && tsSeconds < cutoffSeconds {
+				continue
+			}
 			switch metricName {
 			case networkLatencyMetric:
 				acc.latency.observe(tsSeconds, value)

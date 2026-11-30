@@ -8,6 +8,7 @@ import (
 	"html"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,6 +90,15 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		if !isSameOrigin(r, trustedProxyHeaders) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin login request rejected"})
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "content-type must be application/json"})
+			return
+		}
 		var req struct {
 			Username       string `json:"username"`
 			Password       string `json:"password"`
@@ -120,17 +130,23 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			writeLoginRateLimit(w, retryAfter)
 			return
 		}
-		// 进程级总预算：键不含任何攻击者可控字段，为全进程每窗口的 bcrypt 次数设上界，
-		// 使换用户名/换 IP 的暴力尝试无法无限消耗 CPU。
-		if allowed, retryAfter := store.allowLoginGlobalAttempt(now); !allowed {
-			writeLoginRateLimit(w, retryAfter)
-			return
-		}
+		// Turnstile 先于全局 bcrypt 突发限流校验，且校验失败计入单 IP 失败次数，
+		// 避免单个 IP 发送空 token 消耗全局登录预算。
 		if turnstileConfigured(creds.TurnstileSiteKey, creds.TurnstileSecretKey) {
 			if err := verifyTurnstileToken(r.Context(), creds.TurnstileSecretKey, req.TurnstileToken, clientIP); err != nil {
+				if locked, retryAfter := store.recordLoginFailure(attemptKey, now); locked {
+					writeLoginRateLimit(w, retryAfter)
+					return
+				}
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 				return
 			}
+		}
+		// 短窗口进程级 bcrypt 突发保护：限制高并发暴力尝试对 CPU 的瞬时消耗，
+		// 同时避免长窗口导致单攻击者锁死全部管理员。
+		if allowed, retryAfter := store.allowLoginGlobalAttempt(now); !allowed {
+			writeLoginRateLimit(w, retryAfter)
+			return
 		}
 		if req.Username != creds.AdminUser || !store.VerifyAdminPassword(req.Password) {
 			if req.Username != creds.AdminUser {
@@ -163,7 +179,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		if extractToken(r) != "" && isSameOrigin(r) {
+		if extractToken(r) != "" && isSameOrigin(r, trustedProxyHeaders) {
 			if err := validateAdminJWT(store, cfg.JWTSecret, r); err == nil {
 				if err := store.RotateAdminTokenSalt(); err != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session revoke failed"})
@@ -303,7 +319,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	})
 
 	agentUpdateAdminHandler := adminAgentUpdateHandler(store, hub, defaultAgentReleaseChecker)
-	adminMux.HandleFunc("/api/v1/admin/nodes", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/nodes", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			snapshot := adminStoreSnapshot(store)
@@ -315,7 +331,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		}
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/nodes/", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/nodes/", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/nodes/")
 		if strings.HasSuffix(path, "/agent/update") {
 			agentUpdateAdminHandler(w, r)
@@ -344,9 +360,9 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": authenticated})
 	})
 
-	adminMux.HandleFunc("/api/v1/admin/logs", requireAdminJWT(store, cfg.JWTSecret, handleAdminLogsRequest))
+	adminMux.HandleFunc("/api/v1/admin/logs", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, handleAdminLogsRequest))
 
-	adminMux.HandleFunc("/api/v1/admin/settings", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/settings", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			view := store.SettingsView()
@@ -378,7 +394,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		}
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/system/update", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/system/update", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			viewCtx, cancelView := releaseCheckContext(r)
@@ -442,7 +458,10 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 					return err
 				}
 				time.Sleep(700 * time.Millisecond)
-				return updater.RestartSelf()
+				if store.requestRestart() {
+					return nil
+				}
+				return restartServerSelfWithRollback()
 			})
 			if err != nil {
 				if errors.Is(err, errSystemUpdateInProgress) {
@@ -463,14 +482,14 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	}))
 
 	// F7：后台首页「主控状态」数据源。CPU 百分比读采样缓存，请求不阻塞。
-	adminMux.HandleFunc("/api/v1/admin/system/status", requireAdminJWT(store, cfg.JWTSecret, handleAdminSystemStatus(store, hub, systemStatusMonitor)))
+	adminMux.HandleFunc("/api/v1/admin/system/status", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, handleAdminSystemStatus(store, hub, systemStatusMonitor)))
 
 	// F7：后台首页「网络连通性」数据源。注册在 admin mux 上，分离部署（后台
 	// 单独监听端口）时同样可用；信号量与 publicHistorySem 同规格限并发。
 	probesOverviewSem := make(chan struct{}, probesOverviewConcurrency)
-	adminMux.HandleFunc("/api/v1/admin/probes/overview", requireAdminJWT(store, cfg.JWTSecret, handleAdminProbesOverview(store, probesOverviewSem)))
+	adminMux.HandleFunc("/api/v1/admin/probes/overview", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, handleAdminProbesOverview(store, probesOverviewSem)))
 
-	adminMux.HandleFunc("/api/v1/admin/config/export", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/config/export", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -488,7 +507,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		_, _ = w.Write(data)
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/config/import", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/config/import", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -517,7 +536,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		})
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/alerts/test", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/alerts/test", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -605,7 +624,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/alerts/rules/preview", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/alerts/rules/preview", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -623,7 +642,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/ai/test", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/ai/test", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -659,7 +678,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}))
 
-	adminMux.HandleFunc("/api/v1/admin/ai/models", requireAdminJWT(store, cfg.JWTSecret, func(w http.ResponseWriter, r *http.Request) {
+	adminMux.HandleFunc("/api/v1/admin/ai/models", requireAdminJWT(store, cfg.JWTSecret, trustedProxyHeaders, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -728,37 +747,49 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		return func(w http.ResponseWriter, r *http.Request) {
 			audience := "public"
 			adminTokenSalt := ""
+			var adminExpiresAt time.Time
+			explicitToken := extractExplicitToken(r)
 			switch mode {
 			case wsAuthRequired:
 				if extractToken(r) == "" {
 					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 					return
 				}
-				if !isSameOrigin(r) {
+				if explicitToken == "" && !isSameOrigin(r, trustedProxyHeaders) {
 					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 					return
 				}
-				if err := validateAdminJWT(store, cfg.JWTSecret, r); err != nil {
+				claims, err := validateAdminJWTClaims(store, cfg.JWTSecret, r)
+				if err != nil {
 					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 					return
 				}
 				audience = "admin"
 				adminTokenSalt = store.Credentials().TokenSalt
+				if claims != nil && claims.ExpiresAt != nil {
+					adminExpiresAt = claims.ExpiresAt.Time
+				}
 			case wsAuthPublic:
 			case wsAuthMixed:
 				if extractToken(r) == "" {
 					break
 				}
-				if !isSameOrigin(r) {
-					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-					return
+				if explicitToken == "" && !isSameOrigin(r, trustedProxyHeaders) {
+					break
 				}
-				if err := validateAdminJWT(store, cfg.JWTSecret, r); err != nil {
-					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-					return
+				claims, err := validateAdminJWTClaims(store, cfg.JWTSecret, r)
+				if err != nil {
+					if explicitToken != "" {
+						writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+						return
+					}
+					break
 				}
 				audience = "admin"
 				adminTokenSalt = store.Credentials().TokenSalt
+				if claims != nil && claims.ExpiresAt != nil {
+					adminExpiresAt = claims.ExpiresAt.Time
+				}
 			}
 			// 公开（未认证）连接同时受全局与按真实客户端 IP 上限约束：超限在 Upgrade
 			// 之前直接 503，不支付全量快照序列化与三条 goroutine 的成本。管理端连接不
@@ -776,8 +807,8 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			upgrader := websocket.Upgrader{
 				EnableCompression: true,
 				CheckOrigin: func(request *http.Request) bool {
-					if audience == "admin" {
-						return isSameOrigin(request)
+					if audience == "admin" && extractExplicitToken(request) == "" {
+						return isSameOrigin(request, trustedProxyHeaders)
 					}
 					return true
 				},
@@ -801,7 +832,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				_ = conn.Close()
 				return
 			}
-			client, err := hub.Add(conn, variant, adminTokenSalt, payload)
+			client, err := hub.Add(conn, variant, adminTokenSalt, adminExpiresAt, payload)
 			if err != nil {
 				log.Printf("WebSocket 初始入队失败: %v", err)
 				releaseQuota()

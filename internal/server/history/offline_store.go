@@ -43,6 +43,7 @@ type OfflineInsights struct {
 type OfflineStore struct {
 	db       *tsdb.DB
 	appendMu sync.Mutex
+	closed   bool
 }
 
 func OpenOfflineStore(dir string) (*OfflineStore, error) {
@@ -68,10 +69,18 @@ func OpenOfflineStore(dir string) (*OfflineStore, error) {
 }
 
 func (s *OfflineStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.appendMu.Lock()
+	if s.closed || s.db == nil {
+		s.appendMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	db := s.db
+	s.appendMu.Unlock()
+	return db.Close()
 }
 
 func (s *OfflineStore) AppendEvent(nodeID string, recoveredAt time.Time, duration time.Duration) error {
@@ -85,6 +94,9 @@ func (s *OfflineStore) AppendEvent(nodeID string, recoveredAt time.Time, duratio
 
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilOfflineStore
+	}
 
 	appender := s.db.Appender(context.Background())
 	committed := false
@@ -358,20 +370,27 @@ func (s *OfflineStore) HasEventForSession(nodeID string, startedAt time.Time) (b
 	if s == nil || s.db == nil {
 		return false, errNilOfflineStore
 	}
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" || startedAt.IsZero() {
+	normalizedID, err := NormalizeNodeID(nodeID)
+	if err != nil {
+		return false, err
+	}
+	if normalizedID == "" || startedAt.IsZero() {
 		return false, nil
 	}
 
-	targetStartedAt := normalizeOfflineSessionStartedAt(startedAt)
-	mint := startedAt.UnixMilli() - 1000
-	maxt := time.Now().UnixMilli()
+	targetStartedAt := startedAt.UTC()
+	mint := targetStartedAt.UnixMilli() - 1000
+	maxt := int64(math.MaxInt64)
 	found := false
-	if err := s.scanSessionsMillis(context.Background(), nodeID, mint, maxt, func(session OfflineSession) bool {
+	if err := s.scanSessionsMillis(context.Background(), normalizedID, mint, maxt, func(session OfflineSession) bool {
 		if session.DurationSec <= 0 {
 			return true
 		}
-		if normalizeOfflineSessionStartedAt(session.StartedAt).Equal(targetStartedAt) {
+		diff := session.StartedAt.UTC().Sub(targetStartedAt)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= time.Second {
 			found = true
 			return false
 		}
@@ -400,6 +419,9 @@ func (s *OfflineStore) DeleteNode(nodeID string) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilOfflineStore
+	}
 
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "node_id", nodeID)
 	if err != nil {
@@ -414,6 +436,9 @@ func (s *OfflineStore) Clear() error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
+	if s.closed {
+		return errNilOfflineStore
+	}
 
 	matcher, err := labels.NewMatcher(labels.MatchEqual, labels.MetricName, offlineDurationMetric)
 	if err != nil {

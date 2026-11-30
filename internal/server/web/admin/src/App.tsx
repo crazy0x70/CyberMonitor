@@ -44,7 +44,7 @@ import {
 } from "@/components/admin-skeleton";
 import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import {
   AdminApiError,
   addAdminUnauthorizedListener,
@@ -119,6 +119,7 @@ import { missingSecretChannelsNotice } from "@/lib/notify-channels";
 import {
   adminDialogCancelClass,
   adminDialogContentClass,
+  adminDialogDangerActionClass,
   adminDialogFooterClass,
   adminDialogHeaderClass,
   adminLoadingCardClass,
@@ -497,6 +498,98 @@ function AdminThemeSwitcher({
       side={side}
       triggerTitle={t(activeThemeOption.label)}
     />
+  );
+}
+
+const ADMIN_TOAST_BASE_STYLE = `
+.cn-toast[data-sonner-toast] {
+  width: fit-content;
+  max-width: 100%;
+  font-family: var(--font-ui);
+  /* A-01：fit-content 收窄后居中——绝对定位时 left/right 同时置 0 + margin-inline auto */
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  transition:
+    transform var(--dur-3) var(--ease-bounce),
+    opacity var(--dur-2) var(--ease-out);
+}
+/* 入场：从上方 translateY(-12px) 落下（未挂载态改写 sonner 的 --y） */
+.cn-toast[data-sonner-toast][data-y-position='top']:not([data-mounted='true']) {
+  --y: translateY(-12px);
+}
+.cn-toast[data-sonner-toast][data-styled='true'] {
+  padding: 10px 18px;
+  background: var(--mat-popover-bg);
+  -webkit-backdrop-filter: var(--blur-thick);
+  backdrop-filter: var(--blur-thick);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-full);
+  color: var(--label-1);
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--shadow-3);
+}
+.cn-toast[data-sonner-toast][data-styled='true'] [data-description] {
+  color: var(--label-2);
+}
+/* 左侧状态图标圆（成功 / 失败 / 信息 / 警告） */
+.cn-toast[data-sonner-toast][data-styled='true'] [data-icon] {
+  height: 24px;
+  width: 24px;
+  justify-content: center;
+  border-radius: var(--r-full);
+}
+.cn-toast[data-sonner-toast][data-type='success'] [data-icon] {
+  background: var(--ok-tint);
+  color: var(--ok);
+}
+.cn-toast[data-sonner-toast][data-type='error'] [data-icon] {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+.cn-toast[data-sonner-toast][data-type='info'] [data-icon] {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+.cn-toast[data-sonner-toast][data-type='warning'] [data-icon] {
+  background: var(--warn-tint);
+  color: var(--warn);
+}
+/* A-01：手机端 sonner 2.x 运行时会注入 left:16px / width:390px，窄屏下容器
+   右溢 16px，toast 随之偏右；铺满视口宽，让 .cn-toast 的 margin-inline:auto 真正居中。 */
+@media (max-width: 767.98px) {
+  [data-sonner-toaster][data-x-position='center'] {
+    left: 0 !important;
+    width: 100vw !important;
+  }
+}
+`;
+
+const ADMIN_TOAST_SIDEBAR_OFFSET_STYLE = `
+/* A-01：桌面端视口居中会偏进侧栏留白，整体右移 134px = (260 + 8) / 2，
+   让 toast 在主内容区水平居中。 */
+@media (min-width: 768px) {
+  [data-sonner-toaster][data-x-position='center'] {
+    left: calc(50% + 134px) !important;
+  }
+}
+`;
+
+function AdminToaster({
+  theme,
+  withSidebarOffset,
+}: {
+  theme: ResolvedTheme;
+  withSidebarOffset: boolean;
+}) {
+  return (
+    <>
+      <style>
+        {withSidebarOffset
+          ? `${ADMIN_TOAST_BASE_STYLE}${ADMIN_TOAST_SIDEBAR_OFFSET_STYLE}`
+          : ADMIN_TOAST_BASE_STYLE}
+      </style>
+      <Toaster position="top-center" theme={theme} />
+    </>
   );
 }
 
@@ -1296,14 +1389,15 @@ export default function App() {
       });
     fetchPublicSnapshot()
       .then((snapshot) => {
-        if (!cancelled) {
-          setPublicSettings(snapshot.settings || null);
+        if (!cancelled && snapshot.settings) {
+          setPublicSettings((current) => ({
+            ...current,
+            ...snapshot.settings,
+          }));
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setPublicSettings(null);
-        }
+        // 保留已有的 publicSettings（如 BOOT_PAYLOAD），避免网络异常时清空站点标题与图标。
       });
 
     return () => {
@@ -1380,30 +1474,23 @@ export default function App() {
     },
   ];
 
-  const refreshNodesAfterMutation = useCallback(
-    async (successLabel: string, successLocale: AdminLocale = locale) => {
-      const requestID = loadAllRequestRef.current;
-      try {
-        const snapshot = await fetchNodes();
-        if (loadAllRequestRef.current !== requestID) {
-          return;
-        }
-        setNodes(snapshot.nodes || []);
-        setNodesLoaded(true);
-      } catch (error) {
-        if (loadAllRequestRef.current !== requestID) {
-          return;
-        }
-        const message = getErrorMessage(error, adminText(successLocale, "节点列表刷新失败"));
-        toast.warning(
-          successLocale === "en-US"
-            ? `${successLabel}, but node refresh failed: ${message}`
-            : `${successLabel}，但节点列表刷新失败：${message}`,
-        );
+  const refreshNodesAfterMutation = useCallback(async (successLabel: string) => {
+    const requestID = loadAllRequestRef.current;
+    try {
+      const snapshot = await fetchNodes();
+      if (loadAllRequestRef.current !== requestID) {
+        return;
       }
-    },
-    [locale],
-  );
+      setNodes(snapshot.nodes || []);
+      setNodesLoaded(true);
+    } catch (error) {
+      if (loadAllRequestRef.current !== requestID) {
+        return;
+      }
+      const message = getErrorMessage(error, "节点列表刷新失败");
+      toast.warning(`${successLabel}，但节点列表刷新失败：${message}`);
+    }
+  }, []);
 
   const updateSettings = useCallback(
     async (page: Page, payload: SettingsUpdate) => {
@@ -1417,7 +1504,7 @@ export default function App() {
         writeStoredAdminLocale(nextLocale);
         setStoredAdminToken("session");
         setToken("session");
-        void refreshNodesAfterMutation(adminText(nextLocale, "设置已保存"), nextLocale);
+        void refreshNodesAfterMutation("设置已保存");
         return data;
       } catch (error) {
         if (error instanceof AdminApiError && error.status === 401) {
@@ -1444,11 +1531,10 @@ export default function App() {
       setSavingPage("settings");
       try {
         const data = await importConfig(payload);
-        let nextLocale = locale;
         if (data.settings) {
           setSettings(data.settings);
           setPublicSettings((current) => mergePublicSettings(data.settings || null, current));
-          nextLocale = normalizeAdminLocale(data.settings.locale);
+          const nextLocale = normalizeAdminLocale(data.settings.locale);
           setLocale(nextLocale);
           writeStoredAdminLocale(nextLocale);
         }
@@ -1457,10 +1543,9 @@ export default function App() {
         // P1：导出配置不含密钥，导入后可能留下必填项不全的通知渠道（服务端不会
         // 主动提示）。与 BasicSettings 的导入提示共用同一处文案，指引用户补全。
         const missingSecretNotice = missingSecretChannelsNotice(data.settings);
-        const importedLabel = adminText(nextLocale, "配置已导入");
+        const importedLabel = "配置已导入";
         void refreshNodesAfterMutation(
           missingSecretNotice ? `${importedLabel}；${missingSecretNotice}` : importedLabel,
-          nextLocale,
         );
         if (data.settings?.admin_path) {
           const nextAdminPath = adminAppLocation(data.settings.admin_path);
@@ -1473,7 +1558,7 @@ export default function App() {
         setSavingPage(null);
       }
     },
-    [locale, refreshNodesAfterMutation],
+    [refreshNodesAfterMutation],
   );
 
   const handleRefreshNodes = useCallback(
@@ -1584,7 +1669,7 @@ export default function App() {
     async (nodeID: string, payload: NodeProfilePayload) => {
       try {
         await saveNodeProfile(nodeID, payload);
-        void refreshNodesAfterMutation(t("节点配置已保存并下发"));
+        void refreshNodesAfterMutation("节点配置已保存并下发");
       } catch (error) {
         if (error instanceof AdminApiError && error.status === 401) {
           handleLogout({
@@ -1595,20 +1680,17 @@ export default function App() {
         throw error;
       }
     },
-    [handleLogout, refreshNodesAfterMutation, t],
+    [handleLogout, refreshNodesAfterMutation],
   );
 
   const handleDeleteNode = useCallback(
     async (nodeID: string): Promise<NodeDeleteResponse> => {
       try {
         const result = await deleteNodeProfile(nodeID);
-        void refreshNodesAfterMutation(t("节点已删除"));
+        const label = "节点已删除";
+        void refreshNodesAfterMutation(label);
         if (result.history_error) {
-          toast.warning(
-            locale === "en-US"
-              ? `${t("节点已删除")}, but history cleanup failed: ${result.history_error}`
-              : `${t("节点已删除")}，但历史数据清理失败：${result.history_error}`,
-          );
+          toast.warning(`${label}，但历史数据清理失败：${result.history_error}`);
         }
         return result;
       } catch (error) {
@@ -1621,7 +1703,7 @@ export default function App() {
         throw error;
       }
     },
-    [handleLogout, locale, refreshNodesAfterMutation, t],
+    [handleLogout, refreshNodesAfterMutation],
   );
 
   const nodePageContent = useMemo(() => {
@@ -1755,13 +1837,13 @@ export default function App() {
         return (
           <Suspense fallback={<SectionLoader label={t("正在加载运维助手…")} variant="settings" />}>
             <AIProviderPage
-              onFetchModels={(provider: string, config: AIProviderConfig | null) =>
-                fetchAIModels(provider, config).then((data) => data.models || [])
+              onFetchModels={(provider: string, config: AIProviderConfig | null, signal?: AbortSignal) =>
+                fetchAIModels(provider, config, signal).then((data) => data.models || [])
               }
               onDirtyChange={setHasUnsavedPageChanges}
               onSave={(payload) => updateSettings("ai", payload)}
-              onTestProvider={(provider: string, config: AIProviderConfig | null) =>
-                testAIProvider(provider, config).then(() => undefined)
+              onTestProvider={(provider: string, config: AIProviderConfig | null, signal?: AbortSignal) =>
+                testAIProvider(provider, config, signal).then(() => undefined)
               }
               saving={savingPage === "ai"}
               settings={settings}
@@ -1798,24 +1880,24 @@ export default function App() {
 
   if (!token) {
     return (
-      <Suspense fallback={<SectionLoader label={t("正在加载登录页…")} />}>
-        <LoginPage
-          errorMessage={loginState.errorMessage}
-          errorType={loginState.errorType}
-          homeSubtitle={publicSettings?.home_subtitle || "主机监控"}
-          homeTitle={publicSettings?.home_title || "CyberMonitor"}
-          siteIcon={siteIcon}
-          onLogin={handleLogin}
-          onOAuthLogin={handleOAuthLogin}
-          oauthProviders={loginConfig?.oauth_providers || []}
-          passwordLoginEnabled={loginConfigLoaded ? loginConfig?.password_login_enabled !== false : false}
-          loginConfigLoaded={loginConfigLoaded}
-          retryAfterSec={loginState.retryAfterSec}
-          theme={theme}
+      <>
+        <Suspense fallback={<SectionLoader label={t("正在加载登录页…")} />}>
+          <LoginPage
+            errorMessage={loginState.errorMessage}
+            errorType={loginState.errorType}
+            homeSubtitle={publicSettings?.home_subtitle || "主机监控"}
+            homeTitle={publicSettings?.home_title || "CyberMonitor"}
+            siteIcon={siteIcon}
+            onLogin={handleLogin}
+            onOAuthLogin={handleOAuthLogin}
+            oauthProviders={loginConfig?.oauth_providers || []}
+            passwordLoginEnabled={loginConfigLoaded ? loginConfig?.password_login_enabled !== false : false}
+            loginConfigLoaded={loginConfigLoaded}
+            retryAfterSec={loginState.retryAfterSec}
+            theme={theme}
             topControls={
               <>
                 <AdminLocaleSwitcher
-
                   locale={locale}
                   t={t}
                   onLocaleChange={(nextLocale) => {
@@ -1831,9 +1913,11 @@ export default function App() {
                 />
               </>
             }
-          turnstileSiteKey={loginConfig?.turnstile_enabled ? loginConfig.turnstile_site_key : ""}
-        />
-      </Suspense>
+            turnstileSiteKey={loginConfig?.turnstile_enabled ? loginConfig.turnstile_site_key : ""}
+          />
+        </Suspense>
+        <AdminToaster theme={theme} withSidebarOffset={false} />
+      </>
     );
   }
 
@@ -1906,10 +1990,11 @@ export default function App() {
           {/* A-03 抽屉：宽 min(320px, 86vw)，.glass + --mat-sheet-bg + --blur-thick + --shadow-4，
               四周 8px 浮动卡片、圆角 --r-2xl；遮罩见 index.css 的 [data-nav-drawer] 规则 */}
           <SheetContent
-            className="glass w-[min(320px,86vw)] gap-0 rounded-[var(--r-2xl)] border-[var(--hairline)] p-0 [--mat-bg:var(--mat-sheet-bg)] [--mat-blur:var(--blur-thick)] [--mat-shadow:var(--shadow-4)] data-[side=left]:h-auto data-[side=left]:inset-y-2 data-[side=left]:left-2 data-[side=left]:w-[min(320px,86vw)] [&>[data-slot=sheet-close]]:top-3.5 [&>div:first-child>div:first-child]:pr-12"
+            className="glass w-[min(320px,86vw)] gap-0 rounded-[var(--r-2xl)] border-[var(--hairline)] p-0 [--mat-bg:var(--mat-sheet-bg)] [--mat-blur:var(--blur-thick)] [--mat-shadow:var(--shadow-4)] data-[side=left]:h-auto data-[side=left]:inset-y-2 data-[side=left]:left-2 data-[side=left]:w-[min(320px,86vw)] [&>[data-slot=sheet-close]]:top-3.5 [&>div:first-of-type>div:first-child]:pr-12"
             data-nav-drawer=""
             side="left"
           >
+            <SheetTitle className="sr-only">{t("导航菜单")}</SheetTitle>
             <NavContent
               activeSection={currentSection}
               currentPage={currentPage}
@@ -2011,7 +2096,7 @@ export default function App() {
           }
         }}
       >
-        <AlertDialogContent className={adminDialogContentClass}>
+        <AlertDialogContent className={adminDialogContentClass} variant="danger">
           <AlertDialogHeader className={adminDialogHeaderClass}>
             <AlertDialogTitle>{t("离开当前页面前先处理未保存内容？")}</AlertDialogTitle>
           </AlertDialogHeader>
@@ -2020,7 +2105,7 @@ export default function App() {
               {t("继续编辑")}
             </AlertDialogCancel>
             <AlertDialogAction
-              className={adminPrimaryButtonClass}
+              className={adminDialogDangerActionClass}
               onClick={() => {
                 if (pendingPageNavigation) {
                   proceedToPage(
@@ -2038,80 +2123,7 @@ export default function App() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {/* A-13 Toast：顶部居中玻璃胶囊。sonner 2.x 在运行时向 <head> 注入未分层样式，
-          这里用 .cn-toast（sonner.tsx toastOptions 已挂载的类名）加前缀提高优先级覆盖。
-          所有颜色/材质/圆角/动效均引用第 4 节令牌；prefers-reduced-motion 由 sonner 自身处理，
-          prefers-reduced-transparency 由 index.css 的全局 !important 规则兜底。 */}
-      <style>{`
-.cn-toast[data-sonner-toast] {
-  width: fit-content;
-  max-width: 100%;
-  font-family: var(--font-ui);
-  /* A-01：fit-content 收窄后居中——绝对定位时 left/right 同时置 0 + margin-inline auto */
-  left: 0;
-  right: 0;
-  margin-inline: auto;
-  transition:
-    transform var(--dur-3) var(--ease-bounce),
-    opacity var(--dur-2) var(--ease-out);
-}
-/* 入场：从上方 translateY(-12px) 落下（未挂载态改写 sonner 的 --y） */
-.cn-toast[data-sonner-toast][data-y-position='top']:not([data-mounted='true']) {
-  --y: translateY(-12px);
-}
-.cn-toast[data-sonner-toast][data-styled='true'] {
-  padding: 10px 18px;
-  background: var(--mat-popover-bg);
-  -webkit-backdrop-filter: var(--blur-thick);
-  backdrop-filter: var(--blur-thick);
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-full);
-  color: var(--label-1);
-  box-shadow: inset 0 1px 0 var(--glass-edge), var(--shadow-3);
-}
-.cn-toast[data-sonner-toast][data-styled='true'] [data-description] {
-  color: var(--label-2);
-}
-/* 左侧状态图标圆（成功 / 失败 / 信息 / 警告） */
-.cn-toast[data-sonner-toast][data-styled='true'] [data-icon] {
-  height: 24px;
-  width: 24px;
-  justify-content: center;
-  border-radius: var(--r-full);
-}
-.cn-toast[data-sonner-toast][data-type='success'] [data-icon] {
-  background: var(--ok-tint);
-  color: var(--ok);
-}
-.cn-toast[data-sonner-toast][data-type='error'] [data-icon] {
-  background: var(--danger-tint);
-  color: var(--danger);
-}
-.cn-toast[data-sonner-toast][data-type='info'] [data-icon] {
-  background: var(--accent-tint);
-  color: var(--accent-text);
-}
-.cn-toast[data-sonner-toast][data-type='warning'] [data-icon] {
-  background: var(--warn-tint);
-  color: var(--warn);
-}
-/* A-01：桌面端视口居中会偏进侧栏留白，整体右移 134px = (260 + 8) / 2，
-   让 toast 在主内容区水平居中。 */
-@media (min-width: 768px) {
-  [data-sonner-toaster][data-x-position='center'] {
-    left: calc(50% + 134px) !important;
-  }
-}
-/* A-01：手机端 sonner 2.x 运行时会注入 left:16px / width:390px，窄屏下容器
-   右溢 16px，toast 随之偏右；铺满视口宽，让 .cn-toast 的 margin-inline:auto 真正居中。 */
-@media (max-width: 767.98px) {
-  [data-sonner-toaster][data-x-position='center'] {
-    left: 0 !important;
-    width: 100vw !important;
-  }
-}
-`}</style>
-      <Toaster position="top-center" theme={theme} />
+      <AdminToaster theme={theme} withSidebarOffset={true} />
     </div>
   );
 }

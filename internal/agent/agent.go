@@ -29,6 +29,14 @@ type dockerManagedUpdater interface {
 
 var (
 	canDockerManagedUpdate  = updater.CanDockerManagedUpdate
+	canCurrentDeployUpdate  = updater.CanCurrentDeployUpdate
+	canSelfUpdate           = updater.CanSelfUpdate
+	applyBinaryReleaseAsset = func(ctx context.Context, currentVersion, targetVersion, downloadURL, checksumURL string) error {
+		clientUpdater := updater.NewClient(updater.DefaultRepo, updater.KindAgent, currentVersion)
+		return clientUpdater.ApplyReleaseAsset(ctx, targetVersion, downloadURL, checksumURL)
+	}
+	restartSelf             = updater.RestartSelf
+	restoreExecutableBackup = updater.RestoreExecutableBackup
 	newDockerManagedUpdater = func(ctx context.Context) (dockerManagedUpdater, error) {
 		return updater.NewDockerManagedUpdaterContext(ctx)
 	}
@@ -210,7 +218,7 @@ func applyBinarySelfUpdate(
 	update *RemoteUpdateInstruction,
 	currentVersion, targetVersion string,
 ) error {
-	if !updater.CanSelfUpdate() {
+	if !canSelfUpdate() {
 		log.Printf("拒绝远程更新: 当前部署模式不支持 Agent 自更新，目标版本=%s", targetVersion)
 		return reportUpdateState(report, update, "failed", targetVersion, resolveUnsupportedUpdateMessage())
 	}
@@ -218,8 +226,7 @@ func applyBinarySelfUpdate(
 	if err := reportUpdateState(report, update, "updating", targetVersion, "正在下载并替换 Agent 二进制"); err != nil {
 		return err
 	}
-	clientUpdater := updater.NewClient(updater.DefaultRepo, updater.KindAgent, currentVersion)
-	if err := clientUpdater.ApplyReleaseAsset(ctx, targetVersion, update.DownloadURL, update.ChecksumURL); err != nil {
+	if err := applyBinaryReleaseAsset(ctx, currentVersion, targetVersion, update.DownloadURL, update.ChecksumURL); err != nil {
 		reportErr := reportUpdateState(report, update, "failed", targetVersion, err.Error())
 		if reportErr != nil {
 			return fmt.Errorf("%v；上报失败状态时又出错: %w", err, reportErr)
@@ -230,7 +237,16 @@ func applyBinarySelfUpdate(
 	if err := reportUpdateState(report, update, "restarting", targetVersion, "更新包已写入，Agent 正在重启"); err != nil {
 		log.Printf("上报 Agent 重启状态失败: %v", err)
 	}
-	return updater.RestartSelf()
+	if err := restartSelf(); err != nil {
+		if restoreErr := restoreExecutableBackup(); restoreErr != nil {
+			log.Printf("Agent 重启失败后恢复二进制备份失败: %v", restoreErr)
+		}
+		if reportErr := reportUpdateState(report, update, "failed", targetVersion, err.Error()); reportErr != nil {
+			log.Printf("上报 Agent 重启失败状态失败: %v", reportErr)
+		}
+		return err
+	}
+	return nil
 }
 
 func remoteUpdateControlPlaneSecure(serverURL string) bool {

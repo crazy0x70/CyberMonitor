@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -64,6 +65,27 @@ func notifyValidateChannelURL(ch NotifyChannel, raw string) error {
 		return decorateNotifyPrivateTargetError(notifyValidateWebhookURLAllowPrivate(raw))
 	}
 	return decorateNotifyPrivateTargetError(notifyValidateWebhookURL(raw))
+}
+
+func validateNotifyBaseURL(raw string, allowPrivate bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if allowPrivate {
+		if err := decorateNotifyPrivateTargetError(notifyValidateWebhookURLAllowPrivate(trimmed)); err != nil {
+			return err
+		}
+	} else {
+		if err := decorateNotifyPrivateTargetError(notifyValidateWebhookURL(trimmed)); err != nil {
+			return err
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("基础 URL 格式无效")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
+		return errors.New("基础 URL 不允许包含查询参数或锚点")
+	}
+	return nil
 }
 
 // notifySendHTTPFor 按渠道开关选发送客户端并装饰内网拒绝错误。allowPrivate 由

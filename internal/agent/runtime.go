@@ -19,36 +19,36 @@ import (
 )
 
 type agentRunner struct {
-	cfg                 Config
-	transport           agentControlPlane
-	collector           *metrics.Collector
-	runtimeCfg          *runtimeConfig
-	testCache           map[string]cachedTest
-	staticAcked         bool
-	probeMu             sync.Mutex
-	probeRunning        bool
-	probeLastConfigSig  string
-	probeNextDue        time.Time
-	probeSnapshot       []metrics.NetworkTestResult
-	probeDirty          bool
-	probeSeq            uint64
-	probeWG             sync.WaitGroup
-	diskDetailsMu       sync.Mutex
-	diskDetailsRunning  bool
-	diskDetailsDirty    bool
-	diskDetailsSeq      uint64
-	diskDetailsSnapshot []metrics.DiskDevice
+	cfg                  Config
+	transport            agentControlPlane
+	collector            *metrics.Collector
+	runtimeCfg           *runtimeConfig
+	testCache            map[string]cachedTest
+	staticAcked          bool
+	probeMu              sync.Mutex
+	probeRunning         bool
+	probeLastConfigSig   string
+	probeNextDue         time.Time
+	probeSnapshot        []metrics.NetworkTestResult
+	probeDirty           bool
+	probeSeq             uint64
+	probeWG              sync.WaitGroup
+	diskDetailsMu        sync.Mutex
+	diskDetailsRunning   bool
+	diskDetailsDirty     bool
+	diskDetailsSeq       uint64
+	diskDetailsSnapshot  []metrics.DiskDevice
 	diskDetailsUpdatedAt int64
-	diskDetailsLastAt   time.Time
-	diskWG              sync.WaitGroup
-	collectDiskDetails  func(context.Context) ([]metrics.DiskDevice, string)
-	agentToken          string
-	agentTokenDurable   bool
-	nextRegisterAttempt time.Time
-	updates             remoteUpdateTracker
-	updateWG            sync.WaitGroup
-	errMu               sync.Mutex
-	errState            map[string]errorLogState
+	diskDetailsLastAt    time.Time
+	diskWG               sync.WaitGroup
+	collectDiskDetails   func(context.Context) ([]metrics.DiskDevice, string)
+	agentToken           string
+	agentTokenDurable    bool
+	nextRegisterAttempt  time.Time
+	updates              remoteUpdateTracker
+	updateWG             sync.WaitGroup
+	errMu                sync.Mutex
+	errState             map[string]errorLogState
 	// 一次性预计算（部署模式探测、docker.sock 拨号、ServerURL 解析），tick 只读。
 	deployMode          string
 	dockerManagedUpdate bool
@@ -200,7 +200,7 @@ func newAgentRunner(cfg Config, transport agentControlPlane, collector *metrics.
 		deployMode:          string(updater.DetectDeployMode()),
 		dockerManagedUpdate: canDockerManagedUpdate(),
 		updateInsecure:      !secureControlPlane,
-		updateCapable:       !cfg.DisableUpdate && secureControlPlane,
+		updateCapable:       remoteUpdateCapableForConfig(cfg),
 	}
 }
 

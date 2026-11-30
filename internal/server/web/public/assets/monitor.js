@@ -1,3 +1,4 @@
+(() => {
 const appRoot = document.querySelector(".app");
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
@@ -74,7 +75,7 @@ const PUBLIC_I18N = {
     historyErrorTitle: "网络连通性历史加载失败",
     historyErrorBody: "等待下一次刷新后重试",
     latencyEmptyTitle: "暂无延迟数据",
-    latencyEmptyBody: "配置探测节点后显示",
+    latencyEmptyBody: "当前时间范围内暂无可用延迟样本",
     current: "当前",
     loss: "丢包",
     lossRate: "丢包率",
@@ -106,6 +107,9 @@ const PUBLIC_I18N = {
     diskCount: (n) => `${n} 块硬盘`,
     diskSampledPrefix: "采集于",
     diskSystemBadge: "系统盘",
+    diskTypeCloud: "云盘",
+    diskTypeNetwork: "网络盘",
+    diskTypeFUSE: "FUSE",
     diskCapacity: "容量",
     diskPowerOnHours: "通电时间",
     diskPowerOnFormat: (hours) =>
@@ -128,9 +132,9 @@ const PUBLIC_I18N = {
     gpuDriverDate: "驱动程序日期",
     gpuDirectX: "DirectX 版本",
     gpuEngine3D: "3D",
-    gpuEngineCopy: "Copy",
-    gpuEngineEncode: "Video Encode",
-    gpuEngineDecode: "Video Decode",
+    gpuEngineCopy: "复制",
+    gpuEngineEncode: "视频编码",
+    gpuEngineDecode: "视频解码",
     closeDialog: "关闭",
   },
   "en-US": {
@@ -186,11 +190,11 @@ const PUBLIC_I18N = {
     historyErrorTitle: "Network connectivity history failed to load",
     historyErrorBody: "Waiting for the next refresh",
     latencyEmptyTitle: "No latency data yet",
-    latencyEmptyBody: "Shows once probe nodes are configured",
+    latencyEmptyBody: "No latency samples in the selected range yet",
     current: "Current",
     loss: "Loss",
     lossRate: "Packet loss",
-    cores: "cores",
+    cores: (n) => (n === 1 ? "core" : "cores"),
     unnamed: "Unnamed",
     unset: "Unset",
     renewing: "Renewing",
@@ -218,6 +222,9 @@ const PUBLIC_I18N = {
     diskCount: (n) => `${n} ${n === 1 ? "disk" : "disks"}`,
     diskSampledPrefix: "Sampled",
     diskSystemBadge: "System",
+    diskTypeCloud: "Cloud",
+    diskTypeNetwork: "Network",
+    diskTypeFUSE: "FUSE",
     diskCapacity: "Capacity",
     diskPowerOnHours: "Power-on time",
     diskPowerOnFormat: (hours) =>
@@ -353,8 +360,11 @@ const state = {
   // 来自快照 group_tree；标签分区按树内顺序展示，树外标签按字母序排后。
   groupTagOrder: new Map(),
   hasReceivedSnapshot: false,
+  lastSnapshotReceivedAt: 0,
   initialLoadFailed: false,
   searchQuery: "",
+  pendingExpandedNodeIds: new Set(),
+  skipNextIntroAnimation: false,
 };
 
 const HISTORY_CACHE_KEY = "cm_test_history_v1";
@@ -362,6 +372,11 @@ const HISTORY_CACHE_VERSION = 5;
 const HISTORY_CACHE_MAX_POINTS = 5000;
 const HISTORY_CACHE_HOT_SECONDS = 60 * 60;
 const HISTORY_CACHE_MAX_AGE_SECONDS = 60 * 60 * 24 * 366;
+const HISTORY_CACHE_RANGE_LIMITS = {
+  "1h": { maxAgeSeconds: 3600, maxPoints: 750 },
+  "24h": { maxAgeSeconds: 86400, maxPoints: 1500 },
+  "7d": { maxAgeSeconds: 604800, maxPoints: 1000 },
+};
 const HISTORY_CACHE_SAVE_DELAY = 1500;
 const HISTORY_FAILURE_RETRY_DELAY_MS = 30000;
 const WS_RECONNECT_BASE_DELAY = 500;
@@ -425,16 +440,47 @@ function normalizePublicLocale(value) {
 }
 
 function loadPublicLocalePreference(fallbackLocale) {
+  const explicit = window.CyberMonitorPublic?._explicitLocale;
+  if (explicit) {
+    return normalizePublicLocale(explicit);
+  }
   const storage = safeLocalStorage();
-  if (!storage) return normalizePublicLocale(fallbackLocale);
-  const stored = storage.getItem(PUBLIC_LOCALE_STORAGE_KEY);
-  return stored ? normalizePublicLocale(stored) : normalizePublicLocale(fallbackLocale);
+  if (storage) {
+    try {
+      const stored = storage.getItem(PUBLIC_LOCALE_STORAGE_KEY);
+      if (stored) {
+        return normalizePublicLocale(stored);
+      }
+    } catch {
+      // ignore storage read errors
+    }
+  }
+  return normalizePublicLocale(fallbackLocale);
 }
 
 function savePublicLocalePreference(locale) {
+  const normalized = normalizePublicLocale(locale);
+  window.CyberMonitorPublic = window.CyberMonitorPublic || {};
+  window.CyberMonitorPublic._explicitLocale = normalized;
   const storage = safeLocalStorage();
   if (!storage) return;
-  storage.setItem(PUBLIC_LOCALE_STORAGE_KEY, normalizePublicLocale(locale));
+  try {
+    storage.setItem(PUBLIC_LOCALE_STORAGE_KEY, normalized);
+  } catch (error) {
+    const isQuotaError =
+      error?.name === "QuotaExceededError" ||
+      error?.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      error?.code === 22 ||
+      error?.code === 1014;
+    if (isQuotaError) {
+      try {
+        storage.removeItem(HISTORY_CACHE_KEY);
+        storage.setItem(PUBLIC_LOCALE_STORAGE_KEY, normalized);
+      } catch {
+        // ignore fallback storage error
+      }
+    }
+  }
 }
 
 function t(key, ...args) {
@@ -463,10 +509,17 @@ function applyStaticTranslations() {
 }
 
 function resetRenderedLocaleState() {
-  state.nodes.forEach((card) => {
+  const expandedIds = new Set(state.pendingExpandedNodeIds);
+  const hadRenderedNodes = state.nodes.size > 0;
+  state.nodes.forEach((card, id) => {
+    if (card.open && !card._fields?.detailsEl?.classList.contains("is-collapsing")) {
+      expandedIds.add(id);
+    }
     releaseCardResources(card);
     card.remove();
   });
+  state.pendingExpandedNodeIds = expandedIds;
+  state.skipNextIntroAnimation = state.skipNextIntroAnimation || hadRenderedNodes;
   state.nodes.clear();
   state.renderedNode.clear();
   state.renderedHistorySig.clear();
@@ -673,6 +726,9 @@ function refreshOpenNodeHistoryViews(nodeId, options = {}) {
     Array.isArray(card._fields._tests) ? card._fields._tests : [],
     card._nodeId
   );
+  if (card._lastNode) {
+    card._historySignature = buildCardHistorySignature(card._lastNode, card._nodeId);
+  }
 }
 
 function forceRefreshOpenNodeHistoryViews(nodeId) {
@@ -706,7 +762,9 @@ function connectWS() {
     state.wsReconnectAttempts = 0;
     state.wsLastMessageAt = Date.now();
     armWSWatchdog(ws);
-    void fetchPublicSnapshot();
+    if (!state.lastSnapshotReceivedAt || Date.now() - state.lastSnapshotReceivedAt >= 5000) {
+      void fetchPublicSnapshot();
+    }
   };
 
   ws.onclose = () => {
@@ -976,7 +1034,23 @@ function nodeSignature(node) {
   const cpu = s.cpu || {};
   const mem = s.memory || {};
   const tests = Array.isArray(s.network_tests) ? s.network_tests : [];
-  const lastTestAt = tests.length ? Number(tests[tests.length - 1]?.checked_at || 0) : 0;
+  let maxTestAt = 0;
+  for (let i = 0; i < tests.length; i += 1) {
+    const checkedAt = Number(tests[i]?.checked_at || 0);
+    if (Number.isFinite(checkedAt) && checkedAt > maxTestAt) {
+      maxTestAt = checkedAt;
+    }
+  }
+  const testSelections = Array.isArray(node.test_selections) ? node.test_selections : [];
+  let testSelectionsSig = String(testSelections.length);
+  for (let i = 0; i < testSelections.length; i += 1) {
+    const sel = testSelections[i];
+    if (sel && typeof sel === "object") {
+      testSelectionsSig += `;${sel.id ?? ""}:${sel.type || ""}:${sel.host || ""}:${sel.port || 0}:${sel.name || ""}`;
+    } else {
+      testSelectionsSig += `;${String(sel ?? "")}`;
+    }
+  }
   const disks = Array.isArray(s.disk) ? s.disk : [];
   const diskAgg = aggregateDisk(disks);
   const diskDetails = Array.isArray(s.disk_details) ? s.disk_details : [];
@@ -1000,6 +1074,12 @@ function nodeSignature(node) {
     node.region || "",
     node.virtualization || "",
     s.virtualization || "",
+    s.os || "",
+    s.arch || "",
+    cpu.model || "",
+    cpu.cores || 0,
+    node.test_interval_sec || 0,
+    testSelectionsSig,
     gpuSig,
     node.expire_at || 0,
     node.auto_renew ? 1 : 0,
@@ -1019,7 +1099,7 @@ function nodeSignature(node) {
     Math.round(net.tx_bytes_per_sec || 0),
     Math.round(net.rx_bytes_per_sec || 0),
     tests.length,
-    lastTestAt,
+    maxTestAt,
     diskSig,
   ].join("|");
 }
@@ -1341,6 +1421,7 @@ function handleSnapshot(payload) {
     return;
   }
   state.hasReceivedSnapshot = true;
+  state.lastSnapshotReceivedAt = Date.now();
   state.initialLoadFailed = false;
 
   const generatedAt = Number(payload.generated_at || 0);
@@ -1399,7 +1480,15 @@ function filterNodesBySearch(nodes, query) {
       stats.cpu?.model,
       formatVirtualization(node, stats),
       formatDiskType(node, stats),
-      ...diskDetails.flatMap((d) => [d?.name, d?.model, d?.type]),
+      formatDiskDeviceType(node?.disk_type || stats?.disk_type, "zh-CN"),
+      formatDiskDeviceType(node?.disk_type || stats?.disk_type, "en-US"),
+      ...diskDetails.flatMap((d) => [
+        d?.name,
+        d?.model,
+        d?.type,
+        formatDiskDeviceType(d?.type, "zh-CN"),
+        formatDiskDeviceType(d?.type, "en-US"),
+      ]),
       ...(gpus.length > 0 ? ["gpu", ...gpus.flatMap((g) => [g?.name, g?.vendor])] : []),
       regionCode,
       formatRegion(regionCode),
@@ -1424,7 +1513,7 @@ function render() {
 
   updateStats(state.lastNodes);
   syncStatFilterSelection();
-  updateEmptyState(visibleNodes.length, groupNodes.length, statusNodes.length);
+  updateEmptyState(visibleNodes.length, groupNodes.length);
   const mode = state.selectedGroup === DEFAULT_GROUP ? "flat" : "tag";
   if (state.renderMode !== mode) {
     resetRenderMode(mode);
@@ -1434,11 +1523,15 @@ function render() {
   } else {
     renderTagSections(visibleNodes, state.selectedGroup);
   }
+  state.skipNextIntroAnimation = false;
+  if (state.pendingExpandedNodeIds.size > 0) {
+    state.pendingExpandedNodeIds.clear();
+  }
   syncDiskDetailsModal();
   syncGPUDetailsModal();
 }
 
-function updateEmptyState(visibleCount, totalCount, statusCount = totalCount) {
+function updateEmptyState(visibleCount, totalCount) {
   // P-08（第 4 轮）：用 hidden 属性控制显隐，不写内联 display，
   // 避免 display: block 覆盖 .empty 的 grid + justify-items: center
   empty.hidden = visibleCount > 0;
@@ -1612,7 +1705,7 @@ function persistHistoryCache() {
       const entries = {};
       tests.forEach((entry, key) => {
         if (!entry) return;
-        trimTestHistoryEntry(entry);
+        trimTestHistoryEntry(entry, rangeKey);
         const serialized = serializeTestHistoryEntry(entry);
         if (serialized) {
           entries[key] = serialized;
@@ -1633,7 +1726,19 @@ function persistHistoryCache() {
   };
   try {
     storage.setItem(HISTORY_CACHE_KEY, JSON.stringify(payload));
-  } catch {
+  } catch (error) {
+    const isQuotaError =
+      error?.name === "QuotaExceededError" ||
+      error?.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      error?.code === 22 ||
+      error?.code === 1014;
+    if (isQuotaError) {
+      try {
+        storage.removeItem(HISTORY_CACHE_KEY);
+      } catch {
+        // ignore storage removal errors
+      }
+    }
     return;
   }
 }
@@ -1856,18 +1961,23 @@ function isNodeHistoryFailed(nodeId, rangeKey) {
   return true;
 }
 
-function trimTestHistoryEntry(entry) {
+function trimTestHistoryEntry(entry, rangeKey = "") {
   if (!entry || !Array.isArray(entry.times)) return entry;
   let times = entry.times;
   let latency = Array.isArray(entry.latency) ? entry.latency : [];
   let loss = Array.isArray(entry.loss) ? entry.loss : [];
   if (times.length === 0) return entry;
 
+  const normalizedRange = rangeKey ? normalizeHistoryRangeKey(rangeKey) : "";
+  const rangeLimit = normalizedRange ? HISTORY_CACHE_RANGE_LIMITS[normalizedRange] : null;
+  const maxAgeSeconds = rangeLimit ? rangeLimit.maxAgeSeconds : HISTORY_CACHE_MAX_AGE_SECONDS;
+  const maxPoints = rangeLimit ? rangeLimit.maxPoints : HISTORY_CACHE_MAX_POINTS;
+
   let nowSec = entry.lastAt || times[times.length - 1] || 0;
   if (!nowSec) {
     nowSec = Math.floor(Date.now() / 1000);
   }
-  const cutoff = nowSec - HISTORY_CACHE_MAX_AGE_SECONDS;
+  const cutoff = nowSec - maxAgeSeconds;
   if (cutoff > 0) {
     let startIndex = 0;
     while (startIndex < times.length && times[startIndex] < cutoff) {
@@ -1881,7 +1991,7 @@ function trimTestHistoryEntry(entry) {
   }
 
   const total = times.length;
-  if (total <= HISTORY_CACHE_MAX_POINTS) {
+  if (total <= maxPoints) {
     entry.times = times;
     entry.latency = latency;
     entry.loss = loss;
@@ -1891,14 +2001,14 @@ function trimTestHistoryEntry(entry) {
     return entry;
   }
 
-  const hotCutoff = nowSec - HISTORY_CACHE_HOT_SECONDS;
+  const hotCutoff = nowSec - Math.min(HISTORY_CACHE_HOT_SECONDS, maxAgeSeconds);
   let hotIndex = 0;
   while (hotIndex < total && times[hotIndex] < hotCutoff) {
     hotIndex += 1;
   }
   const hotCount = total - hotIndex;
-  if (hotCount >= HISTORY_CACHE_MAX_POINTS) {
-    const start = total - HISTORY_CACHE_MAX_POINTS;
+  if (hotCount >= maxPoints) {
+    const start = total - maxPoints;
     entry.times = times.slice(start);
     entry.latency = latency.slice(start);
     entry.loss = loss.slice(start);
@@ -1906,7 +2016,7 @@ function trimTestHistoryEntry(entry) {
     return entry;
   }
 
-  const remaining = HISTORY_CACHE_MAX_POINTS - hotCount;
+  const remaining = maxPoints - hotCount;
   const olderCount = hotIndex;
   const step = Math.max(1, Math.ceil(olderCount / remaining));
   const sampledTimes = [];
@@ -2061,7 +2171,7 @@ function mergeHistoryRangeByKey(cacheKey, rangeKey, tests) {
       incomingLast > existingLast ||
       (incomingLast === existingLast && incomingSize > existingSize)
     ) {
-      trimTestHistoryEntry(normalized);
+      trimTestHistoryEntry(normalized, rangeKey);
       map.set(key, normalized);
       updated = true;
       const cachedMax = state.historyMaxLastAt.get(cacheKey) || 0;
@@ -2082,7 +2192,7 @@ function replaceHistoryRangeByKey(cacheKey, rangeKey, tests) {
   Object.entries(tests).forEach(([key, entry]) => {
     const normalized = normalizeTestHistoryEntry(entry);
     if (!normalized) return;
-    trimTestHistoryEntry(normalized);
+    trimTestHistoryEntry(normalized, rangeKey);
     map.set(key, normalized);
     if (normalized.lastAt > maxLastAt) {
       maxLastAt = normalized.lastAt;
@@ -2199,7 +2309,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
   const controller = new AbortController();
   state.testHistoryControllers.set(cacheKey, { requestKey, controller });
 
-  let requestFailed = false;
+  let shouldRefreshView = false;
   const request = fetch(
     `${apiBase}/api/v1/public/nodes/${encodeURIComponent(
       rawNodeId
@@ -2234,14 +2344,14 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
         historyRequestKey(nodeId, resolvedRange),
         Date.now()
       );
-      forceRefreshOpenNodeHistoryViews(nodeId);
+      shouldRefreshView = true;
       return getNodeHistoryRange(nodeId, resolvedRange);
     })
     .catch((error) => {
       if (error?.name === "AbortError") {
         return null;
       }
-      requestFailed = true;
+      shouldRefreshView = true;
       const failedAt = Date.now();
       state.testHistoryFailures.set(requestKey, failedAt);
       scheduleNodeHistoryFailureRetry(
@@ -2258,7 +2368,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
       if (activeController && activeController.requestKey === requestKey) {
         state.testHistoryControllers.delete(cacheKey);
       }
-      if (requestFailed) {
+      if (shouldRefreshView) {
         forceRefreshOpenNodeHistoryViews(nodeId);
       }
     });
@@ -2270,7 +2380,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
 function updateFooter() {
   if (footerYear) {
     const currentYear = new Date().getFullYear();
-    footerYear.textContent = `©2025-${currentYear}`;
+    footerYear.textContent = currentYear <= 2025 ? "©2025" : `©2025-${currentYear}`;
   }
 }
 
@@ -2288,8 +2398,8 @@ const statTotalCard = statTotal ? statTotal.closest(".stat-card") : null;
 const statOnlineCard = statOnline ? statOnline.closest(".stat-card") : null;
 const statOfflineCard = statOffline ? statOffline.closest(".stat-card") : null;
 
-/* 三张统计卡都是筛选开关，但当前筛选不产生任何选中配色（与「服务器总数」一致）；
-   状态只通过 aria-pressed 暴露给辅助技术，视觉上只有 hover 与 focus-visible 反馈 */
+/* 三张统计卡都是筛选开关：状态通过 aria-pressed 暴露给辅助技术，
+   online/offline 激活时由 CSS 高亮边框与投影提示当前筛选状态 */
 function syncStatFilterSelection() {
   const pressed = (card, selected) => {
     if (card) {
@@ -2868,14 +2978,15 @@ function updateStats(nodes) {
   patchNetStatBlock(statNetRate, t("netRate"), formatRate(totalUpRate), formatRate(totalDownRate));
 }
 
-function upsertRenderedCard(container, node, id, animationIndex) {
+function upsertRenderedCard(container, node, id, animationIndex, targetIndex = -1) {
   let card = state.nodes.get(id);
+  const wasConnected = Boolean(card && card.isConnected);
   if (!card) {
     card = createCard();
     state.nodes.set(id, card);
     // M-02：入场编排 —— 仅前 12 张以 40ms 间隔入场（--dur-4 见 CSS），
-    // 其余直接显示。只认 rise 入场动画，避免后代动画的 animationend 误清
-    if (animationIndex < NODE_INTRO_MAX) {
+    // 其余直接显示。语言切换重建时跳过入场重播。只认 rise 入场动画，避免后代动画误清
+    if (!state.skipNextIntroAnimation && animationIndex < NODE_INTRO_MAX) {
       card.classList.add("animate");
       card.style.animationDelay = `${animationIndex * NODE_INTRO_STAGGER_MS}ms`;
       const onIntroEnd = (event) => {
@@ -2889,10 +3000,29 @@ function upsertRenderedCard(container, node, id, animationIndex) {
       card.addEventListener("animationend", onIntroEnd);
     }
   }
+  if (state.pendingExpandedNodeIds && state.pendingExpandedNodeIds.has(id)) {
+    state.pendingExpandedNodeIds.delete(id);
+    card._skipToggleAnimationOnce = true;
+    card.open = true;
+    if (card._fields?.detailsEl) {
+      card._fields.detailsEl.classList.remove("is-collapsing");
+      card._fields.detailsEl.classList.add("is-open");
+      card._fields.detailsEl.style.height = "";
+      card._fields.detailsEl.style.overflow = "";
+    }
+  }
+  if (targetIndex >= 0) {
+    const current = container.children[targetIndex];
+    if (current !== card) {
+      container.insertBefore(card, current || null);
+    }
+  } else if (card.parentElement !== container) {
+    container.appendChild(card);
+  }
   const historySig = latestHistoryAtForNode(id);
   if (
     !(
-      card.isConnected &&
+      wasConnected &&
       state.renderedNode.get(id) === node &&
       state.renderedHistorySig.get(id) === historySig
     )
@@ -2901,45 +3031,63 @@ function upsertRenderedCard(container, node, id, animationIndex) {
     state.renderedNode.set(id, node);
     state.renderedHistorySig.set(id, historySig);
   }
-  if (card.parentElement !== container) {
-    container.appendChild(card);
-  }
+  return card;
 }
 
 function renderFlatList(nodes) {
   const activeIds = new Set();
-  nodes.forEach((node, index) => {
+  const items = nodes.map((node, index) => {
     const id = resolveDisplayNodeId(node, `node-flat-${index}`);
     activeIds.add(id);
-    upsertRenderedCard(list, node, id, index);
+    return { node, id, index };
   });
   cleanupInactive(activeIds);
+  items.forEach(({ node, id, index }) => {
+    upsertRenderedCard(list, node, id, index, index);
+  });
 }
 
 function renderTagSections(nodes, group) {
   const activeIds = new Set();
   const activeTags = new Set();
-  const sections = groupNodesByTag(nodes, group);
-
-  sections.forEach((section, sectionIndex) => {
-    const entry = ensureTagSection(section.tag, sectionIndex, group);
-    entry.count.textContent = `(${section.nodes.length})`;
+  const sections = groupNodesByTag(nodes, group).map((section, sectionIndex) => {
     activeTags.add(section.tag);
-    section.nodes.forEach((node, index) => {
+    const sectionIds = new Set();
+    const items = section.nodes.map((node, index) => {
       const id = resolveDisplayNodeId(
         node,
         `node-${sectionIndex}-${index}`
       );
       activeIds.add(id);
-      upsertRenderedCard(entry.list, node, id, sectionIndex + index);
+      sectionIds.add(id);
+      return { node, id, index };
     });
-    if (entry.wrapper.parentElement !== list) {
-      list.appendChild(entry.wrapper);
-    }
+    return {
+      tag: section.tag,
+      items,
+      sectionIds,
+    };
   });
 
   cleanupInactive(activeIds);
   cleanupTagSections(activeTags);
+
+  sections.forEach((section, sectionIndex) => {
+    const entry = ensureTagSection(section.tag, sectionIndex, group);
+    entry.count.textContent = `(${section.items.length})`;
+    Array.from(entry.list.children).forEach((child) => {
+      if (!section.sectionIds.has(child._nodeId)) {
+        child.remove();
+      }
+    });
+    section.items.forEach(({ node, id, index }) => {
+      upsertRenderedCard(entry.list, node, id, sectionIndex + index, index);
+    });
+    const currentSection = list.children[sectionIndex];
+    if (currentSection !== entry.wrapper) {
+      list.insertBefore(entry.wrapper, currentSection || null);
+    }
+  });
 }
 
 function ensureTagSection(tag, index, group = "") {
@@ -2991,9 +3139,18 @@ function cleanupTagSections(activeTags) {
 
 function releaseCardResources(card) {
   card?._fields?.testChart?.__latencyHoverCleanup?.();
+  if (card?._chartResizeRaf) {
+    window.cancelAnimationFrame(card._chartResizeRaf);
+    card._chartResizeRaf = 0;
+  }
   if (card?._chartResizeObserver) {
     card._chartResizeObserver.disconnect();
     card._chartResizeObserver = null;
+  }
+  if (card?._detailsAnim) {
+    card._detailsAnim.onfinish = null;
+    card._detailsAnim.cancel();
+    card._detailsAnim = null;
   }
 }
 
@@ -3240,6 +3397,15 @@ function createCard() {
   bindInteractiveDetailRow(fields.detailDiskRow, () => card._nodeId, openDiskDetailsModal);
   bindInteractiveDetailRow(fields.detailGPURow, () => card._nodeId, openGPUDetailsModal);
 
+  const clipLabel = card.querySelector(".clip-control-label");
+  if (clipLabel && fields.testClip) {
+    clipLabel.addEventListener("click", () => {
+      if (!fields.testClip.disabled) {
+        fields.testClip.click();
+      }
+    });
+  }
+
   fields.rangeButtons = new Map();
   RANGE_OPTIONS.forEach((item) => {
     const button = document.createElement("button");
@@ -3251,7 +3417,18 @@ function createCard() {
       const current = state.testRange.get(card._nodeId) || DEFAULT_TEST_RANGE_KEY;
       if (current === item.key) return;
       state.testRange.set(card._nodeId, item.key);
-      renderNetworkSection(fields, card._nodeId);
+      if (fields.testChart) {
+        fields.testChart.__latencyLastPointer = null;
+      }
+      updateNetworkTests(
+        fields,
+        card._lastNode,
+        Array.isArray(fields._tests) ? fields._tests : [],
+        card._nodeId
+      );
+      if (card._lastNode && card._nodeId) {
+        card._historySignature = buildCardHistorySignature(card._lastNode, card._nodeId);
+      }
     });
     fields.rangeButtons.set(item.key, button);
     fields.testRange.appendChild(button);
@@ -3260,20 +3437,33 @@ function createCard() {
   card._fields = fields;
   card._historySignature = "";
   card._detailsAnim = null;
+  card._chartResizeRaf = 0;
   if (typeof ResizeObserver === "function" && fields.testChart) {
     let lastChartWidth = 0;
-    let resizeRaf = 0;
     const ro = new ResizeObserver((entries) => {
       const nextWidth = Math.round(entries[0]?.contentRect?.width || 0);
-      if (!card.open || nextWidth <= 0 || Math.abs(nextWidth - lastChartWidth) < 4) {
+      if (!card.open || nextWidth <= 0) {
+        return;
+      }
+      const renderedWidth = Number(fields.testChart.__renderedWidth || 0);
+      if (lastChartWidth === 0 && renderedWidth > 0 && Math.abs(nextWidth - renderedWidth) < 4) {
+        lastChartWidth = nextWidth;
+        return;
+      }
+      if (Math.abs(nextWidth - lastChartWidth) < 4) {
         return;
       }
       lastChartWidth = nextWidth;
-      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
-      resizeRaf = window.requestAnimationFrame(() => {
-        resizeRaf = 0;
+      if (card._chartResizeRaf) window.cancelAnimationFrame(card._chartResizeRaf);
+      card._chartResizeRaf = window.requestAnimationFrame(() => {
+        card._chartResizeRaf = 0;
         if (card.open && card._nodeId && card._fields) {
-          renderNetworkSection(card._fields, card._nodeId);
+          updateNetworkTests(
+            card._fields,
+            card._lastNode,
+            Array.isArray(card._fields._tests) ? card._fields._tests : [],
+            card._nodeId
+          );
         }
       });
     });
@@ -3358,6 +3548,7 @@ function createCard() {
   card.addEventListener("toggle", () => {
     if (!card.open) {
       card._historySignature = "";
+      resetNetworkChartInteractions(fields);
       // M-03 / P-12（第 4 轮）：关闭分支同时清掉两个状态类与进行中的动画，
       // 避免被中断的展开 / 收起在 details 上留下残留
       stopDetailsAnimation();
@@ -3369,6 +3560,17 @@ function createCard() {
       return;
     }
     prepareDetailsContent();
+    if (card._skipToggleAnimationOnce) {
+      card._skipToggleAnimationOnce = false;
+      stopDetailsAnimation();
+      if (detailsEl) {
+        detailsEl.classList.remove("is-collapsing");
+        detailsEl.style.height = "";
+        detailsEl.style.overflow = "";
+        detailsEl.classList.add("is-open");
+      }
+      return;
+    }
     // 点击路径已在 click 监听里同步启动了展开动画（toggle 事件晚于 click，
     // 等它才起动画会白等一帧）；只有程序性 card.open=true 才走到这里启动。
     if (card._detailsAnim) return;
@@ -3430,7 +3632,7 @@ function updateCard(card, node, nodeId) {
   const statusValue = resolveNodeStatus(node);
   const isOffline = statusValue === "offline";
   // GPU 摘要仅展示占用信息（型号与驱动版本通过点击详情查看）
-  const metaText = [stats.os || "--", stats.arch || "--"].join(" · ");
+  const metaText = [stats.os || "--", stats.arch || "--"].join(" ·\u00a0");
   const gpuMetaText = formatGPUSummaryMeta(stats.gpu, isOffline);
   setText(fields.meta, metaText);
   fields.meta.title = metaText;
@@ -3481,7 +3683,12 @@ function updateCard(card, node, nodeId) {
   setMetricLevel(fields.netMini, hasNetSpeed ? netPercent : 0);
 
   setText(fields.cpuMeta, "");
-  setText(fields.memMeta, `${formatBytes(mem.used || 0)} / ${formatBytes(mem.total || 0)}`);
+  const memTotal = Number(mem.total);
+  const hasMemTotal = Number.isFinite(memTotal) && memTotal > 0;
+  setText(
+    fields.memMeta,
+    hasMemTotal ? `${formatBytes(mem.used || 0)} / ${formatBytes(memTotal)}` : "--"
+  );
   setText(fields.diskMeta, formatDiskMeta(node, stats, diskAgg));
   // 每个方向内部用不换行空格连接，窄卡换行只发生在「·」处，不把数值与单位拆开
   const nowrap = (text) => text.replace(/ /g, "\u00a0");
@@ -3550,7 +3757,9 @@ function updateCardDetailFields(card, node) {
   setDetailRowHidden(fields.detailVirt, !virtLabel);
   setDetailText(fields.detailCPU, formatCPUModel(cpu));
   const hasGPU = hasGPUDetails(stats);
-  setDetailText(fields.detailGPU, hasGPU ? formatGPUOccupancy(stats.gpu, statusValue === "offline") : "--");
+  const gpuText = hasGPU ? formatGPUOccupancy(stats.gpu, statusValue === "offline") : "--";
+  setDetailText(fields.detailGPU, gpuText);
+  fields.detailGPU?.classList.toggle("num", hasGPU && gpuText !== "--" && !containsCJK(gpuText));
   setDetailRowHidden(fields.detailGPU, !hasGPU);
   syncDetailRowInteractivity(
     fields.detailGPURow,
@@ -3560,14 +3769,21 @@ function updateCardDetailFields(card, node) {
     t("gpuDetailsOpenHint")
   );
   setDetailText(fields.detailLoad, formatLoad(cpu));
-  setDetailText(fields.detailMem, `${formatBytes(mem.used)} / ${formatBytes(mem.total)}`);
-  const diskTypeLabel = formatDiskType(node, stats);
+  const memTotal = Number(mem.total);
+  const hasMemTotal = Number.isFinite(memTotal) && memTotal > 0;
   setDetailText(
-    fields.detailDisk,
-    `${formatBytes(diskAgg.used)} / ${formatBytes(diskAgg.total)}${
-      diskTypeLabel ? ` ${diskTypeLabel}` : ""
-    }`
+    fields.detailMem,
+    hasMemTotal ? `${formatBytes(mem.used || 0)} / ${formatBytes(memTotal)}` : "--"
   );
+  const diskTypeLabel = formatDiskType(node, stats);
+  const hasDiskTotal = Number.isFinite(diskAgg.total) && diskAgg.total > 0;
+  const diskText = hasDiskTotal
+    ? `${formatBytes(diskAgg.used)} / ${formatBytes(diskAgg.total)}${
+        diskTypeLabel ? ` ${diskTypeLabel}` : ""
+      }`
+    : diskTypeLabel || "--";
+  setDetailText(fields.detailDisk, diskText);
+  fields.detailDisk?.classList.toggle("num", diskText !== "--" && !containsCJK(diskText));
   syncDetailRowInteractivity(
     fields.detailDiskRow,
     fields.detailDisk,
@@ -3998,7 +4214,7 @@ function patchDiskItemElement(itemEl, disk, isOffline) {
   }
 
   // 2) 类型 pill + 系统盘 badge
-  const type = String(disk?.type || "").trim();
+  const type = formatDiskDeviceType(disk?.type);
   const isSystem = disk?.system === true;
   refs.typeBadgeEl.hidden = !type;
   setText(refs.typeBadgeEl, type);
@@ -4017,21 +4233,28 @@ function patchDiskItemElement(itemEl, disk, isOffline) {
   const rawPercent = Number(disk?.used_percent);
   const hasPercent = Number.isFinite(rawPercent) && rawPercent > 0;
 
-  if (hasUsed || hasPercent || (hasTotal && hasFree)) {
+  if (hasTotal && (hasUsed || hasPercent || hasFree)) {
+    const effectiveUsed = hasUsed
+      ? used
+      : hasFree
+        ? Math.max(0, total - free)
+        : 0;
     const pct = hasPercent
       ? clamp(rawPercent)
-      : hasTotal && hasUsed
-        ? clamp((used / total) * 100)
-        : 0;
+      : clamp((effectiveUsed / total) * 100);
     setText(
       refs.capValueEl,
-      `${formatBytes(hasUsed ? used : 0)} / ${formatBytes(hasTotal ? total : 0)} (${Math.round(pct)}%)`
+      `${formatBytes(effectiveUsed)} / ${formatBytes(total)} (${Math.round(pct)}%)`
     );
     refs.capValueEl.classList.remove("empty-value");
     refs.trackEl.hidden = false;
     applyUsageTrack(refs.trackEl, refs.fillEl, pct, isOffline);
   } else if (hasTotal) {
     setText(refs.capValueEl, formatBytes(total));
+    refs.capValueEl.classList.remove("empty-value");
+    refs.trackEl.hidden = true;
+  } else if (hasUsed) {
+    setText(refs.capValueEl, formatBytes(used));
     refs.capValueEl.classList.remove("empty-value");
     refs.trackEl.hidden = true;
   } else {
@@ -4630,17 +4853,27 @@ function clearNetworkSection(fields) {
   }
 }
 
-function renderNetworkLoadingState(fields) {
+function renderNetworkLoadingState(fields, { clearCards = true } = {}) {
   resetNetworkChartInteractions(fields);
   // P-10 加载态：骨架结构，无可见文字（文案转由 aria-label 提供给读屏）；扫光动画留 S5
-  fields.testChart.replaceChildren(parseMarkup(`
-    <div class="network-loading-state" role="status" aria-label="${t("networkLoading")}">
-      <span></span>
-      <span></span>
-      <span></span>
-    </div>
-  `));
-  fields.testCards.innerHTML = "";
+  const existing = fields.testChart?.querySelector(".network-loading-state");
+  if (existing) {
+    const label = t("networkLoading");
+    if (existing.getAttribute("aria-label") !== label) {
+      existing.setAttribute("aria-label", label);
+    }
+  } else {
+    fields.testChart.replaceChildren(parseMarkup(`
+      <div class="network-loading-state" role="status" aria-label="${t("networkLoading")}">
+        <span></span>
+        <span></span>
+        <span></span>
+      </div>
+    `));
+  }
+  if (clearCards) {
+    fields.testCards.innerHTML = "";
+  }
 }
 
 function resetNetworkChartInteractions(fields) {
@@ -4663,8 +4896,6 @@ function resetNetworkChartInteractions(fields) {
   if (fields.testCrosshair) {
     fields.testCrosshair.classList.remove("visible");
     fields.testCrosshair.style.transform = "";
-    fields.testCrosshair.style.top = "";
-    fields.testCrosshair.style.height = "";
   }
 }
 
@@ -4694,7 +4925,7 @@ function renderNetworkHistoryErrorChart(fields, nodeId, activeRange) {
         window.clearTimeout(timer);
         state.testHistoryRetryTimers.delete(key);
       }
-      renderNetworkLoadingState(fields, activeRange || DEFAULT_TEST_RANGE_KEY);
+      renderNetworkLoadingState(fields, { clearCards: false });
       void fetchNodeHistory(nodeId, activeRange || DEFAULT_TEST_RANGE_KEY);
     });
   }
@@ -4728,24 +4959,27 @@ function updateNetworkTests(fields, node, tests, nodeId) {
   const activeRangeHistory = getNodeHistoryRange(nodeId, activeRange);
   const hasActiveRangeHistory = activeRangeHistory.size > 0;
   const activeRangeFailed = isNodeHistoryFailed(nodeId, activeRange);
-  const hasHistory = hasActiveRangeHistory || hasAnyHistoryForNode(nodeId);
-  if (activeRangeFailed) {
-    if (!tests.length && !hasActiveRangeHistory) {
+  if (activeRangeFailed && !hasActiveRangeHistory) {
+    if (!tests.length) {
       renderNetworkHistoryErrorState(fields, activeRange, nodeId);
       return;
     }
-    renderNetworkSection(fields, nodeId);
+    renderNetworkSection(fields, nodeId, { skipChart: true });
     renderNetworkHistoryErrorChart(fields, nodeId, activeRange);
     return;
   }
-  if (!tests.length && !hasHistory) {
+  if (!hasActiveRangeHistory) {
     void fetchNodeHistory(nodeId, activeRange);
     if (isNodeHistoryInflight(nodeId, activeRange)) {
-      renderNetworkLoadingState(fields);
+      renderRangeTabs(fields, activeRange);
+      if (tests.length > 0) {
+        renderNetworkSection(fields, nodeId, { skipChart: true });
+        renderNetworkLoadingState(fields, { clearCards: false });
+      } else {
+        renderNetworkLoadingState(fields, { clearCards: true });
+      }
       return;
     }
-    clearNetworkSection(fields);
-    return;
   }
 
   renderNetworkSection(fields, nodeId);
@@ -4785,10 +5019,24 @@ function resolveNetworkRenderContext(
 
 function buildCardHistorySignature(node, nodeId) {
   const stats = node?.stats || {};
+  const liveTests = Array.isArray(stats?.network_tests) ? stats.network_tests : [];
+  let maxLiveCheckedAt = 0;
+  const probeKeys = [];
+  for (let i = 0; i < liveTests.length; i += 1) {
+    const test = liveTests[i];
+    if (!test) continue;
+    probeKeys.push(testKey(test));
+    const checkedAt = Number(test.checked_at || 0);
+    if (Number.isFinite(checkedAt) && checkedAt > maxLiveCheckedAt) {
+      maxLiveCheckedAt = checkedAt;
+    }
+  }
   const { activeRange, latestHistoryAt } = resolveNetworkRenderContext(nodeId);
   return [
     hasConfiguredNetworkTestPolicy(node) ? "1" : "0",
-    Array.isArray(stats?.network_tests) ? stats.network_tests.length : 0,
+    liveTests.length,
+    probeKeys.join(","),
+    maxLiveCheckedAt,
     activeRange,
     state.testClip.get(nodeId) ? "1" : "0",
     latestHistoryAt,
@@ -4831,7 +5079,7 @@ function createNetworkCardElement(fields) {
   return card;
 }
 
-function renderNetworkSection(fields, nodeId) {
+function renderNetworkSection(fields, nodeId, { skipChart = false } = {}) {
   const context = resolveNetworkRenderContext(nodeId);
   const { activeRange, renderHistoryMap, latestHistoryAt } = context;
   if (!state.testRange.has(nodeId)) {
@@ -4968,15 +5216,20 @@ function renderNetworkSection(fields, nodeId) {
     }
   }
 
+  if (skipChart) {
+    return;
+  }
+
   const rawChartWidth = fields.testChart ? Math.round(fields.testChart.clientWidth) : 0;
   const chart = buildLatencyChart(
     seriesList,
     colors,
     timeSeries,
-    rawChartWidth > 0 ? Math.max(320, rawChartWidth) : 680,
+    rawChartWidth > 0 ? Math.max(220, rawChartWidth) : 680,
     seriesRawValues,
   );
   fields.testChart.replaceChildren(parseMarkup(chart.svg));
+  fields.testChart.__renderedWidth = rawChartWidth;
   setupLatencyHover(fields, chart.meta, labels);
 }
 
@@ -5370,7 +5623,7 @@ function updateTestHistory(nodeId, tests) {
       entry.loss.push(loss);
       entry.times.push(checkedAt || Math.floor(Date.now() / 1000));
       entry.lastAt = checkedAt;
-      trimTestHistoryEntry(entry);
+      trimTestHistoryEntry(entry, rangeKey);
       map.set(key, entry);
       const cachedMax = state.historyMaxLastAt.get(cacheKey) || 0;
       if (checkedAt > cachedMax) {
@@ -5555,8 +5808,6 @@ function setupLatencyHover(fields, meta, labels) {
     tooltip.style.transform = "";
     crosshair.classList.remove("visible");
     crosshair.style.transform = "";
-    crosshair.style.top = "";
-    crosshair.style.height = "";
     return;
   }
   const svg = container.querySelector("svg");
@@ -5566,6 +5817,7 @@ function setupLatencyHover(fields, meta, labels) {
   let pendingClientY = 0;
   let hoverRaf = 0;
   let globalListenersAttached = false;
+  let lastPointerType = preservedPointer?.pointerType || "";
 
   const handleGlobalPointerMove = (event) => {
     if (!tooltip.classList.contains("visible") && !crosshair.classList.contains("visible")) {
@@ -5582,12 +5834,22 @@ function setupLatencyHover(fields, meta, labels) {
       hide(false);
     }
   };
+  const handleGlobalPointerDown = (event) => {
+    if (!tooltip.classList.contains("visible") && !crosshair.classList.contains("visible")) {
+      return;
+    }
+    if (event.target instanceof Node && container.contains(event.target)) {
+      return;
+    }
+    hide(false);
+  };
   const handleScrollOrBlur = () => hide(false);
 
   const attachGlobalListeners = () => {
     if (globalListenersAttached) return;
     globalListenersAttached = true;
     window.addEventListener("pointermove", handleGlobalPointerMove, true);
+    window.addEventListener("pointerdown", handleGlobalPointerDown, true);
     window.addEventListener("scroll", handleScrollOrBlur, true);
     window.addEventListener("resize", handleScrollOrBlur);
     window.addEventListener("blur", handleScrollOrBlur);
@@ -5597,6 +5859,7 @@ function setupLatencyHover(fields, meta, labels) {
     if (!globalListenersAttached) return;
     globalListenersAttached = false;
     window.removeEventListener("pointermove", handleGlobalPointerMove, true);
+    window.removeEventListener("pointerdown", handleGlobalPointerDown, true);
     window.removeEventListener("scroll", handleScrollOrBlur, true);
     window.removeEventListener("resize", handleScrollOrBlur);
     window.removeEventListener("blur", handleScrollOrBlur);
@@ -5615,12 +5878,18 @@ function setupLatencyHover(fields, meta, labels) {
     tooltip.style.transform = "";
     crosshair.classList.remove("visible");
     crosshair.style.transform = "";
-    crosshair.style.top = "";
-    crosshair.style.height = "";
     tooltip.__latencyTooltipSignature = "";
   };
 
-  const handleLeave = () => hide(false);
+  const handleLeave = (event) => {
+    if (event?.pointerType === "touch") {
+      return;
+    }
+    if (event?.type === "mouseleave" && lastPointerType === "touch") {
+      return;
+    }
+    hide(false);
+  };
 
   const renderAtPointer = () => {
     hoverRaf = 0;
@@ -5683,29 +5952,31 @@ function setupLatencyHover(fields, meta, labels) {
       left = Math.max(8, hostRect.width - tooltipWidth - 8);
     }
     if (top + tooltipHeight > hostRect.height - 8) {
-      top = hostRect.height - tooltipHeight - 8;
+      top = pendingClientY - hostRect.top - tooltipHeight - 12;
+    }
+    if (top < 8) {
+      top = Math.max(8, Math.min(hostRect.height - tooltipHeight - 8, top));
     }
     tooltip.style.transform = `translate(${Math.round(Math.max(left, 8))}px, ${Math.round(Math.max(top, 8))}px)`;
 
     const crossX = offsetX + paddingLeft + activeIndex * stepX;
     const crossTop = Math.max(0, Math.round(rect.top - hostRect.top));
     const crossHeight = Math.max(0, Math.round(rect.height));
-    crosshair.style.top = `${crossTop}px`;
-    crosshair.style.height = `${crossHeight}px`;
-    crosshair.style.transform = `translate(${Math.round(crossX)}px, 0px)`;
+    crosshair.style.transform = `translate3d(${Math.round(crossX)}px, ${crossTop}px, 0) scaleY(${crossHeight})`;
     crosshair.classList.add("visible");
   };
 
   const scheduleRenderAt = (clientX, clientY) => {
     pendingClientX = clientX;
     pendingClientY = clientY;
-    container.__latencyLastPointer = { clientX, clientY };
+    container.__latencyLastPointer = { clientX, clientY, pointerType: lastPointerType };
     if (!hoverRaf) {
       hoverRaf = window.requestAnimationFrame(renderAtPointer);
     }
   };
 
   const handlePointer = (event) => {
+    lastPointerType = event?.pointerType || "";
     scheduleRenderAt(event.clientX, event.clientY);
   };
 
@@ -6007,15 +6278,20 @@ function computeLatencyYTicks(values) {
 const pad2 = (value) => String(value).padStart(2, "0");
 
 function formatLatencyAxisTime(timestamp) {
-  const date = new Date(timestamp * 1000);
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts)) return "--";
+  const date = new Date(ts * 1000);
+  if (!Number.isFinite(date.getTime())) return "--";
   return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())} ${pad2(
     date.getHours()
   )}:${pad2(date.getMinutes())}`;
 }
 
 function formatTimeFull(timestamp) {
-  if (!timestamp) return "--";
-  const date = new Date(timestamp * 1000);
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || ts <= 0) return "--";
+  const date = new Date(ts * 1000);
+  if (!Number.isFinite(date.getTime())) return "--";
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(
     date.getDate()
   )} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
@@ -6094,7 +6370,7 @@ function formatCPUModel(cpu) {
   const cores = cpu.cores || 0;
   const parts = [];
   if (model) parts.push(model);
-  if (cores) parts.push(`${cores} ${t("cores")}`);
+  if (cores) parts.push(`${cores} ${t("cores", cores)}`);
   return parts.length ? parts.join(" · ") : "--";
 }
 
@@ -6232,17 +6508,35 @@ function formatVirtualization(node, stats) {
   return detected;
 }
 
+function containsCJK(text) {
+  return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(text || ""));
+}
+
+function formatDiskDeviceType(type, locale = publicLocale) {
+  const raw = String(type || "").trim();
+  if (!raw) return "";
+  const normalized = raw.toLowerCase();
+  const dict = PUBLIC_I18N[locale] || PUBLIC_I18N["zh-CN"];
+  if (normalized === "cloud") return dict.diskTypeCloud || raw;
+  if (normalized === "network") return dict.diskTypeNetwork || raw;
+  if (normalized === "fuse") return dict.diskTypeFUSE || raw;
+  return raw;
+}
+
 // P-05（第 5 轮）：未填磁盘类型时返回空串，不再显示「未知」占位
 function formatDiskType(node, stats) {
-  const raw = (node?.disk_type || stats?.disk_type || "").trim();
-  return raw;
+  return formatDiskDeviceType(node?.disk_type || stats?.disk_type || "");
 }
 
 // P-05（第 5 轮）：摘要改为「已用 / 总量」（数据来自 aggregateDisk，与百分比同源，D-02）；
 // 填了类型时「NVMe · 651 GB / 994 GB」，未填只显示容量
 function formatDiskMeta(node, stats, agg) {
   const typeLabel = formatDiskType(node, stats);
-  const capacity = `${formatBytes(agg?.used || 0)} / ${formatBytes(agg?.total || 0)}`;
+  const hasTotal = Number.isFinite(agg?.total) && agg.total > 0;
+  if (!hasTotal) {
+    return typeLabel || "--";
+  }
+  const capacity = `${formatBytes(agg?.used || 0)} / ${formatBytes(agg.total)}`;
   return typeLabel ? `${typeLabel} · ${capacity}` : capacity;
 }
 
@@ -6384,26 +6678,41 @@ function resolveDisplayName(node, stats) {
 }
 
 function clamp(value) {
-  if (Number.isNaN(value)) return 0;
-  return Math.max(0, Math.min(100, value));
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(100, num));
 }
 
 function formatLoad(cpu) {
-  const l1 = cpu.load1 ?? 0;
-  const l5 = cpu.load5 ?? 0;
-  const l15 = cpu.load15 ?? 0;
+  const toFinite = (value) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : 0;
+  };
+  const l1 = toFinite(cpu?.load1);
+  const l5 = toFinite(cpu?.load5);
+  const l15 = toFinite(cpu?.load15);
   return `${l1.toFixed(2)} / ${l5.toFixed(2)} / ${l15.toFixed(2)}`;
 }
 
 function formatBytes(bytes = 0) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
   let value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) {
+    value = 0;
+  }
   let index = 0;
   while (value >= 1024 && index < units.length - 1) {
     value /= 1024;
     index += 1;
   }
-  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[index]}`;
+  let decimals = Math.round(value * 10) / 10 >= 100 ? 0 : 1;
+  const rounded = decimals === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+  if (rounded >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+    decimals = Math.round(value * 10) / 10 >= 100 ? 0 : 1;
+  }
+  return `${value.toFixed(decimals)} ${units[index]}`;
 }
 
 function formatRate(bytes = 0) {
@@ -6411,14 +6720,19 @@ function formatRate(bytes = 0) {
 }
 
 function formatTime(timestamp) {
-  if (!timestamp) return "--";
-  return getTimeFormatter(publicLocale).format(new Date(timestamp * 1000));
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || ts <= 0) return "--";
+  const date = new Date(ts * 1000);
+  if (!Number.isFinite(date.getTime())) return "--";
+  return getTimeFormatter(publicLocale).format(date);
 }
 
 function formatUptime(seconds = 0) {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
+  const num = Number(seconds);
+  const safe = Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  const days = Math.floor(safe / 86400);
+  const hours = Math.floor((safe % 86400) / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   return `${minutes}m`;
@@ -6427,11 +6741,14 @@ function formatUptime(seconds = 0) {
 function aggregateDisk(list) {
   let total = 0;
   let used = 0;
-  list.forEach((item) => {
-    total += item.total || 0;
-    used += item.used || 0;
+  (Array.isArray(list) ? list : []).forEach((item) => {
+    if (!item || typeof item !== "object") return;
+    const itemTotal = Number(item.total);
+    const itemUsed = Number(item.used);
+    if (Number.isFinite(itemTotal) && itemTotal > 0) total += itemTotal;
+    if (Number.isFinite(itemUsed) && itemUsed > 0) used += itemUsed;
   });
-  const percent = total ? (used / total) * 100 : 0;
+  const percent = total > 0 ? clamp((used / total) * 100) : 0;
   return { total, used, percent };
 }
 
@@ -6459,3 +6776,4 @@ document.addEventListener("visibilitychange", () => {
 fetchPublicSnapshot().finally(() => {
   connectWS();
 });
+})();

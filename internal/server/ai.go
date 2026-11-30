@@ -30,6 +30,7 @@ const (
 	defaultAIMaxOutputTokens    = 512
 	defaultAITemperature        = 0.2
 	aiSnapshotConcurrency       = 4
+	aiCompactFleetThreshold     = 40
 	defaultAITestPrompt         = "请仅回复 ok"
 	maxTelegramMessageRunes     = 3500
 	maxAIPromptRunes            = 2000
@@ -116,6 +117,24 @@ func readResponseBodyLimited(body io.Reader) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(body, maxHTTPErrorBodyBytes))
 }
 
+// truncateUTF8Bytes 按字节上限截断字符串，保证不切断多字节 UTF-8 字符。
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
 func aiRequestErrorMessage(err error) string {
 	if err == nil {
 		return ""
@@ -128,10 +147,7 @@ func aiRequestErrorMessage(err error) string {
 	if msg == "" {
 		return "请求失败"
 	}
-	if len(msg) > 180 {
-		msg = msg[:180]
-	}
-	return msg
+	return truncateUTF8Bytes(msg, 180)
 }
 
 type aiProviderErrorEnvelope struct {
@@ -165,10 +181,8 @@ func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string,
 		return fmt.Errorf("读取 AI 响应失败: %w", err)
 	}
 	if resp.StatusCode >= 300 {
-		if len(raw) > maxHTTPErrorBodyBytes {
-			raw = raw[:maxHTTPErrorBodyBytes]
-		}
-		return fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		errBody := strings.TrimSpace(truncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes))
+		return fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, errBody)
 	}
 	if int64(len(raw)) > maxAISuccessBodyBytes {
 		return fmt.Errorf("AI 响应超过 %d 字节上限，已截断", maxAISuccessBodyBytes)
@@ -606,6 +620,23 @@ func resolveAIProviderSelectionForModels(settings AISettings, selector string, o
 	return resolveAIProviderSelectionWithOptions(settings, selector, override, false)
 }
 
+func sameAIBaseURL(a, b string) bool {
+	left := strings.TrimRight(strings.TrimSpace(a), "/")
+	right := strings.TrimRight(strings.TrimSpace(b), "/")
+	if left == "" || right == "" {
+		return false
+	}
+	lp, lerr := url.Parse(left)
+	rp, rerr := url.Parse(right)
+	if lerr != nil || rerr != nil {
+		return left == right
+	}
+	return strings.EqualFold(lp.Scheme, rp.Scheme) &&
+		strings.EqualFold(lp.Host, rp.Host) &&
+		strings.TrimRight(lp.Path, "/") == strings.TrimRight(rp.Path, "/") &&
+		lp.RawQuery == rp.RawQuery
+}
+
 func resolveAIProviderSelectionWithOptions(settings AISettings, selector string, override *AIProviderConfig, requireModel bool) (aiProviderSelection, error) {
 	selector = normalizeAIProviderSelector(selector)
 	if selector == "" {
@@ -635,7 +666,15 @@ func resolveAIProviderSelectionWithOptions(settings AISettings, selector string,
 		return aiProviderSelection{}, errors.New("AI 提供商无效")
 	}
 	if override != nil {
-		selection.Config = normalizeAIProviderConfig(*override)
+		storedCfg := applyAIProviderDefaults(selection.Provider, normalizeAIProviderConfig(selection.Config))
+		overrideCfg := normalizeAIProviderConfig(*override)
+		if overrideCfg.APIKey == "" && storedCfg.APIKey != "" {
+			effectiveOverride := applyAIProviderDefaults(selection.Provider, overrideCfg)
+			if sameAIBaseURL(effectiveOverride.BaseURL, storedCfg.BaseURL) {
+				overrideCfg.APIKey = storedCfg.APIKey
+			}
+		}
+		selection.Config = overrideCfg
 	}
 	return finalizeAIProviderSelectionWithOptions(selection, requireModel)
 }
@@ -814,6 +853,7 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 		filteredNodes = append(filteredNodes, node)
 	}
 	nodes = filteredNodes
+	compact := len(nodes) > aiCompactFleetThreshold
 	offlineStore := resolveAIOfflineStore(store)
 	servers := make([]aiServerSummary, len(nodes))
 	var (
@@ -836,7 +876,7 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 				return
 			}
 			defer func() { <-sem }()
-			results <- aiSummaryResult{index: i, summary: buildAIServerSummary(ctx, node, offlineStore, store, snapshotTime)}
+			results <- aiSummaryResult{index: i, summary: buildAIServerSummaryWithBudget(ctx, node, offlineStore, store, snapshotTime, compact)}
 			completed.Add(1)
 		}(i, nodes[i])
 	}
@@ -853,8 +893,11 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 		}
 	}
 	var diagnostics []string
+	if compact {
+		diagnostics = append(diagnostics, "compact_fleet_budget")
+	}
 	if truncated {
-		diagnostics = []string{"snapshot_truncated"}
+		diagnostics = append(diagnostics, "snapshot_truncated")
 	}
 	return aiSnapshot{
 		GeneratedAt: snapshotTime.Format("2006-01-02 15:04:05"),
@@ -864,6 +907,10 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 }
 
 func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *history.OfflineStore, store *Store, snapshotTime time.Time) aiServerSummary {
+	return buildAIServerSummaryWithBudget(ctx, node, offlineStore, store, snapshotTime, false)
+}
+
+func buildAIServerSummaryWithBudget(ctx context.Context, node NodeView, offlineStore *history.OfflineStore, store *Store, snapshotTime time.Time, compact bool) aiServerSummary {
 	stats := node.Stats
 
 	// B-06（D-02）：磁盘使用率 = Σused / Σtotal（服务器总硬盘口径）；总量未知时为 0。
@@ -875,15 +922,43 @@ func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hist
 	diskType := resolveDiskType(node, stats)
 	netSpeedMbps := resolveNetSpeed(node, stats)
 	testSummaries, testsByKey := buildAINetworkTestSummaries(stats.NetworkTests)
-	networkHistory, networkHistoryUnavailable := queryAINetworkHistory(ctx, store, stats.NodeID, snapshotTime)
-	testTrends := buildAINetworkTrendSummaries(testsByKey, networkHistory)
-	resourceHistory, resourceUnavailable := buildAIResourceHistory(
-		ctx,
-		store,
-		stats.NodeID,
-		snapshotTime,
-		store.ResourceHistoryDays(),
+
+	var (
+		networkHistoryUnavailable bool
+		testTrends                []aiNetworkTrend
+		resourceHistory           []aiResourceWindow
+		resourceUnavailable       []string
+		gpus                      []aiGPUSummary
+		disks                     []aiDiskSummary
 	)
+	if compact {
+		if offlineSummary != nil {
+			offlineSummary.RecentSessions = nil
+		}
+		// 紧凑模式下只保留异常/丢包探测项，裁剪历史曲线与硬件明细以控制大规模集群 prompt 体积。
+		if len(testSummaries) > 0 {
+			failing := make([]aiNetworkTestSummary, 0, len(testSummaries))
+			for _, item := range testSummaries {
+				if item.Status != "ok" || item.PacketLoss > 0 {
+					failing = append(failing, item)
+				}
+			}
+			testSummaries = failing
+		}
+	} else {
+		var networkHistory map[string]*TestHistoryEntry
+		networkHistory, networkHistoryUnavailable = queryAINetworkHistory(ctx, store, stats.NodeID, snapshotTime)
+		testTrends = buildAINetworkTrendSummaries(testsByKey, networkHistory)
+		resourceHistory, resourceUnavailable = buildAIResourceHistory(
+			ctx,
+			store,
+			stats.NodeID,
+			snapshotTime,
+			store.ResourceHistoryDays(),
+		)
+		gpus = buildAIGPUSummaries(stats.GPU)
+		disks = buildAIDiskSummaries(stats.DiskDetails)
+	}
 	diagnostics := make([]string, 0, 3+len(resourceUnavailable))
 	if networkHistoryUnavailable {
 		diagnostics = append(diagnostics, "network_history_unavailable")
@@ -916,8 +991,8 @@ func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hist
 		DiskTotalBytes:    diskTotalBytes,
 		DiskUsedBytes:     diskUsedBytes,
 		DiskType:          diskType,
-		GPUs:              buildAIGPUSummaries(stats.GPU),
-		Disks:             buildAIDiskSummaries(stats.DiskDetails),
+		GPUs:              gpus,
+		Disks:             disks,
 		NetSpeedMbps:      netSpeedMbps,
 		NetRecvBytes:      stats.Network.BytesRecv,
 		NetSendBytes:      stats.Network.BytesSent,
@@ -1077,6 +1152,10 @@ type aiResourceStatsQuerier interface {
 	QueryResourceStats(ctx context.Context, nodeID string, from, to time.Time) (*history.ResourceStatsEntry, error)
 }
 
+type aiResourceMultiWindowQuerier interface {
+	QueryResourceStatsWindows(ctx context.Context, nodeID string, to time.Time, windows []history.ResourceWindowSpec) (map[string]*history.ResourceStatsEntry, error)
+}
+
 func resolveAIResourceStore(store *Store) aiResourceStatsQuerier {
 	if store == nil {
 		return nil
@@ -1129,23 +1208,52 @@ func buildAIResourceHistoryWith(ctx context.Context, resourceStore aiResourceSta
 		now = now.UTC()
 	}
 	retention := time.Duration(retentionDays) * 24 * time.Hour
-	windows := make([]aiResourceWindow, 0, len(aiResourceHistoryWindows))
-	var failed []string
+	activeSpecs := make([]history.ResourceWindowSpec, 0, len(aiResourceHistoryWindows))
 	for _, window := range aiResourceHistoryWindows {
 		// 超出保留期的窗口没有可信数据，直接不给，而不是给出只有尾部数据的平均值。
 		if retentionDays > 0 && window.Duration > retention {
 			continue
 		}
-		stats, err := resourceStore.QueryResourceStats(ctx, nodeID, now.Add(-window.Duration), now)
+		activeSpecs = append(activeSpecs, history.ResourceWindowSpec{
+			Key:  window.Key,
+			From: now.Add(-window.Duration),
+		})
+	}
+	if len(activeSpecs) == 0 {
+		return nil, nil
+	}
+	windows := make([]aiResourceWindow, 0, len(activeSpecs))
+	if multi, ok := resourceStore.(aiResourceMultiWindowQuerier); ok {
+		statsByWindow, err := multi.QueryResourceStatsWindows(ctx, nodeID, now, activeSpecs)
 		if err != nil {
-			failed = append(failed, window.Key)
+			failed := make([]string, 0, len(activeSpecs))
+			for _, spec := range activeSpecs {
+				failed = append(failed, spec.Key)
+			}
+			if ctx.Err() == nil {
+				log.Printf("AI 资源历史查询失败 node=%s: %v", nodeID, err)
+			}
+			return windows, failed
+		}
+		for _, spec := range activeSpecs {
+			if summary, ok := summarizeAIResourceWindow(spec.Key, statsByWindow[spec.Key]); ok {
+				windows = append(windows, summary)
+			}
+		}
+		return windows, nil
+	}
+	var failed []string
+	for _, spec := range activeSpecs {
+		stats, err := resourceStore.QueryResourceStats(ctx, nodeID, spec.From, now)
+		if err != nil {
+			failed = append(failed, spec.Key)
 			if ctx.Err() != nil {
 				return windows, failed
 			}
-			log.Printf("AI 资源历史查询失败 node=%s window=%s: %v", nodeID, window.Key, err)
+			log.Printf("AI 资源历史查询失败 node=%s window=%s: %v", nodeID, spec.Key, err)
 			continue
 		}
-		if summary, ok := summarizeAIResourceWindow(window.Key, stats); ok {
+		if summary, ok := summarizeAIResourceWindow(spec.Key, stats); ok {
 			windows = append(windows, summary)
 		}
 	}

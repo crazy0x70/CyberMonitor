@@ -1,3 +1,4 @@
+(() => {
 const THEME_STORAGE_KEY = "cm_theme_mode";
 const LOCALE_STORAGE_KEY = "cm_public_locale";
 const THEME_ICON_MOON_MARKUP =
@@ -94,7 +95,11 @@ function updateThemeToggle(mode, resolvedTheme) {
   };
 
   const resolved = mode === "auto" ? resolvedTheme : mode;
-  icon.replaceChildren(THEME_ICONS[resolved === "dark" ? "moon" : "sun"].cloneNode(true));
+  const iconKind = resolved === "dark" ? "moon" : "sun";
+  if (icon.dataset.iconKind !== iconKind) {
+    icon.dataset.iconKind = iconKind;
+    icon.replaceChildren(THEME_ICONS[iconKind].cloneNode(true));
+  }
   btn.setAttribute("data-theme-mode", mode);
   btn.setAttribute("data-resolved-theme", resolvedTheme);
   btn.setAttribute("aria-label", labels[mode] || labels.auto);
@@ -221,15 +226,35 @@ function setupThemeControls() {
 }
 
 function loadLocalePreference() {
+  const explicit = window.CyberMonitorPublic?._explicitLocale;
+  if (explicit) {
+    return normalizeThemeLocale(explicit);
+  }
   const storage = safeLocalStorage();
-  if (!storage) return "zh-CN";
-  return normalizeThemeLocale(storage.getItem(LOCALE_STORAGE_KEY));
+  if (storage) {
+    try {
+      const stored = storage.getItem(LOCALE_STORAGE_KEY);
+      if (stored) {
+        return normalizeThemeLocale(stored);
+      }
+    } catch {
+      // ignore storage read errors
+    }
+  }
+  return "zh-CN";
 }
 
 function saveLocalePreference(locale) {
+  const normalized = normalizeThemeLocale(locale);
+  window.CyberMonitorPublic = window.CyberMonitorPublic || {};
+  window.CyberMonitorPublic._explicitLocale = normalized;
   const storage = safeLocalStorage();
   if (!storage) return;
-  storage.setItem(LOCALE_STORAGE_KEY, normalizeThemeLocale(locale));
+  try {
+    storage.setItem(LOCALE_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage quota/privacy errors
+  }
 }
 
 function updateLanguageToggle(locale) {
@@ -314,6 +339,9 @@ function setupGlobalMenuDismiss() {
         const wasInsidePanel = active.panel.contains(document.activeElement);
         closeChoiceMenus(null, false);
         if (wasInsidePanel && typeof active.toggle.focus === "function") {
+          if (event.shiftKey) {
+            event.preventDefault();
+          }
           active.toggle.focus({ preventScroll: true });
         }
       }
@@ -343,3 +371,4 @@ function setupThemeToggle() {
 }
 
 setupThemeToggle();
+})();

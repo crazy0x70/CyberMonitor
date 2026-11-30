@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cyber_monitor/internal/cmdutil"
@@ -128,14 +129,17 @@ func (c *Collector) CollectDiskDetails(ctx context.Context) ([]DiskDevice, strin
 	case "linux":
 		partitions := c.collectDiskUsageIsolated()
 		devices = enumerateLinuxDiskDevices(ctx, c.hostRoot, partitions, diskCounters, perDiskRates, smartctlPath)
+		devices = append(devices, collectMountedRemoteDiskDevices(ctx, c.hostRoot)...)
 	case "darwin":
 		partitions := c.collectDiskUsageIsolated()
 		devices = collectDarwinDiskDevices(ctx, partitions, diskCounters, perDiskRates, smartctlPath)
+		devices = append(devices, collectMountedRemoteDiskDevices(ctx, "")...)
 	case "windows":
 		devices = collectWindowsDiskDevices(ctx, diskCounters, perDiskRates, smartctlPath)
 	case "freebsd":
 		partitions := c.collectDiskUsageIsolated()
 		devices = collectFreeBSDDiskDevices(ctx, partitions, diskCounters, perDiskRates, smartctlPath)
+		devices = append(devices, collectMountedRemoteDiskDevices(ctx, "")...)
 	}
 
 	sortDiskDevices(devices)
@@ -196,10 +200,24 @@ func (c *Collector) collectDiskUsageIsolated() []DiskPartition {
 	return collectPartitionUsageCached(candidates, hostRoot, mountDirCache, blockTotalCache)
 }
 
+func isMountedRemoteDiskType(diskType string) bool {
+	switch strings.ToLower(strings.TrimSpace(diskType)) {
+	case "cloud", "network", "fuse":
+		return true
+	default:
+		return false
+	}
+}
+
 func sortDiskDevices(devices []DiskDevice) {
 	sort.SliceStable(devices, func(i, j int) bool {
 		if devices[i].System != devices[j].System {
 			return devices[i].System
+		}
+		iRemote := isMountedRemoteDiskType(devices[i].Type)
+		jRemote := isMountedRemoteDiskType(devices[j].Type)
+		if iRemote != jRemote {
+			return !iRemote
 		}
 		return devices[i].Name < devices[j].Name
 	})
@@ -1288,45 +1306,657 @@ func collectDarwinDiskDevices(
 	return devices
 }
 
+// ---------- Mounted Cloud / Network Drives (Unix) ----------
+
+const remoteMountStatTimeout = 1500 * time.Millisecond
+
+var mountURLCredsPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
+
+func sanitizeMountSourceLabel(source, fallback string) string {
+	trimmed := strings.TrimSpace(source)
+	if trimmed != "" {
+		trimmed = mountURLCredsPattern.ReplaceAllString(trimmed, "$1")
+		lower := strings.ToLower(trimmed)
+		if lower == "fuse" || lower == "none" || strings.HasPrefix(lower, "/dev/fuse") ||
+			strings.HasPrefix(lower, "/dev/macfuse") || strings.HasPrefix(lower, "/dev/osxfuse") {
+			trimmed = ""
+		}
+	}
+	if trimmed == "" {
+		trimmed = strings.TrimSpace(fallback)
+		if strings.HasPrefix(strings.ToLower(trimmed), "fuse.") {
+			trimmed = strings.TrimSpace(trimmed[5:])
+		}
+	}
+	return cleanDiskText(trimmed, 160)
+}
+
+func isLocalUnixBlockDevicePath(device string) bool {
+	lower := strings.ToLower(strings.TrimSpace(device))
+	if !strings.HasPrefix(lower, "/dev/") {
+		return false
+	}
+	if strings.HasPrefix(lower, "/dev/fuse") || strings.HasPrefix(lower, "/dev/macfuse") || strings.HasPrefix(lower, "/dev/osxfuse") {
+		return false
+	}
+	return true
+}
+
+func isSkippedRemoteMountpoint(mountpoint string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(mountpoint))
+	if cleaned == "" || cleaned == "." || cleaned == "none" || cleaned == "/" {
+		return true
+	}
+	for _, prefix := range skipMountPrefixes {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+			return true
+		}
+	}
+	for _, extra := range []string{"/var/lib/lxcfs", "/tmp/.mount_", "/private/var/vm"} {
+		if cleaned == extra || strings.HasPrefix(cleaned, extra+"/") || strings.HasPrefix(cleaned, extra) && strings.HasSuffix(extra, "_") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyMountedRemoteFilesystem(device, mountpoint, fstype string) (diskType string, model string, ok bool) {
+	if isSkippedRemoteMountpoint(mountpoint) {
+		return "", "", false
+	}
+	if isLocalUnixBlockDevicePath(device) {
+		return "", "", false
+	}
+	fs := strings.ToLower(strings.TrimSpace(fstype))
+	devLower := strings.ToLower(strings.TrimSpace(device))
+	if fs == "" {
+		return "", "", false
+	}
+
+	switch fs {
+	case "fuseblk", "fuse.ntfs-3g", "fuse.ntfs", "fuse.exfat", "fusectl",
+		"fuse.lxcfs", "lxcfs", "fuse.portal", "fuse.gvfsd-fuse",
+		"fuse-overlayfs", "fuse.fuse-overlayfs", "fuse.snapfuse",
+		"fuse.appimage", "fuse.cryfs", "autofs", "proc", "sysfs",
+		"tmpfs", "devtmpfs", "overlay", "squashfs", "zfs", "apfs",
+		"ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "msdos",
+		"exfat", "ntfs", "ufs", "devfs", "fdescfs", "nullfs",
+		"iso9660", "udf", "ramfs", "cgroup", "cgroup2", "bpf", "nsfs",
+		"securityfs", "pstore", "debugfs", "tracefs", "hugetlbfs", "configfs",
+		"mqueue", "devpts", "binfmt_misc", "rpc_pipefs", "devicefs":
+		return "", "", false
+	}
+
+	cloudKeywords := []string{
+		"rclone", "s3fs", "goofys", "geesefs", "ossfs", "cosfs", "obsfs", "bosfs",
+		"juicefs", "clouddrive", "alist", "openlist", "raidrive", "davfs", "webdav",
+		"onedrive", "gdrive", "dropbox", "pcloud", "seadrive", "pikpak",
+		"aliyundrive", "quark", "115", "winfsp", "dokan",
+	}
+	combined := fs + " " + devLower
+	for _, kw := range cloudKeywords {
+		if strings.Contains(combined, kw) {
+			return "Cloud", sanitizeMountSourceLabel(device, fstype), true
+		}
+	}
+
+	switch fs {
+	case "cifs", "smbfs", "smb", "smb2", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "ceph", "cephfs", "glusterfs":
+		return "Network", sanitizeMountSourceLabel(device, fstype), true
+	case "fuse.mergerfs", "mergerfs":
+		return "FUSE", sanitizeMountSourceLabel(device, fstype), true
+	}
+
+	if fs == "fuse" || fs == "macfuse" || fs == "osxfuse" || fs == "fuse-t" || strings.HasPrefix(fs, "fuse.") {
+		// Remote "remote:path" syntax (e.g. rclone mount remote: /mnt/cloud) -> Cloud.
+		if idx := strings.IndexByte(devLower, ':'); idx > 0 && !strings.HasPrefix(devLower, "/") {
+			return "Cloud", sanitizeMountSourceLabel(device, fstype), true
+		}
+		if fs == "macfuse" || fs == "osxfuse" || fs == "fuse-t" {
+			return "Cloud", sanitizeMountSourceLabel(device, fstype), true
+		}
+		return "FUSE", sanitizeMountSourceLabel(device, fstype), true
+	}
+
+	return "", "", false
+}
+
+type remoteMountInFlight struct {
+	done     chan struct{}
+	timedOut bool
+	usage    *disk.UsageStat
+	err      error
+}
+
+var (
+	inFlightRemoteMountMu    sync.Mutex
+	inFlightRemoteMountStats = make(map[string]*remoteMountInFlight)
+	remoteMountUsageStat     = defaultRemoteMountUsageStat
+)
+
+func defaultRemoteMountUsageStat(path string) (*disk.UsageStat, error) {
+	u, err := statFilesystemUsage(path)
+	if err != nil {
+		return nil, err
+	}
+	return &disk.UsageStat{
+		Path:        path,
+		Fstype:      u.Fstype,
+		Total:       u.Total,
+		Free:        u.Free,
+		Used:        u.Used,
+		UsedPercent: u.UsedPercent,
+	}, nil
+}
+
+func statRemoteMountUsageWithTimeout(ctx context.Context, path string, timeout time.Duration) (*disk.UsageStat, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	inFlightRemoteMountMu.Lock()
+	entry, busy := inFlightRemoteMountStats[path]
+	if busy {
+		if entry.timedOut {
+			inFlightRemoteMountMu.Unlock()
+			return nil, context.DeadlineExceeded
+		}
+		inFlightRemoteMountMu.Unlock()
+	} else {
+		entry = &remoteMountInFlight{done: make(chan struct{})}
+		inFlightRemoteMountStats[path] = entry
+		inFlightRemoteMountMu.Unlock()
+
+		go func() {
+			defer func() {
+				inFlightRemoteMountMu.Lock()
+				if inFlightRemoteMountStats[path] == entry {
+					delete(inFlightRemoteMountStats, path)
+				}
+				inFlightRemoteMountMu.Unlock()
+				close(entry.done)
+			}()
+			entry.usage, entry.err = remoteMountUsageStat(path)
+		}()
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-entry.done:
+		if entry.usage != nil {
+			copied := *entry.usage
+			return &copied, entry.err
+		}
+		return nil, entry.err
+	case <-timer.C:
+		inFlightRemoteMountMu.Lock()
+		entry.timedOut = true
+		inFlightRemoteMountMu.Unlock()
+		return nil, context.DeadlineExceeded
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func collectMountedRemoteDiskDevices(ctx context.Context, hostRoot string) []DiskDevice {
+	var candidates []mountCandidate
+	trimmedRoot := strings.TrimSpace(hostRoot)
+	if trimmedRoot != "" && isDir(trimmedRoot) {
+		if mounts, err := readHostMounts(trimmedRoot); err == nil {
+			for _, m := range mounts {
+				candidates = append(candidates, mountCandidate{
+					Device:     m.Device,
+					Mountpoint: m.Mountpoint,
+					Fstype:     m.Fstype,
+					StatPath:   resolveHostMountPath(trimmedRoot, m.Mountpoint),
+					ReadOnly:   m.ReadOnly,
+				})
+			}
+		}
+	} else if runtime.GOOS == "linux" {
+		if mounts, err := readHostMounts("/"); err == nil && len(mounts) > 0 {
+			for _, m := range mounts {
+				candidates = append(candidates, mountCandidate{
+					Device:     m.Device,
+					Mountpoint: m.Mountpoint,
+					Fstype:     m.Fstype,
+					StatPath:   m.Mountpoint,
+					ReadOnly:   m.ReadOnly,
+				})
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		if parts, err := disk.Partitions(true); err == nil {
+			for _, p := range parts {
+				candidates = append(candidates, mountCandidate{
+					Device:     p.Device,
+					Mountpoint: p.Mountpoint,
+					Fstype:     p.Fstype,
+					StatPath:   p.Mountpoint,
+				})
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	var devices []DiskDevice
+	for _, c := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		diskType, model, ok := classifyMountedRemoteFilesystem(c.Device, c.Mountpoint, c.Fstype)
+		if !ok {
+			continue
+		}
+		mp := filepath.Clean(strings.TrimSpace(c.Mountpoint))
+		if _, dup := seen[mp]; dup {
+			continue
+		}
+		seen[mp] = struct{}{}
+
+		usage, err := statRemoteMountUsageWithTimeout(ctx, c.StatPath, remoteMountStatTimeout)
+		if err != nil || usage == nil || (usage.Total == 0 && usage.Used == 0) {
+			continue
+		}
+		used := usage.Used
+		if usage.Total > 0 && used > usage.Total {
+			used = usage.Total
+		}
+		free := usage.Free
+		if usage.Total >= used && (free == 0 || free > usage.Total) {
+			free = usage.Total - used
+		}
+		devices = append(devices, DiskDevice{
+			Name:        mp,
+			Model:       model,
+			Type:        diskType,
+			System:      false,
+			Total:       usage.Total,
+			Used:        used,
+			Free:        free,
+			UsedPercent: clampPercent(percentOf(used, usage.Total)),
+		})
+	}
+	return devices
+}
+
+func normalizeMountpointKey(mp string) string {
+	s := strings.TrimSpace(mp)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 2 && s[1] == ':' {
+		s = strings.ReplaceAll(s, "/", `\`)
+		s = strings.TrimRight(s, `\`)
+		return strings.ToUpper(s)
+	}
+	return filepath.Clean(s)
+}
+
+func mergeMountedRemotePartitions(local, remote []DiskPartition) []DiskPartition {
+	if len(remote) == 0 {
+		return local
+	}
+	seen := make(map[string]struct{}, len(local)+len(remote))
+	out := make([]DiskPartition, 0, len(local)+len(remote))
+	for _, p := range local {
+		if key := normalizeMountpointKey(p.Mountpoint); key != "" {
+			seen[key] = struct{}{}
+		}
+		out = append(out, p)
+	}
+	for _, r := range remote {
+		if r.Total == 0 && r.Used == 0 {
+			continue
+		}
+		key := normalizeMountpointKey(r.Mountpoint)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
+func (c *Collector) sampleMountedRemotePartitionsAt(now time.Time) []DiskPartition {
+	c.remoteDiskMu.Lock()
+	if c.remoteDiskAt.IsZero() && !c.remoteDiskRefreshing {
+		c.remoteDiskRefreshing = true
+		c.remoteDiskMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		parts, ok := collectRemoteDiskPartitions(ctx, c.hostRoot)
+		cancel()
+
+		c.remoteDiskMu.Lock()
+		if ok {
+			c.remoteDiskCache = parts
+		}
+		c.remoteDiskAt = now
+		c.remoteDiskRefreshing = false
+		res := append([]DiskPartition(nil), c.remoteDiskCache...)
+		c.remoteDiskMu.Unlock()
+		return res
+	}
+
+	needAsync := !c.remoteDiskRefreshing && !c.remoteDiskAt.IsZero() && now.Sub(c.remoteDiskAt) >= remoteDiskRefreshInterval
+	if needAsync {
+		c.remoteDiskRefreshing = true
+	}
+	res := append([]DiskPartition(nil), c.remoteDiskCache...)
+	c.remoteDiskMu.Unlock()
+
+	if needAsync {
+		hostRoot := c.hostRoot
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			parts, ok := collectRemoteDiskPartitions(ctx, hostRoot)
+			cancel()
+
+			c.remoteDiskMu.Lock()
+			if ok {
+				c.remoteDiskCache = parts
+			}
+			c.remoteDiskAt = time.Now()
+			c.remoteDiskRefreshing = false
+			c.remoteDiskMu.Unlock()
+		}()
+	}
+	return res
+}
+
+func collectRemoteDiskPartitions(ctx context.Context, hostRoot string) ([]DiskPartition, bool) {
+	switch runtime.GOOS {
+	case "linux", "darwin", "freebsd":
+		devs := collectMountedRemoteDiskDevices(ctx, hostRoot)
+		parts := make([]DiskPartition, 0, len(devs))
+		for _, d := range devs {
+			if d.Total == 0 && d.Used == 0 {
+				continue
+			}
+			devName := d.Model
+			if devName == "" {
+				devName = d.Name
+			}
+			parts = append(parts, DiskPartition{
+				Device:      devName,
+				Mountpoint:  d.Name,
+				Fstype:      strings.ToLower(d.Type),
+				Total:       d.Total,
+				Used:        d.Used,
+				Free:        d.Free,
+				UsedPercent: d.UsedPercent,
+			})
+		}
+		return parts, ctx.Err() == nil
+	case "windows":
+		return collectWindowsMountedRemotePartitions(ctx)
+	default:
+		return nil, true
+	}
+}
+
+const windowsMountedOnlyQueryScript = `$ErrorActionPreference = 'SilentlyContinue';
+$physLetters = @{};
+foreach ($p in @(Get-Partition)) {
+  if ($p.DriveLetter) { $physLetters[([string]$p.DriveLetter).ToUpper()] = $true }
+};
+foreach ($pd in @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk)) {
+  if (-not $pd.Name -or $pd.Name -eq '_Total') { continue }
+  $tokens = @(([string]$pd.Name -split '\s+') | Where-Object { $_ });
+  for ($i = 1; $i -lt $tokens.Count; $i++) {
+    if ($tokens[$i] -match '^([A-Za-z]):$') { $physLetters[$Matches[1].ToUpper()] = $true }
+  }
+};
+$mountMap = @{};
+foreach ($d in @([System.IO.DriveInfo]::GetDrives())) {
+  try {
+    if (-not $d.IsReady) { continue }
+    $dt = [int]$d.DriveType;
+    if ($dt -eq 5 -or $dt -eq 6 -or $dt -eq 1) { continue }
+    $l = ($d.Name -replace '[^A-Za-z]','').ToUpper();
+    if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+    if ($d.TotalSize -le 0) { continue }
+    $key = $l + ':';
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$d.VolumeLabel
+      FileSystem = [string]$d.DriveFormat
+      ProviderName = ''
+      DriveType = $dt
+      Total = [uint64]$d.TotalSize
+      Free = [uint64]$d.TotalFreeSpace
+    };
+  } catch {}
+};
+foreach ($ld in @(Get-CimInstance Win32_LogicalDisk)) {
+  $dt = [int]$ld.DriveType;
+  if ($dt -ne 2 -and $dt -ne 3 -and $dt -ne 4) { continue }
+  $l = ([string]$ld.DeviceID -replace '[^A-Za-z]','').ToUpper();
+  if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+  if (-not $ld.Size -or [uint64]$ld.Size -le 0) { continue }
+  $key = $l + ':';
+  if ($mountMap.ContainsKey($key)) {
+    if ($ld.ProviderName) { $mountMap[$key].ProviderName = [string]$ld.ProviderName }
+    if (-not $mountMap[$key].VolumeName -and $ld.VolumeName) { $mountMap[$key].VolumeName = [string]$ld.VolumeName }
+    if (-not $mountMap[$key].FileSystem -and $ld.FileSystem) { $mountMap[$key].FileSystem = [string]$ld.FileSystem }
+    if ($dt -eq 4) { $mountMap[$key].DriveType = 4 }
+  } else {
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$ld.VolumeName
+      FileSystem = [string]$ld.FileSystem
+      ProviderName = [string]$ld.ProviderName
+      DriveType = $dt
+      Total = [uint64]$ld.Size
+      Free = [uint64]$ld.FreeSpace
+    };
+  }
+};
+foreach ($md in @(Get-CimInstance Win32_MappedLogicalDisk)) {
+  $l = ([string]$md.DeviceID -replace '[^A-Za-z]','').ToUpper();
+  if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+  if (-not $md.Size -or [uint64]$md.Size -le 0) { continue }
+  $key = $l + ':';
+  if ($mountMap.ContainsKey($key)) {
+    if ($md.ProviderName -and -not $mountMap[$key].ProviderName) { $mountMap[$key].ProviderName = [string]$md.ProviderName }
+  } else {
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$md.VolumeName
+      FileSystem = [string]$md.FileSystem
+      ProviderName = [string]$md.ProviderName
+      DriveType = 4
+      Total = [uint64]$md.Size
+      Free = [uint64]$md.FreeSpace
+    };
+  }
+};
+foreach ($wv in @(Get-CimInstance Win32_Volume)) {
+  if ($wv.DriveLetter -or -not $wv.Name -or -not $wv.Capacity -or [uint64]$wv.Capacity -le 0) { continue }
+  $vName = ([string]$wv.Name).TrimEnd('\');
+  if ($vName -notmatch '^[A-Za-z]:\\.+') { continue }
+  $vFS = [string]$wv.FileSystem;
+  if ($vFS -notmatch '(?i)winfsp|dokan|fuse|rclone') { continue }
+  if (-not $mountMap.ContainsKey($vName)) {
+    $mountMap[$vName] = @{
+      Name = $vName
+      VolumeName = [string]$wv.Label
+      FileSystem = $vFS
+      ProviderName = ''
+      DriveType = 3
+      Total = [uint64]$wv.Capacity
+      Free = [uint64]$wv.FreeSpace
+    };
+  }
+};
+$cloudMarker = '(?i)winfsp|dokan|fuse|rclone|clouddrive|alist|openlist|raidrive|webdav|davfs|juicefs|pcloud|seadrive|mountain duck';
+$mounted = @($mountMap.Values | Where-Object {
+  $_.DriveType -eq 4 -or
+  (([string]$_.FileSystem + ' ' + [string]$_.VolumeName + ' ' + [string]$_.ProviderName) -match $cloudMarker)
+} | ForEach-Object { [PSCustomObject]$_ });
+ConvertTo-Json -InputObject $mounted -Depth 3 -Compress`
+
+func collectWindowsMountedRemotePartitions(ctx context.Context) ([]DiskPartition, bool) {
+	shell := "powershell.exe"
+	if _, err := exec.LookPath(shell); err != nil {
+		if pwsh, pwshErr := exec.LookPath("pwsh"); pwshErr == nil {
+			shell = pwsh
+		}
+	}
+	raw, err := runCommandWithTimeout(ctx, 3500*time.Millisecond, shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsPowerShellUTF8Prefix+windowsMountedOnlyQueryScript)
+	if err != nil {
+		return nil, false
+	}
+	mounted, err := unmarshalWindowsPayloadSlice[windowsMountedDrivePayload](raw)
+	if err != nil {
+		return nil, false
+	}
+	parts := make([]DiskPartition, 0, len(mounted))
+	for _, m := range mounted {
+		name := cleanDiskText(m.Name, 64)
+		if name == "" || m.Total == 0 || !isWindowsMountedRemoteDrive(m) {
+			continue
+		}
+		free := m.Free
+		if free > m.Total {
+			free = m.Total
+		}
+		used := m.Total - free
+		diskType, model := classifyWindowsMountedDrive(m)
+		devName := model
+		if devName == "" {
+			devName = name
+		}
+		parts = append(parts, DiskPartition{
+			Device:      devName,
+			Mountpoint:  name,
+			Fstype:      strings.ToLower(diskType),
+			Total:       m.Total,
+			Used:        used,
+			Free:        free,
+			UsedPercent: clampPercent(percentOf(used, m.Total)),
+		})
+	}
+	return parts, true
+}
+
 // ---------- Windows ----------
 
 type windowsPhysicalDiskPayload struct {
-	DeviceID     string   `json:"DeviceId"`
-	FriendlyName string   `json:"FriendlyName"`
-	BusType      string   `json:"BusType"`
-	MediaType    string   `json:"MediaType"`
-	Size         uint64   `json:"Size"`
-	Used         uint64   `json:"Used"`
-	Free         uint64   `json:"Free"`
-	PartTotal    uint64   `json:"PartTotal"`
-	System       bool     `json:"System"`
-	DriveLetters []string `json:"DriveLetters"`
+	DeviceID       string   `json:"DeviceId"`
+	FriendlyName   string   `json:"FriendlyName"`
+	BusType        string   `json:"BusType"`
+	MediaType      string   `json:"MediaType"`
+	Size           uint64   `json:"Size"`
+	Used           uint64   `json:"Used"`
+	Free           uint64   `json:"Free"`
+	PartTotal      uint64   `json:"PartTotal"`
+	System         bool     `json:"System"`
+	DriveLetters   []string `json:"DriveLetters"`
+	PerfReadBytes  uint64   `json:"PerfReadBytes"`
+	PerfWriteBytes uint64   `json:"PerfWriteBytes"`
+	HasPerfIO      bool     `json:"HasPerfIO"`
+	Spanned        bool     `json:"Spanned"`
 }
 
-const windowsDiskQueryScript = `$sysLetter = ($env:SystemDrive -replace '[^A-Za-z]','').ToUpper();
-$parts = @(Get-Partition -ErrorAction SilentlyContinue);
+type windowsMountedDrivePayload struct {
+	Name         string `json:"Name"`
+	VolumeName   string `json:"VolumeName"`
+	FileSystem   string `json:"FileSystem"`
+	ProviderName string `json:"ProviderName"`
+	DriveType    int    `json:"DriveType"`
+	Total        uint64 `json:"Total"`
+	Free         uint64 `json:"Free"`
+}
+
+type windowsDiskQueryPayload struct {
+	PhysicalDisks []windowsPhysicalDiskPayload `json:"PhysicalDisks"`
+	MountedDrives []windowsMountedDrivePayload `json:"MountedDrives"`
+}
+
+const windowsDiskQueryScript = `$ErrorActionPreference = 'SilentlyContinue';
+$sysLetter = ($env:SystemDrive -replace '[^A-Za-z]','').ToUpper();
+$parts = @(Get-Partition);
 $vols = @{};
-foreach ($v in @(Get-Volume -ErrorAction SilentlyContinue)) {
+foreach ($v in @(Get-Volume)) {
   if ($v.DriveLetter) { $vols[([string]$v.DriveLetter).ToUpper()] = $v }
 };
-$res = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+$perfMap = @{};
+$letterDiskSets = @{};
+foreach ($p in $parts) {
+  if ($p.DriveLetter) {
+    $l = ([string]$p.DriveLetter).ToUpper();
+    if (-not $letterDiskSets.ContainsKey($l)) { $letterDiskSets[$l] = @{} }
+    $letterDiskSets[$l][[string]$p.DiskNumber] = $true;
+  }
+};
+foreach ($pd in @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk)) {
+  if (-not $pd.Name -or $pd.Name -eq '_Total') { continue }
+  $tokens = @(([string]$pd.Name -split '\s+') | Where-Object { $_ });
+  if ($tokens.Count -eq 0) { continue }
+  $dId = $tokens[0];
+  $pLetters = @();
+  for ($i = 1; $i -lt $tokens.Count; $i++) {
+    if ($tokens[$i] -match '^([A-Za-z]):$') {
+      $l = $Matches[1].ToUpper();
+      $pLetters += $l;
+      if (-not $letterDiskSets.ContainsKey($l)) { $letterDiskSets[$l] = @{} }
+      $letterDiskSets[$l][$dId] = $true;
+    }
+  }
+  $perfMap[$dId] = @{
+    Read = [uint64]$pd.DiskReadBytesPerSec
+    Write = [uint64]$pd.DiskWriteBytesPerSec
+    Letters = $pLetters
+  };
+};
+$physLetters = @{};
+$res = @(Get-PhysicalDisk | ForEach-Object {
   $id = [string]$_.DeviceId;
   $dParts = @($parts | Where-Object { [string]$_.DiskNumber -eq $id });
   $isSys = $false;
+  $isSpanned = $false;
   [uint64]$used = 0; [uint64]$free = 0; [uint64]$partTotal = 0;
+  $letterSeen = @{};
   $letters = @();
   foreach ($p in $dParts) {
     if ($p.DriveLetter) {
       $l = ([string]$p.DriveLetter).ToUpper();
-      $letters += $l;
-      if ($l -eq $sysLetter) { $isSys = $true }
-      if ($vols.ContainsKey($l)) {
-        $vol = $vols[$l];
-        if ($vol.Size -gt 0) {
-          $partTotal += [uint64]$vol.Size;
-          $free += [uint64]$vol.SizeRemaining;
-          if ($vol.Size -ge $vol.SizeRemaining) { $used += [uint64]($vol.Size - $vol.SizeRemaining) }
-        }
+      if (-not $letterSeen.ContainsKey($l)) { $letterSeen[$l] = $true; $letters += $l }
+    }
+  };
+  $hasPerf = $false;
+  [uint64]$perfRead = 0; [uint64]$perfWrite = 0;
+  if ($perfMap.ContainsKey($id)) {
+    $hasPerf = $true;
+    $perfRead = $perfMap[$id].Read;
+    $perfWrite = $perfMap[$id].Write;
+    foreach ($l in $perfMap[$id].Letters) {
+      if (-not $letterSeen.ContainsKey($l)) { $letterSeen[$l] = $true; $letters += $l }
+    }
+  };
+  foreach ($l in $letters) {
+    $physLetters[$l] = $true;
+    if ($l -eq $sysLetter) { $isSys = $true }
+    $diskCount = 1;
+    if ($letterDiskSets.ContainsKey($l)) { $diskCount = $letterDiskSets[$l].Count }
+    if ($diskCount -gt 1) {
+      $isSpanned = $true;
+    } elseif ($vols.ContainsKey($l)) {
+      $vol = $vols[$l];
+      if ($vol.Size -gt 0) {
+        $partTotal += [uint64]$vol.Size;
+        $free += [uint64]$vol.SizeRemaining;
+        if ($vol.Size -ge $vol.SizeRemaining) { $used += [uint64]($vol.Size - $vol.SizeRemaining) }
       }
     }
   };
@@ -1341,27 +1971,225 @@ $res = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
     PartTotal = $partTotal
     System = $isSys
     DriveLetters = $letters
+    PerfReadBytes = $perfRead
+    PerfWriteBytes = $perfWrite
+    HasPerfIO = $hasPerf
+    Spanned = $isSpanned
   }
 });
-ConvertTo-Json -InputObject $res -Depth 4 -Compress`
+$mountMap = @{};
+foreach ($d in @([System.IO.DriveInfo]::GetDrives())) {
+  try {
+    if (-not $d.IsReady) { continue }
+    $dt = [int]$d.DriveType;
+    if ($dt -eq 5 -or $dt -eq 6 -or $dt -eq 1) { continue }
+    $l = ($d.Name -replace '[^A-Za-z]','').ToUpper();
+    if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+    if ($d.TotalSize -le 0) { continue }
+    $key = $l + ':';
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$d.VolumeLabel
+      FileSystem = [string]$d.DriveFormat
+      ProviderName = ''
+      DriveType = $dt
+      Total = [uint64]$d.TotalSize
+      Free = [uint64]$d.TotalFreeSpace
+    };
+  } catch {}
+};
+foreach ($ld in @(Get-CimInstance Win32_LogicalDisk)) {
+  $dt = [int]$ld.DriveType;
+  if ($dt -ne 2 -and $dt -ne 3 -and $dt -ne 4) { continue }
+  $l = ([string]$ld.DeviceID -replace '[^A-Za-z]','').ToUpper();
+  if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+  if (-not $ld.Size -or [uint64]$ld.Size -le 0) { continue }
+  $key = $l + ':';
+  if ($mountMap.ContainsKey($key)) {
+    if ($ld.ProviderName) { $mountMap[$key].ProviderName = [string]$ld.ProviderName }
+    if (-not $mountMap[$key].VolumeName -and $ld.VolumeName) { $mountMap[$key].VolumeName = [string]$ld.VolumeName }
+    if (-not $mountMap[$key].FileSystem -and $ld.FileSystem) { $mountMap[$key].FileSystem = [string]$ld.FileSystem }
+    if ($dt -eq 4) { $mountMap[$key].DriveType = 4 }
+  } else {
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$ld.VolumeName
+      FileSystem = [string]$ld.FileSystem
+      ProviderName = [string]$ld.ProviderName
+      DriveType = $dt
+      Total = [uint64]$ld.Size
+      Free = [uint64]$ld.FreeSpace
+    };
+  }
+};
+foreach ($md in @(Get-CimInstance Win32_MappedLogicalDisk)) {
+  $l = ([string]$md.DeviceID -replace '[^A-Za-z]','').ToUpper();
+  if (-not $l -or $physLetters.ContainsKey($l)) { continue }
+  if (-not $md.Size -or [uint64]$md.Size -le 0) { continue }
+  $key = $l + ':';
+  if ($mountMap.ContainsKey($key)) {
+    if ($md.ProviderName -and -not $mountMap[$key].ProviderName) { $mountMap[$key].ProviderName = [string]$md.ProviderName }
+  } else {
+    $mountMap[$key] = @{
+      Name = $key
+      VolumeName = [string]$md.VolumeName
+      FileSystem = [string]$md.FileSystem
+      ProviderName = [string]$md.ProviderName
+      DriveType = 4
+      Total = [uint64]$md.Size
+      Free = [uint64]$md.FreeSpace
+    };
+  }
+};
+foreach ($wv in @(Get-CimInstance Win32_Volume)) {
+  if ($wv.DriveLetter -or -not $wv.Name -or -not $wv.Capacity -or [uint64]$wv.Capacity -le 0) { continue }
+  $vName = ([string]$wv.Name).TrimEnd('\');
+  if ($vName -notmatch '^[A-Za-z]:\\.+') { continue }
+  $vFS = [string]$wv.FileSystem;
+  if ($vFS -notmatch '(?i)winfsp|dokan|fuse|rclone') { continue }
+  if (-not $mountMap.ContainsKey($vName)) {
+    $mountMap[$vName] = @{
+      Name = $vName
+      VolumeName = [string]$wv.Label
+      FileSystem = $vFS
+      ProviderName = ''
+      DriveType = 3
+      Total = [uint64]$wv.Capacity
+      Free = [uint64]$wv.FreeSpace
+    };
+  }
+};
+$cloudMarker = '(?i)winfsp|dokan|fuse|rclone|clouddrive|alist|openlist|raidrive|webdav|davfs|juicefs|pcloud|seadrive|mountain duck';
+$mounted = @($mountMap.Values | Where-Object {
+  $_.DriveType -eq 4 -or
+  (([string]$_.FileSystem + ' ' + [string]$_.VolumeName + ' ' + [string]$_.ProviderName) -match $cloudMarker)
+} | ForEach-Object { [PSCustomObject]$_ });
+[PSCustomObject]@{
+  PhysicalDisks = $res
+  MountedDrives = $mounted
+} | ConvertTo-Json -Depth 4 -Compress`
 
-func parseWindowsPhysicalDisksJSON(raw []byte) ([]windowsPhysicalDiskPayload, error) {
+func unmarshalWindowsPayloadSlice[T any](raw json.RawMessage) ([]T, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil, nil
 	}
 	if trimmed[0] == '[' {
-		var list []windowsPhysicalDiskPayload
+		var list []T
 		if err := json.Unmarshal(trimmed, &list); err != nil {
 			return nil, err
 		}
 		return list, nil
 	}
-	var single windowsPhysicalDiskPayload
+	var single T
 	if err := json.Unmarshal(trimmed, &single); err != nil {
 		return nil, err
 	}
-	return []windowsPhysicalDiskPayload{single}, nil
+	return []T{single}, nil
+}
+
+func parseWindowsDiskQueryJSON(raw []byte) (windowsDiskQueryPayload, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return windowsDiskQueryPayload{}, nil
+	}
+	if trimmed[0] == '[' {
+		phys, err := unmarshalWindowsPayloadSlice[windowsPhysicalDiskPayload](trimmed)
+		if err != nil {
+			return windowsDiskQueryPayload{}, err
+		}
+		return windowsDiskQueryPayload{PhysicalDisks: phys}, nil
+	}
+	var envelope struct {
+		PhysicalDisks json.RawMessage `json:"PhysicalDisks"`
+		MountedDrives json.RawMessage `json:"MountedDrives"`
+	}
+	if err := json.Unmarshal(trimmed, &envelope); err == nil && (len(bytes.TrimSpace(envelope.PhysicalDisks)) > 0 || len(bytes.TrimSpace(envelope.MountedDrives)) > 0) {
+		phys, err := unmarshalWindowsPayloadSlice[windowsPhysicalDiskPayload](envelope.PhysicalDisks)
+		if err != nil {
+			return windowsDiskQueryPayload{}, err
+		}
+		mounted, err := unmarshalWindowsPayloadSlice[windowsMountedDrivePayload](envelope.MountedDrives)
+		if err != nil {
+			return windowsDiskQueryPayload{}, err
+		}
+		return windowsDiskQueryPayload{
+			PhysicalDisks: phys,
+			MountedDrives: mounted,
+		}, nil
+	}
+	var single windowsPhysicalDiskPayload
+	if err := json.Unmarshal(trimmed, &single); err != nil {
+		return windowsDiskQueryPayload{}, err
+	}
+	return windowsDiskQueryPayload{PhysicalDisks: []windowsPhysicalDiskPayload{single}}, nil
+}
+
+func parseWindowsPhysicalDisksJSON(raw []byte) ([]windowsPhysicalDiskPayload, error) {
+	parsed, err := parseWindowsDiskQueryJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	return parsed.PhysicalDisks, nil
+}
+
+var windowsCloudDriveMarkerKeywords = []string{
+	"winfsp", "dokan", "fuse", "rclone", "clouddrive", "alist", "openlist",
+	"raidrive", "webdav", "davfs", "juicefs", "pcloud", "seadrive", "mountain duck",
+}
+
+func isWindowsMountedRemoteDrive(item windowsMountedDrivePayload) bool {
+	if item.DriveType == 4 {
+		return true
+	}
+	if item.DriveType != 2 && item.DriveType != 3 {
+		return false
+	}
+	combined := strings.ToLower(strings.Join([]string{item.FileSystem, item.VolumeName, item.ProviderName}, " "))
+	for _, kw := range windowsCloudDriveMarkerKeywords {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyWindowsMountedDrive(item windowsMountedDrivePayload) (diskType string, model string) {
+	combined := strings.ToLower(strings.Join([]string{item.FileSystem, item.VolumeName, item.ProviderName}, " "))
+	cloudKeywords := []string{
+		"winfsp", "dokan", "rclone", "clouddrive", "alist", "openlist", "raidrive",
+		"webdav", "davfs", "onedrive", "gdrive", "google", "dropbox", "s3", "oss",
+		"cos", "juicefs", "pcloud", "seadrive", "mountain duck", "pikpak", "aliyundrive",
+	}
+	isCloud := false
+	for _, kw := range cloudKeywords {
+		if strings.Contains(combined, kw) {
+			isCloud = true
+			break
+		}
+	}
+	if isCloud || item.DriveType != 4 {
+		diskType = "Cloud"
+	} else {
+		diskType = "Network"
+	}
+
+	var parts []string
+	if prov := sanitizeMountSourceLabel(item.ProviderName, ""); prov != "" {
+		parts = append(parts, prov)
+	}
+	if vol := cleanDiskText(item.VolumeName, 96); vol != "" {
+		if len(parts) == 0 || !strings.Contains(strings.ToLower(parts[0]), strings.ToLower(vol)) {
+			parts = append(parts, vol)
+		}
+	}
+	if fs := cleanDiskText(item.FileSystem, 32); fs != "" {
+		if len(parts) == 0 || !strings.Contains(strings.ToLower(strings.Join(parts, " ")), strings.ToLower(fs)) {
+			parts = append(parts, fs)
+		}
+	}
+	model = cleanDiskText(strings.Join(parts, " · "), 160)
+	return diskType, model
 }
 
 func resolveWindowsDiskType(busType, mediaType string) string {
@@ -1379,29 +2207,15 @@ func resolveWindowsDiskType(busType, mediaType string) string {
 	return ""
 }
 
-func collectWindowsDiskDevices(
+func buildWindowsDiskDevices(
 	ctx context.Context,
+	query windowsDiskQueryPayload,
 	diskCounters map[string]disk.IOCountersStat,
 	perDiskRates map[string][2]float64,
 	smartctlPath string,
 ) []DiskDevice {
-	shell := "powershell.exe"
-	if _, err := exec.LookPath(shell); err != nil {
-		if pwsh, pwshErr := exec.LookPath("pwsh"); pwshErr == nil {
-			shell = pwsh
-		}
-	}
-	raw, err := runCommandWithTimeout(ctx, windowsDiskCmdTimeout, shell, "-NoProfile", "-NonInteractive", "-Command", windowsDiskQueryScript)
-	if err != nil {
-		return nil
-	}
-	items, err := parseWindowsPhysicalDisksJSON(raw)
-	if err != nil || len(items) == 0 {
-		return nil
-	}
-
-	devices := make([]DiskDevice, 0, len(items))
-	for _, item := range items {
+	devices := make([]DiskDevice, 0, len(query.PhysicalDisks)+len(query.MountedDrives))
+	for _, item := range query.PhysicalDisks {
 		id := strings.TrimSpace(item.DeviceID)
 		if id == "" {
 			continue
@@ -1416,19 +2230,86 @@ func collectWindowsDiskDevices(
 		if smartctlPath != "" {
 			enrichDiskWithSmartctl(ctx, smartctlPath, "/dev/pd"+id, &dev)
 		}
-		finalizeDiskUsage(&dev, item.Used, item.Free, item.PartTotal)
+		if !item.Spanned {
+			finalizeDiskUsage(&dev, item.Used, item.Free, item.PartTotal)
+		}
+		if item.HasPerfIO {
+			if dev.ReadBytes == nil {
+				v := item.PerfReadBytes
+				dev.ReadBytes = &v
+			}
+			if dev.WriteBytes == nil {
+				v := item.PerfWriteBytes
+				dev.WriteBytes = &v
+			}
+		}
 
 		keys := []string{dev.Name}
-		for _, letter := range item.DriveLetters {
-			l := strings.ToUpper(strings.TrimSpace(letter))
-			if l != "" {
-				keys = append(keys, l+":")
+		if !item.Spanned {
+			for _, letter := range item.DriveLetters {
+				l := strings.ToUpper(strings.TrimSpace(letter))
+				if l != "" {
+					keys = append(keys, l+":")
+				}
 			}
 		}
 		applyDiskIOCountersFallback(&dev, keys, diskCounters, perDiskRates)
 		devices = append(devices, dev)
 	}
+
+	seenMounted := make(map[string]struct{}, len(query.MountedDrives))
+	for _, m := range query.MountedDrives {
+		name := cleanDiskText(m.Name, 64)
+		if name == "" || m.Total == 0 || !isWindowsMountedRemoteDrive(m) {
+			continue
+		}
+		key := strings.ToUpper(name)
+		if _, dup := seenMounted[key]; dup {
+			continue
+		}
+		seenMounted[key] = struct{}{}
+
+		free := m.Free
+		if free > m.Total {
+			free = m.Total
+		}
+		used := m.Total - free
+		diskType, model := classifyWindowsMountedDrive(m)
+		devices = append(devices, DiskDevice{
+			Name:        name,
+			Model:       model,
+			Type:        diskType,
+			System:      false,
+			Total:       m.Total,
+			Used:        used,
+			Free:        free,
+			UsedPercent: clampPercent(percentOf(used, m.Total)),
+		})
+	}
 	return devices
+}
+
+func collectWindowsDiskDevices(
+	ctx context.Context,
+	diskCounters map[string]disk.IOCountersStat,
+	perDiskRates map[string][2]float64,
+	smartctlPath string,
+) []DiskDevice {
+	shell := "powershell.exe"
+	if _, err := exec.LookPath(shell); err != nil {
+		if pwsh, pwshErr := exec.LookPath("pwsh"); pwshErr == nil {
+			shell = pwsh
+		}
+	}
+	raw, err := runCommandWithTimeout(ctx, windowsDiskCmdTimeout, shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsPowerShellUTF8Prefix+windowsDiskQueryScript)
+	if err != nil {
+		return nil
+	}
+	parsed, err := parseWindowsDiskQueryJSON(raw)
+	if err != nil || (len(parsed.PhysicalDisks) == 0 && len(parsed.MountedDrives) == 0) {
+		return nil
+	}
+	return buildWindowsDiskDevices(ctx, parsed, diskCounters, perDiskRates, smartctlPath)
 }
 
 // ---------- FreeBSD ----------
@@ -1590,7 +2471,7 @@ func collectFreeBSDDiskDevices(
 			}
 		}
 		if strings.EqualFold(part.Fstype, "zfs") && dev != "" {
-			pool := strings.SplitN(dev, "/", 2)[0]
+			pool := strings.SplitN(strings.TrimPrefix(dev, "zfs:"), "/", 2)[0]
 			if pool != "" {
 				if out, err := runCommandWithTimeout(ctx, freebsdDiskCmdTimeout, "zpool", "status", pool); err == nil {
 					seen := make(map[string]struct{})

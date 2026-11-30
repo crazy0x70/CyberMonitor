@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-const gracefulStopTimeout = 20 * time.Second
+const gracefulStopTimeout = 30 * time.Second
 
 type serverService struct {
 	cfg server.Config
@@ -33,27 +33,48 @@ func (s *serverService) Execute(args []string, r <-chan svc.ChangeRequest, statu
 		case req := <-r:
 			switch req.Cmd {
 			case svc.Stop, svc.Shutdown:
-				status <- svc.Status{State: svc.StopPending}
-				cancel()
-				select {
-				case err := <-done:
-					if err != nil && !errors.Is(err, context.Canceled) {
-						log.Printf("服务运行失败: %v", err)
-					}
-				case <-time.After(gracefulStopTimeout):
-					log.Printf("服务未在 %v 内退出，放弃等待", gracefulStopTimeout)
+				var checkPoint uint32 = 1
+				waitHintMs := uint32(gracefulStopTimeout / time.Millisecond)
+				status <- svc.Status{
+					State:      svc.StopPending,
+					CheckPoint: checkPoint,
+					WaitHint:   waitHintMs,
 				}
-				status <- svc.Status{State: svc.Stopped}
+				cancel()
+				deadline := time.NewTimer(gracefulStopTimeout)
+				ticker := time.NewTicker(time.Second)
+				waitDone := false
+				for !waitDone {
+					select {
+					case err := <-done:
+						if err != nil && !errors.Is(err, context.Canceled) {
+							log.Printf("服务运行失败: %v", err)
+						}
+						waitDone = true
+					case <-ticker.C:
+						checkPoint++
+						status <- svc.Status{
+							State:      svc.StopPending,
+							CheckPoint: checkPoint,
+							WaitHint:   waitHintMs,
+						}
+					case <-deadline.C:
+						log.Printf("服务未在 %v 内退出，放弃等待", gracefulStopTimeout)
+						waitDone = true
+					}
+				}
+				ticker.Stop()
+				deadline.Stop()
 				return false, 0
 			case svc.Interrogate:
 				status <- req.CurrentStatus
 			}
 		case err := <-done:
 			status <- svc.Status{State: svc.StopPending}
-			if err != nil && !errors.Is(err, context.Canceled) {
+			if err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 				log.Printf("服务运行失败: %v", err)
+				return true, 1
 			}
-			status <- svc.Status{State: svc.Stopped}
 			return false, 0
 		}
 	}

@@ -253,7 +253,7 @@ func readTrimmedFile(filePath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	trimmed := strings.TrimSpace(string(data))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
 	if trimmed == "" {
 		return "", fmt.Errorf("文件 %s 内容为空: %w", trimmedPath, os.ErrInvalid)
 	}

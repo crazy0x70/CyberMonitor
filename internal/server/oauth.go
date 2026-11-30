@@ -70,10 +70,11 @@ type adminOAuthStatePayload struct {
 }
 
 type adminOAuthIdentity struct {
-	Subject       string
-	Login         string
-	Email         string
-	EmailVerified bool
+	Subject        string
+	Login          string
+	Email          string
+	EmailVerified  bool
+	VerifiedEmails []string
 }
 
 type adminOAuthLoginProvider struct {
@@ -149,10 +150,12 @@ func redactAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
 func preserveAdminAuthSecrets(next, existing AdminAuthSettings) AdminAuthSettings {
 	next = normalizeAdminAuthSettings(next)
 	existing = normalizeAdminAuthSettings(existing)
-	if strings.TrimSpace(next.GitHub.ClientSecret) == "" {
+	if strings.TrimSpace(next.GitHub.ClientSecret) == "" && next.GitHub.ClientID == existing.GitHub.ClientID {
 		next.GitHub.ClientSecret = strings.TrimSpace(existing.GitHub.ClientSecret)
 	}
-	if strings.TrimSpace(next.OIDC.ClientSecret) == "" {
+	if strings.TrimSpace(next.OIDC.ClientSecret) == "" &&
+		next.OIDC.IssuerURL == existing.OIDC.IssuerURL &&
+		next.OIDC.ClientID == existing.OIDC.ClientID {
 		next.OIDC.ClientSecret = strings.TrimSpace(existing.OIDC.ClientSecret)
 	}
 	return next
@@ -490,18 +493,46 @@ func fetchGitHubOAuthIdentity(ctx context.Context, settings OAuth2ProviderSettin
 	if err := fetchOAuthJSON(client, "https://api.github.com/user/emails", &emails); err != nil {
 		log.Printf("管理员 GitHub 邮箱获取失败: %v", err)
 	} else {
+		var primaryEmail string
+		var primaryVerified bool
+		var firstVerified string
+		var firstAny string
+		seenVerified := make(map[string]struct{}, len(emails))
 		for _, item := range emails {
 			email := strings.ToLower(strings.TrimSpace(item.Email))
 			if email == "" {
 				continue
 			}
-			if item.Primary || identity.Email == "" {
-				identity.Email = email
-				identity.EmailVerified = item.Verified
-				if item.Primary {
-					break
+			if firstAny == "" {
+				firstAny = email
+			}
+			if item.Verified {
+				if _, exists := seenVerified[email]; !exists {
+					seenVerified[email] = struct{}{}
+					identity.VerifiedEmails = append(identity.VerifiedEmails, email)
+				}
+				if firstVerified == "" {
+					firstVerified = email
 				}
 			}
+			if item.Primary {
+				primaryEmail = email
+				primaryVerified = item.Verified
+			}
+		}
+		switch {
+		case primaryEmail != "" && primaryVerified:
+			identity.Email = primaryEmail
+			identity.EmailVerified = true
+		case firstVerified != "":
+			identity.Email = firstVerified
+			identity.EmailVerified = true
+		case primaryEmail != "":
+			identity.Email = primaryEmail
+			identity.EmailVerified = false
+		case identity.Email == "" && firstAny != "":
+			identity.Email = firstAny
+			identity.EmailVerified = false
 		}
 	}
 	return identity, nil
@@ -578,24 +609,58 @@ func matchAdminOAuthIdentity(providerID string, settings AdminAuthSettings, iden
 }
 
 func matchOAuthEmail(identity adminOAuthIdentity, allowedEmails, allowedDomains []string, requireVerified bool) error {
-	email := strings.ToLower(strings.TrimSpace(identity.Email))
-	if email == "" {
+	type emailCandidate struct {
+		email    string
+		verified bool
+	}
+	seen := make(map[string]int, len(identity.VerifiedEmails)+1)
+	candidates := make([]emailCandidate, 0, len(identity.VerifiedEmails)+1)
+	addCandidate := func(raw string, verified bool) {
+		email := strings.ToLower(strings.TrimSpace(raw))
+		if email == "" {
+			return
+		}
+		if idx, ok := seen[email]; ok {
+			if verified {
+				candidates[idx].verified = true
+			}
+			return
+		}
+		seen[email] = len(candidates)
+		candidates = append(candidates, emailCandidate{email: email, verified: verified})
+	}
+	addCandidate(identity.Email, identity.EmailVerified)
+	for _, verifiedEmail := range identity.VerifiedEmails {
+		addCandidate(verifiedEmail, true)
+	}
+	if len(candidates) == 0 {
 		return errors.New("email missing")
 	}
-	if requireVerified && !identity.EmailVerified {
-		return errors.New("email not verified")
-	}
-	if containsString(allowedEmails, email) {
-		return nil
-	}
-	if at := strings.LastIndex(email, "@"); at >= 0 {
-		domain := email[at+1:]
-		if containsString(allowedDomains, domain) {
-			if !identity.EmailVerified {
-				return errors.New("email not verified")
-			}
-			return nil
+
+	anyVerified := false
+	unverifiedMatch := false
+	for _, candidate := range candidates {
+		if candidate.verified {
+			anyVerified = true
 		}
+		if containsString(allowedEmails, candidate.email) {
+			if !requireVerified || candidate.verified {
+				return nil
+			}
+			unverifiedMatch = true
+		}
+		if at := strings.LastIndex(candidate.email, "@"); at >= 0 {
+			domain := candidate.email[at+1:]
+			if containsString(allowedDomains, domain) {
+				if candidate.verified {
+					return nil
+				}
+				unverifiedMatch = true
+			}
+		}
+	}
+	if (requireVerified && !anyVerified) || unverifiedMatch {
+		return errors.New("email not verified")
 	}
 	return errors.New("email not allowed")
 }
@@ -615,9 +680,9 @@ func adminOAuthRedirectURI(r *http.Request, trustedProxyHeaders bool) string {
 	if requestIsSecure(r, trustedProxyHeaders) {
 		scheme = "https"
 	}
-	host := "127.0.0.1"
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		host = strings.TrimSpace(r.Host)
+	host := requestExternalHost(r, trustedProxyHeaders)
+	if host == "" {
+		host = "127.0.0.1"
 	}
 	return fmt.Sprintf("%s://%s%s/api/v1/login/oauth/callback", scheme, host, forwardedPrefix(r, trustedProxyHeaders))
 }

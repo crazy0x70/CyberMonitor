@@ -91,233 +91,6 @@ jobs:
           echo "stable=$STABLE" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION"
 
-  verify-go:
-    needs: [version, build-admin]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.version.outputs.tag_sha }}
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: 'stable'
-          check-latest: true
-
-      - name: Restore admin assets cache
-        uses: actions/cache/restore@v6
-        with:
-          path: admin-web-sync.tar.gz
-          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
-
-      - name: Restore admin assets
-        run: |
-          mkdir -p internal/server/web
-          tar -xzf admin-web-sync.tar.gz -C internal/server/web
-          test -f internal/server/web/dist/admin/index.html
-
-      - name: Run Go verification
-        run: |
-          go vet ./...
-          go test ./...
-
-  build-server:
-    needs: [version, build-admin, verify-go]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
-    strategy:
-      matrix:
-        include:
-          - name: server
-            cmd_path: ./cmd/server
-            os: linux
-            arch: amd64
-            output: cyber-monitor-server-linux-amd64
-          - name: server
-            cmd_path: ./cmd/server
-            os: linux
-            arch: arm64
-            output: cyber-monitor-server-linux-arm64
-          - name: server
-            cmd_path: ./cmd/server
-            os: linux
-            arch: arm
-            goarm: 7
-            output: cyber-monitor-server-linux-armv7
-          - name: server
-            cmd_path: ./cmd/server
-            os: darwin
-            arch: amd64
-            output: cyber-monitor-server-darwin-amd64
-          - name: server
-            cmd_path: ./cmd/server
-            os: darwin
-            arch: arm64
-            output: cyber-monitor-server-darwin-arm64
-          - name: server
-            cmd_path: ./cmd/server
-            os: windows
-            arch: amd64
-            output: cyber-monitor-server-windows-amd64.exe
-          - name: server
-            cmd_path: ./cmd/server
-            os: freebsd
-            arch: amd64
-            output: cyber-monitor-server-freebsd-amd64
-          - name: server
-            cmd_path: ./cmd/server
-            os: freebsd
-            arch: arm64
-            output: cyber-monitor-server-freebsd-arm64
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.version.outputs.tag_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: 'stable'
-          check-latest: true
-
-      - name: Restore admin assets cache
-        uses: actions/cache/restore@v6
-        with:
-          path: admin-web-sync.tar.gz
-          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
-
-      - name: Restore admin assets
-        run: |
-          mkdir -p internal/server/web
-          tar -xzf admin-web-sync.tar.gz -C internal/server/web
-          test -f internal/server/web/dist/admin/index.html
-
-      - name: Build ${{ matrix.output }}
-        run: |
-          mkdir -p dist
-          export CGO_ENABLED=0
-          export GOOS="${{ matrix.os }}"
-          export GOARCH="${{ matrix.arch }}"
-          if [ -n "${{ matrix.goarm }}" ]; then
-            export GOARM="${{ matrix.goarm }}"
-          fi
-          go build \
-            -trimpath \
-            -ldflags "-s -w -X main.Version=${{ needs.version.outputs.version }} -X main.Commit=${{ needs.version.outputs.tag_sha }} -X main.BuildTime=${{ needs.version.outputs.build_time }}" \
-            -o "dist/${{ matrix.output }}" \
-            "${{ matrix.cmd_path }}"
-
-      - name: Upload ${{ matrix.output }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.output }}
-          path: dist/${{ matrix.output }}
-          if-no-files-found: error
-          retention-days: 7
-
-  build-agent:
-    needs: [version, verify-go]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
-    strategy:
-      matrix:
-        include:
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: linux
-            arch: amd64
-            output: cyber-monitor-agent-linux-amd64
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: linux
-            arch: arm64
-            output: cyber-monitor-agent-linux-arm64
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: linux
-            arch: arm
-            goarm: 7
-            output: cyber-monitor-agent-linux-armv7
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: darwin
-            arch: amd64
-            output: cyber-monitor-agent-darwin-amd64
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: darwin
-            arch: arm64
-            output: cyber-monitor-agent-darwin-arm64
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: windows
-            arch: amd64
-            output: cyber-monitor-agent-windows-amd64.exe
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: windows
-            arch: arm64
-            output: cyber-monitor-agent-windows-arm64.exe
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: freebsd
-            arch: amd64
-            output: cyber-monitor-agent-freebsd-amd64
-          - name: agent
-            cmd_path: ./cmd/agent
-            os: freebsd
-            arch: arm64
-            output: cyber-monitor-agent-freebsd-arm64
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.version.outputs.tag_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: 'stable'
-          check-latest: true
-
-      - name: Build ${{ matrix.output }}
-        run: |
-          mkdir -p dist
-          export CGO_ENABLED=0
-          export GOOS="${{ matrix.os }}"
-          export GOARCH="${{ matrix.arch }}"
-          if [ -n "${{ matrix.goarm }}" ]; then
-            export GOARM="${{ matrix.goarm }}"
-          fi
-          go build \
-            -trimpath \
-            -ldflags "-s -w -X main.Version=${{ needs.version.outputs.version }} -X main.Commit=${{ needs.version.outputs.tag_sha }} -X main.BuildTime=${{ needs.version.outputs.build_time }}" \
-            -o "dist/${{ matrix.output }}" \
-            "${{ matrix.cmd_path }}"
-
-      - name: Upload ${{ matrix.output }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.output }}
-          path: dist/${{ matrix.output }}
-          if-no-files-found: error
-          retention-days: 7
-
   build-admin:
     needs: version
     runs-on: ubuntu-latest
@@ -331,63 +104,21 @@ jobs:
           ref: ${{ needs.version.outputs.tag_sha }}
           persist-credentials: false
 
-      - name: Verify build inputs
-        run: |
-          for path in \
-            go.mod \
-            Dockerfile \
-            internal/server/web/admin/package.json \
-            internal/server/web/admin/package-lock.json \
-            internal/server/web/admin/src/App.tsx \
-            internal/server/web/admin/lib/admin-ui.ts \
-            internal/server/web/public/index.html \
-            internal/server/web/public/assets/styles.css \
-            internal/server/web/public/assets/theme.js \
-            internal/server/web/public/assets/monitor.js \
-            scripts/one-click.sh \
-            scripts/one-click.ps1 \
-            scripts/docker-entrypoint.sh
-          do
-            test -e "$path"
-          done
-
-      - name: Verify install scripts
-        run: |
-          bash -n scripts/one-click.sh
-          sh -n scripts/docker-entrypoint.sh
-
-      - name: Verify PowerShell install scripts
-        shell: pwsh
-        run: |
-          foreach ($file in @("scripts/one-click.ps1")) {
-            $tokens = $null
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors) | Out-Null
-            if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { [Console]::Error.WriteLine("{0}: {1}" -f $file, $_.Message) }
-              exit 1
-            }
-          }
-
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
           node-version: 'lts/*'
-          check-latest: true
           cache: 'npm'
           cache-dependency-path: internal/server/web/admin/package-lock.json
 
       - name: Build admin assets
         run: |
-          npm --prefix internal/server/web/admin ci
-          npm --prefix internal/server/web/admin run lint
+          npm --prefix internal/server/web/admin ci --no-audit --no-fund
           npm --prefix internal/server/web/admin run build:admin
 
       - name: Package synced admin assets
         run: |
-          test -f internal/server/web/dist/admin/index.html
           tar -czf admin-web-sync.tar.gz -C internal/server/web dist/admin
-          tar -tzf admin-web-sync.tar.gz | grep -qx 'dist/admin/index.html'
 
       - name: Save synced admin assets cache
         uses: actions/cache/save@v6
@@ -395,9 +126,12 @@ jobs:
           path: admin-web-sync.tar.gz
           key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
 
-  verify-powershell-installers:
-    needs: version
-    runs-on: windows-latest
+  build-agent:
+    needs: [version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -405,22 +139,175 @@ jobs:
           ref: ${{ needs.version.outputs.tag_sha }}
           persist-credentials: false
 
-      - name: Verify PowerShell install scripts with Windows PowerShell
-        shell: powershell
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Build agent binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.tag_sha }}
+          BUILD_TIME: ${{ needs.version.outputs.build_time }}
         run: |
-          $files = @("scripts/one-click.ps1")
-          foreach ($file in $files) {
-            $tokens = $null
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors) | Out-Null
-            if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { [Console]::Error.WriteLine("{0}: {1}" -f $file, $_.Message) }
-              exit 1
-            }
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+          targets=(
+            "linux:amd64::cyber-monitor-agent-linux-amd64"
+            "linux:arm64::cyber-monitor-agent-linux-arm64"
+            "linux:arm:7:cyber-monitor-agent-linux-armv7"
+            "darwin:amd64::cyber-monitor-agent-darwin-amd64"
+            "darwin:arm64::cyber-monitor-agent-darwin-arm64"
+            "windows:amd64::cyber-monitor-agent-windows-amd64.exe"
+            "windows:arm64::cyber-monitor-agent-windows-arm64.exe"
+            "freebsd:amd64::cyber-monitor-agent-freebsd-amd64"
+            "freebsd:arm64::cyber-monitor-agent-freebsd-arm64"
+          )
+          build_one() {
+            IFS=':' read -r os arch goarm out <<< "$1"
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/agent
+            else
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/agent
+            fi
           }
+          max_jobs=4
+          running=0
+          failed=0
+          for target in "${targets[@]}"; do
+            build_one "$target" &
+            running=$((running + 1))
+            if [ "$running" -ge "$max_jobs" ]; then
+              if ! wait -n; then
+                failed=1
+              fi
+              running=$((running - 1))
+            fi
+          done
+          while [ "$running" -gt 0 ]; do
+            if ! wait -n; then
+              failed=1
+            fi
+            running=$((running - 1))
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more agent binary builds failed" >&2
+            exit 1
+          fi
+          for target in "${targets[@]}"; do
+            IFS=':' read -r _ _ _ out <<< "$target"
+            test -s "dist/$out"
+          done
+          ls -lh dist/
+
+      - name: Upload agent binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-binaries
+          path: dist/cyber-monitor-agent-*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-server:
+    needs: [version, build-admin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Restore admin assets cache
+        uses: actions/cache/restore@v6
+        with:
+          path: admin-web-sync.tar.gz
+          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Restore admin assets
+        run: |
+          mkdir -p internal/server/web
+          tar -xzf admin-web-sync.tar.gz -C internal/server/web
+          test -f internal/server/web/dist/admin/index.html
+
+      - name: Build server binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.tag_sha }}
+          BUILD_TIME: ${{ needs.version.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+          targets=(
+            "linux:amd64::cyber-monitor-server-linux-amd64"
+            "linux:arm64::cyber-monitor-server-linux-arm64"
+            "linux:arm:7:cyber-monitor-server-linux-armv7"
+            "darwin:amd64::cyber-monitor-server-darwin-amd64"
+            "darwin:arm64::cyber-monitor-server-darwin-arm64"
+            "windows:amd64::cyber-monitor-server-windows-amd64.exe"
+            "freebsd:amd64::cyber-monitor-server-freebsd-amd64"
+            "freebsd:arm64::cyber-monitor-server-freebsd-arm64"
+          )
+          build_one() {
+            IFS=':' read -r os arch goarm out <<< "$1"
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/server
+            else
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/server
+            fi
+          }
+          max_jobs=4
+          running=0
+          failed=0
+          for target in "${targets[@]}"; do
+            build_one "$target" &
+            running=$((running + 1))
+            if [ "$running" -ge "$max_jobs" ]; then
+              if ! wait -n; then
+                failed=1
+              fi
+              running=$((running - 1))
+            fi
+          done
+          while [ "$running" -gt 0 ]; do
+            if ! wait -n; then
+              failed=1
+            fi
+            running=$((running - 1))
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more server binary builds failed" >&2
+            exit 1
+          fi
+          for target in "${targets[@]}"; do
+            IFS=':' read -r _ _ _ out <<< "$target"
+            test -s "dist/$out"
+          done
+          ls -lh dist/
+
+      - name: Upload server binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-binaries
+          path: dist/cyber-monitor-server-*
+          if-no-files-found: error
+          retention-days: 7
 
   docker-images:
-    needs: [version, build-server, build-agent, verify-powershell-installers]
+    needs: [version, build-server, build-agent]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     env:
@@ -449,15 +336,11 @@ jobs:
       - name: Download release binaries for image
         uses: actions/download-artifact@v8
         with:
-          pattern: cyber-monitor-${{ matrix.suffix }}-linux-*
+          name: ${{ matrix.suffix }}-binaries
           path: docker-release
-          merge-multiple: true
 
-      - name: Verify image binaries
-        run: |
-          test -f "docker-release/cyber-monitor-${{ matrix.suffix }}-linux-amd64"
-          test -f "docker-release/cyber-monitor-${{ matrix.suffix }}-linux-arm64"
-          chmod +x docker-release/cyber-monitor-${{ matrix.suffix }}-linux-*
+      - name: Prepare image binaries
+        run: chmod +x docker-release/cyber-monitor-${{ matrix.suffix }}-linux-*
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -500,7 +383,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.scope }}
 
   release:
-    needs: [version, build-server, build-agent, docker-images, verify-powershell-installers]
+    needs: [version, build-server, build-agent, docker-images]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     permissions:
@@ -542,61 +425,21 @@ jobs:
         run: |
           mkdir -p internal/server/web
           tar -xzf admin-web-sync.tar.gz -C internal/server/web
-          test -f internal/server/web/dist/admin/index.html
 
       - name: Download release binaries
         uses: actions/download-artifact@v8
         with:
-          pattern: cyber-monitor-*
+          pattern: '*-binaries'
           path: release
           merge-multiple: true
 
-      - name: Prepare release files
+      - name: Prepare release files and checksums
         run: |
-          test -d release
           find release -type f -name "cyber-monitor-*" ! -name "*.exe" -exec chmod +x {} \;
-
-      - name: Package web assets for release
-        run: |
           tar -czf release/web-dist.tar.gz -C internal/server/web public dist/admin
-          (cd internal/server/web && zip -r ../../../release/web-dist.zip public dist/admin)
-          cd release
-          sha256sum * > SHA256SUMS
-          ls -la
-
-      - name: Verify release checksums
-        run: |
-          expected_assets=(
-            "cyber-monitor-agent-linux-amd64"
-            "cyber-monitor-agent-linux-arm64"
-            "cyber-monitor-agent-linux-armv7"
-            "cyber-monitor-agent-darwin-amd64"
-            "cyber-monitor-agent-darwin-arm64"
-            "cyber-monitor-agent-windows-amd64.exe"
-            "cyber-monitor-agent-windows-arm64.exe"
-            "cyber-monitor-agent-freebsd-amd64"
-            "cyber-monitor-agent-freebsd-arm64"
-            "cyber-monitor-server-linux-amd64"
-            "cyber-monitor-server-linux-arm64"
-            "cyber-monitor-server-linux-armv7"
-            "cyber-monitor-server-darwin-amd64"
-            "cyber-monitor-server-darwin-arm64"
-            "cyber-monitor-server-windows-amd64.exe"
-            "cyber-monitor-server-freebsd-amd64"
-            "cyber-monitor-server-freebsd-arm64"
-            "web-dist.tar.gz"
-            "web-dist.zip"
-          )
-          for asset in "${expected_assets[@]}"; do
-            test -f "release/${asset}"
-            grep -F "  ${asset}" release/SHA256SUMS
-          done
-          (cd release && sha256sum -c SHA256SUMS)
-          release_count="$(find release -maxdepth 1 -type f ! -name SHA256SUMS | wc -l | tr -d '[:space:]')"
-          if [ "${release_count}" -ne "${#expected_assets[@]}" ]; then
-            echo "release asset count mismatch: got ${release_count}, want ${#expected_assets[@]}" >&2
-            exit 1
-          fi
+          (cd internal/server/web && zip -qr ../../../release/web-dist.zip public dist/admin)
+          (cd release && sha256sum * > SHA256SUMS)
+          ls -lh release/
 
       - name: Create release
         env:

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"cyber_monitor/internal/metrics"
 )
@@ -75,7 +76,9 @@ const (
 	defaultExpiryLeadDay2 = 3
 	defaultExpiryLeadDay3 = 1
 
-	alertRuleIDPrefix = "r_"
+	alertRuleIDPrefix       = "r_"
+	maxAlertRuleIDLen       = 64
+	maxThresholdDurationSec = 86400
 )
 
 // alertMetricMeta 描述单个指标的展示单位与归类。
@@ -277,6 +280,15 @@ func normalizeAlertRule(rule AlertRule, offlineSec int64) (AlertRule, error) {
 			return AlertRule{}, err
 		}
 		rule.ID = alertRuleIDPrefix + id
+	} else {
+		if len(rule.ID) > maxAlertRuleIDLen {
+			return AlertRule{}, fmt.Errorf("告警规则 ID 长度不能超过 %d 字节", maxAlertRuleIDLen)
+		}
+		for _, r := range rule.ID {
+			if r == '|' || unicode.IsSpace(r) || unicode.IsControl(r) {
+				return AlertRule{}, errors.New("告警规则 ID 不能包含 '|'、空白或控制字符")
+			}
+		}
 	}
 	rule.Name = strings.TrimSpace(rule.Name)
 	rule.Metric = strings.TrimSpace(rule.Metric)
@@ -299,7 +311,11 @@ func normalizeAlertRule(rule AlertRule, offlineSec int64) (AlertRule, error) {
 	if rule.DurationSec < 0 {
 		rule.DurationSec = 0
 	}
-	if rule.DurationSec > maxDurationSettingSec {
+	if alertRuleMetricTable[rule.Metric].threshold {
+		if rule.DurationSec > maxThresholdDurationSec {
+			rule.DurationSec = maxThresholdDurationSec
+		}
+	} else if rule.DurationSec > maxDurationSettingSec {
 		rule.DurationSec = maxDurationSettingSec
 	}
 	if rule.Ratio <= 0 {
@@ -561,27 +577,39 @@ func alertValueViolated(rule AlertRule, value float64) bool {
 
 // ===== 样本环与窗口判定 =====
 
+// ruleSample 使用游程压缩（RLE）记录连续相同 violated 状态的区间：
+// [startAt, nextSpan.startAt) 视为同一状态，endAt 记录该段内最新采样时间（供空档判定）。
 type ruleSample struct {
-	at       time.Time
+	startAt  time.Time
+	endAt    time.Time
 	violated bool
 }
 
-// appendRuleSample 追加样本并按 duration_sec + 10s 修剪。
+// appendRuleSample 追加样本（连续相同 violated 合并到尾段）并按 duration_sec + 10s 修剪。
 func appendRuleSample(samples []ruleSample, at time.Time, violated bool, durationSec int64) []ruleSample {
-	samples = append(samples, ruleSample{at: at, violated: violated})
+	if n := len(samples); n > 0 && samples[n-1].violated == violated {
+		if at.After(samples[n-1].endAt) {
+			samples[n-1].endAt = at
+		}
+	} else {
+		samples = append(samples, ruleSample{startAt: at, endAt: at, violated: violated})
+	}
 	retention := time.Duration(durationSec)*time.Second + alertSampleRetentionPad
 	cutoff := at.Add(-retention)
-	// 保留一个早于 cutoff 的样本作为窗口 carry-in（评估时按窗口起点裁剪）。
+	// 仅保留对 [cutoff, at] 有影响的区间：若下一段起点已早于 cutoff，则当前段完全落出窗口。
 	keep := 0
-	for keep < len(samples) && samples[keep].at.Before(cutoff) {
+	for keep+1 < len(samples) && samples[keep+1].startAt.Before(cutoff) {
 		keep++
 	}
 	if keep > 0 {
-		if keep < len(samples) {
-			keep-- // 保留最后一个越界样本
-		}
-		if keep > 0 {
-			samples = samples[keep:]
+		remaining := len(samples) - keep
+		if cap(samples) > 256 && remaining*4 <= cap(samples) {
+			compacted := make([]ruleSample, remaining)
+			copy(compacted, samples[keep:])
+			samples = compacted
+		} else {
+			copy(samples, samples[keep:])
+			samples = samples[:remaining]
 		}
 	}
 	return samples
@@ -656,18 +684,18 @@ func evaluateSampleWindow(samples []ruleSample, now time.Time, durationSec int64
 	windowStart := now.Add(-window)
 	// 窗口未就绪：最早样本必须已覆盖到窗口起点（含），否则窗口内有一段没有样本，
 	// 结论不可信——调用方据此保持原状态，不做任何状态转换。
-	if samples[0].at.After(windowStart) {
+	if samples[0].startAt.After(windowStart) {
 		return ruleSampleWindow{window: window}
 	}
 	var violatedTime time.Duration
 	for i, sample := range samples {
-		segmentStart := sample.at
+		segmentStart := sample.startAt
 		if segmentStart.Before(windowStart) {
 			segmentStart = windowStart
 		}
 		segmentEnd := now
-		if i+1 < len(samples) && samples[i+1].at.Before(now) {
-			segmentEnd = samples[i+1].at
+		if i+1 < len(samples) && samples[i+1].startAt.Before(now) {
+			segmentEnd = samples[i+1].startAt
 		}
 		if segmentEnd.After(segmentStart) && sample.violated {
 			violatedTime += segmentEnd.Sub(segmentStart)
@@ -916,9 +944,8 @@ func ruleChannelsFor(rule AlertRule, enabled []NotifyChannel) []NotifyChannel {
 // ruleRetryDueLocked 检查某条规则是否存在已到期的失败补发（事件类规则在非扫描
 // tick 也能补发未送达的提醒）。
 func (s *Store) ruleRetryDueLocked(ruleID string, now time.Time) bool {
-	suffix := "|" + ruleID
 	for key, state := range s.alertStates {
-		if !strings.HasSuffix(key, suffix) {
+		if _, rID, ok := parseRuleStateKey(key); !ok || rID != ruleID {
 			continue
 		}
 		if !state.NextRetryAt.IsZero() && !now.Before(state.NextRetryAt) {
@@ -983,7 +1010,7 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 			// duration_sec<=0 为单次采样判定，不受空档影响。
 			if rule.DurationSec > 0 {
 				if samples := s.ruleSamples[key]; len(samples) > 0 {
-					if now.Sub(samples[len(samples)-1].at) > time.Duration(rule.DurationSec)*time.Second {
+					if now.Sub(samples[len(samples)-1].endAt) > time.Duration(rule.DurationSec)*time.Second {
 						delete(s.ruleSamples, key)
 					}
 				}
@@ -1215,38 +1242,48 @@ func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]Rule
 				changed = true
 			}
 		}
+		matchedAny := false
 		hit := 0
 		for _, day := range leadDays {
-			if day == daysLeft {
-				hit = day
-				break
+			if daysLeft <= day {
+				matchedAny = true
+				if !slices.Contains(state.SentLeadDays, day) && (hit == 0 || day < hit) {
+					hit = day
+				}
 			}
 		}
 		expireDate := time.Unix(profile.ExpireAt, 0).Local().Format("2006-01-02")
 		display := resolveAlertDisplay(profile, node.Stats, nodeID)
 		if hit > 0 {
-			if !slices.Contains(state.SentLeadDays, hit) {
-				// 新 lead day 是一条新提醒：生成新 EventID 并重置回执。
-				leadDayID := newRuleEventID(now)
-				events = append(events, RuleAlertEvent{
-					RuleID: rule.ID, NodeID: nodeID, Display: display,
-					Value: float64(daysLeft), Days: daysLeft, ExpireDate: expireDate,
-					EventID: leadDayID,
-				})
-				state.SentLeadDays = append(state.SentLeadDays, hit)
-				state.State = ruleStateFiring
-				if state.FiringSince.IsZero() {
-					state.FiringSince = now
+			// 新 lead day 是一条新提醒：生成新 EventID 并重置回执；同时将所有 >= hit 的阈值
+			// 一并记入 SentLeadDays，防止跳天场景重复触发更高天数的提醒。
+			leadDayID := newRuleEventID(now)
+			events = append(events, RuleAlertEvent{
+				RuleID: rule.ID, NodeID: nodeID, Display: display,
+				Value: float64(daysLeft), Days: daysLeft, ExpireDate: expireDate,
+				EventID: leadDayID,
+			})
+			for _, day := range leadDays {
+				if day >= hit && !slices.Contains(state.SentLeadDays, day) {
+					state.SentLeadDays = append(state.SentLeadDays, day)
 				}
-				state.LastNotifiedAt = now
-				state.EventID = leadDayID
-				// 新 lead day 是一条新提醒：回执从头开始，不继承上一个提醒的送达记录。
-				state.Delivered = nil
-				state.RetryCount = 0
-				state.NextRetryAt = time.Time{}
-				s.alertStates[key] = state
-				changed = true
-			} else if ruleNotifyRetryDue(state, now) {
+			}
+			state.State = ruleStateFiring
+			if state.FiringSince.IsZero() {
+				state.FiringSince = now
+			}
+			state.LastNotifiedAt = now
+			state.EventID = leadDayID
+			// 新 lead day 是一条新提醒：回执从头开始，不继承上一个提醒的送达记录。
+			state.Delivered = nil
+			state.RetryCount = 0
+			state.NextRetryAt = time.Time{}
+			s.alertStates[key] = state
+			changed = true
+			continue
+		}
+		if matchedAny {
+			if ruleNotifyRetryDue(state, now) {
 				// 已提醒但未送达全部渠道：补发。
 				events = append(events, RuleAlertEvent{
 					RuleID: rule.ID, NodeID: nodeID, Display: display,
@@ -1395,7 +1432,7 @@ func trafficUsedBytes(profile *NodeProfile) uint64 {
 	case "max":
 		return max(counter.AccSent, counter.AccRecv)
 	default: // sum
-		return counter.AccSent + counter.AccRecv
+		return addUint64Saturating(counter.AccSent, counter.AccRecv)
 	}
 }
 
@@ -1409,19 +1446,22 @@ func normalizeTrafficLimitType(raw string) string {
 }
 
 func normalizeTrafficResetDay(day int) int {
-	if day < 1 || day > 28 {
+	if day < 1 || day > 31 {
 		return 1
 	}
 	return day
+}
+
+func daysInMonth(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
 // clearNodeRuleStatesLocked 清理单节点的全部规则评估状态与样本环（禁用告警或删除节点时调用，
 // 防止残留 FIRING 状态永久污染首页告警计数）。
 func (s *Store) clearNodeRuleStatesLocked(nodeID string) {
 	deleteRuleAlertStatesForNode(s.alertStates, nodeID)
-	prefix := nodeID + "|"
 	for key := range s.ruleSamples {
-		if strings.HasPrefix(key, prefix) {
+		if nID, _, ok := parseRuleStateKey(key); ok && nID == nodeID {
 			delete(s.ruleSamples, key)
 		}
 	}
@@ -1435,9 +1475,8 @@ func (s *Store) clearRuleSamplesLocked() {
 
 // deleteRuleAlertStatesForNode 删除某节点的全部规则评估状态（pending deletes 快照用）。
 func deleteRuleAlertStatesForNode(states map[string]RuleAlertState, nodeID string) {
-	prefix := nodeID + "|"
 	for key := range states {
-		if strings.HasPrefix(key, prefix) {
+		if nID, _, ok := parseRuleStateKey(key); ok && nID == nodeID {
 			delete(states, key)
 		}
 	}
@@ -1475,7 +1514,7 @@ func (s *Store) resetTrafficStepStatesLocked(nodeID string) {
 // 立即落盘——普通累加交给 shouldPersistLocked 节流（B-02）。
 // B-01：静态信息上报（StaticInfo=true）同样携带完整的 Network.BytesSent/BytesRecv
 // （见 metrics.Collect），不再用它阻断计数。
-func (s *Store) applyTrafficCounterLocked(nodeID string, profile *NodeProfile, stats metrics.NodeStats, now time.Time) (changed, cycleReset bool) {
+func (s *Store) applyTrafficCounterLocked(nodeID string, profile *NodeProfile, stats metrics.NodeStats, prevUptimeSec uint64, now time.Time) (changed, cycleReset bool) {
 	if profile == nil {
 		return false, false
 	}
@@ -1510,24 +1549,27 @@ func (s *Store) applyTrafficCounterLocked(nodeID string, profile *NodeProfile, s
 		cycleReset = true
 		s.resetTrafficStepStatesLocked(nodeID)
 	}
+	// 仅在宿主机重启（或无历史 uptime 参照）时将回绕后的新值当增量；
+	// 宿主机未重启而聚合流量下降（例如副网卡卸载/重置）时仅重设基线，避免把主网卡历史流量误计入月度配额。
+	rebooted := prevUptimeSec == 0 || (stats.UptimeSec > 0 && stats.UptimeSec < prevUptimeSec)
 	incSent := uint64(0)
 	if sent >= counter.LastSent {
 		incSent = sent - counter.LastSent
-	} else {
-		incSent = sent // 回绕：新值本身当增量
+	} else if rebooted {
+		incSent = sent
 	}
 	incRecv := uint64(0)
 	if recv >= counter.LastRecv {
 		incRecv = recv - counter.LastRecv
-	} else {
+	} else if rebooted {
 		incRecv = recv
 	}
 	if incSent > 0 || incRecv > 0 || sent != counter.LastSent || recv != counter.LastRecv {
 		if incSent > 0 {
-			counter.AccSent += incSent
+			counter.AccSent = addUint64Saturating(counter.AccSent, incSent)
 		}
 		if incRecv > 0 {
-			counter.AccRecv += incRecv
+			counter.AccRecv = addUint64Saturating(counter.AccRecv, incRecv)
 		}
 		counter.LastSent = sent
 		counter.LastRecv = recv
@@ -1536,13 +1578,17 @@ func (s *Store) applyTrafficCounterLocked(nodeID string, profile *NodeProfile, s
 	return changed, cycleReset
 }
 
-// trafficCycleStartFor 返回 t 所处流量周期的起点（本地时区每月 resetDay 日 00:00）。
+// trafficCycleStartFor 返回 t 所处流量周期的起点（本地时区每月 resetDay 日 00:00，
+// 超过当月天数时钳位到当月最后一天）。
 func trafficCycleStartFor(t time.Time, resetDay int) time.Time {
 	resetDay = normalizeTrafficResetDay(resetDay)
 	local := t.Local()
-	candidate := time.Date(local.Year(), local.Month(), resetDay, 0, 0, 0, 0, local.Location())
+	day := min(resetDay, daysInMonth(local.Year(), local.Month()))
+	candidate := time.Date(local.Year(), local.Month(), day, 0, 0, 0, 0, local.Location())
 	if candidate.After(local) {
-		candidate = time.Date(local.Year(), local.Month()-1, resetDay, 0, 0, 0, 0, local.Location())
+		prevMonthFirst := time.Date(local.Year(), local.Month()-1, 1, 0, 0, 0, 0, local.Location())
+		prevDay := min(resetDay, daysInMonth(prevMonthFirst.Year(), prevMonthFirst.Month()))
+		candidate = time.Date(prevMonthFirst.Year(), prevMonthFirst.Month(), prevDay, 0, 0, 0, 0, local.Location())
 	}
 	return candidate
 }
@@ -1607,6 +1653,7 @@ func countFreshRuleEvents(events []RuleAlertEvent) int {
 //   - 有渠道时无论全部成功还是部分失败都写回执：全部成功同样要落盘完成态（取消
 //     重试、保留/删除状态），不能只在失败时记录导致完成态丢失。
 func deliverRuleBatches(store *Store, batches []RuleNoticeBatch) {
+	needsPersist := false
 	for _, batch := range batches {
 		if len(batch.Channels) == 0 {
 			// 规则引用的渠道全部被删除/停用时，事件会被状态机消费却一条都发不出去，
@@ -1615,11 +1662,18 @@ func deliverRuleBatches(store *Store, batches []RuleNoticeBatch) {
 			if fresh := countFreshRuleEvents(batch.Events); fresh > 0 {
 				log.Printf("告警未发送：规则「%s」没有可用的通知渠道（%d 条事件）", ruleDisplayName(batch.Rule), fresh)
 			}
-			store.RecordRuleDelivery(batch, nil)
+			if store.recordRuleDelivery(batch, nil) {
+				needsPersist = true
+			}
 			continue
 		}
 		results := dispatchRuleBatchNotice(batch)
-		store.RecordRuleDelivery(batch, results)
+		if store.recordRuleDelivery(batch, results) {
+			needsPersist = true
+		}
+	}
+	if needsPersist {
+		store.persistLogged()
 	}
 }
 
@@ -1641,6 +1695,12 @@ func owedRuleAlertEvents(events []RuleAlertEvent, channelID string) []RuleAlertE
 // 新事件（新台阶/新 lead day/再次 FIRING/恢复），迟到的旧事件回执一律忽略。旧
 // state 与旧事件都为空字符串时仍按原语义生效（向后兼容）。
 func (s *Store) RecordRuleDelivery(batch RuleNoticeBatch, results map[string]bool) {
+	if s.recordRuleDelivery(batch, results) {
+		s.persistLogged()
+	}
+}
+
+func (s *Store) recordRuleDelivery(batch RuleNoticeBatch, results map[string]bool) bool {
 	needsPersist := false
 	s.mu.Lock()
 	now := time.Now()
@@ -1692,9 +1752,7 @@ func (s *Store) RecordRuleDelivery(batch RuleNoticeBatch, results map[string]boo
 		needsPersist = true
 	}
 	s.mu.Unlock()
-	if needsPersist {
-		s.persistLogged()
-	}
+	return needsPersist
 }
 
 // logRuleNoticeEvents 输出评估事件日志（不含敏感信息）。只有首次产生的事件
@@ -1895,18 +1953,29 @@ func formatTrafficPercent(pct float64) string {
 	return strconv.FormatFloat(pct, 'f', 1, 64) + "%"
 }
 
-// formatTrafficBytes 输出 850 GB / 1 TB 这类人类可读流量。
+// formatTrafficBytes 输出 850 GB / 1.2 TB / 2.5 PB 这类人类可读流量。
 func formatTrafficBytes(value uint64) string {
-	const tb = 1000 * 1000 * 1000 * 1000
-	const gb = 1000 * 1000 * 1000
-	const mb = 1000 * 1000
+	const (
+		kb = 1000
+		mb = 1000 * kb
+		gb = 1000 * mb
+		tb = 1000 * gb
+		pb = 1000 * tb
+		eb = 1000 * pb
+	)
 	switch {
+	case value >= eb:
+		return strconv.FormatFloat(float64(value)/eb, 'f', 1, 64) + " EB"
+	case value >= pb:
+		return strconv.FormatFloat(float64(value)/pb, 'f', 1, 64) + " PB"
 	case value >= tb:
 		return strconv.FormatFloat(float64(value)/tb, 'f', 1, 64) + " TB"
 	case value >= gb:
 		return strconv.FormatFloat(float64(value)/gb, 'f', 0, 64) + " GB"
 	case value >= mb:
 		return strconv.FormatFloat(float64(value)/mb, 'f', 0, 64) + " MB"
+	case value >= kb:
+		return strconv.FormatFloat(float64(value)/kb, 'f', 0, 64) + " KB"
 	default:
 		return strconv.FormatUint(value, 10) + " B"
 	}
@@ -1974,10 +2043,12 @@ func (s *Store) PreviewAlertRule(rule AlertRule, now time.Time) ([]AlertRulePrev
 				daysLeft := alertCalendarDaysUntil(now, profile.ExpireAt)
 				item.Value = float64(daysLeft)
 				item.State = rulePreviewPass
-				for _, day := range alertRuleLeadDays(normalized) {
-					if day == daysLeft {
-						item.State = rulePreviewFail
-						break
+				if daysLeft >= 0 {
+					for _, day := range alertRuleLeadDays(normalized) {
+						if daysLeft <= day {
+							item.State = rulePreviewFail
+							break
+						}
 					}
 				}
 			}
@@ -2028,7 +2099,7 @@ func (t *tickRunner) expiryScanDue(now time.Time) bool {
 		return false
 	}
 	nine := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location())
-	return now.After(nine)
+	return !now.Before(nine)
 }
 
 // trafficEvalDue：每分钟一次。

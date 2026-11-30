@@ -134,29 +134,29 @@ type NetworkTestResult struct {
 }
 
 type NodeStats struct {
-	NodeID              string              `json:"node_id"`
-	NodeName            string              `json:"node_name"`
-	NodeAlias           string              `json:"node_alias,omitempty"`
-	NodeGroup           string              `json:"node_group,omitempty"`
-	Hostname            string              `json:"hostname"`
-	PublicIPv4          string              `json:"public_ipv4,omitempty"`
-	PublicIPv6          string              `json:"public_ipv6,omitempty"`
-	OS                  string              `json:"os,omitempty"`
-	Arch                string              `json:"arch,omitempty"`
-	Virtualization      string              `json:"virtualization,omitempty"`
-	StaticInfo          bool                `json:"static_info,omitempty"`
-	StaticUpdatedAt     int64               `json:"static_updated_at,omitempty"`
-	DeployMode          string              `json:"deploy_mode,omitempty"`
-	DockerManagedUpdate bool                `json:"docker_managed_update,omitempty"`
-	AgentVersion        string              `json:"agent_version,omitempty"`
-	AgentUpdateDisabled bool                `json:"agent_update_disabled,omitempty"`
-	AgentUpdateInsecure bool                `json:"agent_update_insecure,omitempty"`
-	AgentRemoteUpdate   bool                `json:"agent_remote_update,omitempty"`
-	UptimeSec           uint64              `json:"uptime_sec"`
-	Timestamp           int64               `json:"timestamp"`
-	NetSpeedMbps        float64             `json:"net_speed_mbps,omitempty"`
-	CPU                 CPUInfo             `json:"cpu"`
-	Memory              MemInfo             `json:"memory"`
+	NodeID               string              `json:"node_id"`
+	NodeName             string              `json:"node_name"`
+	NodeAlias            string              `json:"node_alias,omitempty"`
+	NodeGroup            string              `json:"node_group,omitempty"`
+	Hostname             string              `json:"hostname"`
+	PublicIPv4           string              `json:"public_ipv4,omitempty"`
+	PublicIPv6           string              `json:"public_ipv6,omitempty"`
+	OS                   string              `json:"os,omitempty"`
+	Arch                 string              `json:"arch,omitempty"`
+	Virtualization       string              `json:"virtualization,omitempty"`
+	StaticInfo           bool                `json:"static_info,omitempty"`
+	StaticUpdatedAt      int64               `json:"static_updated_at,omitempty"`
+	DeployMode           string              `json:"deploy_mode,omitempty"`
+	DockerManagedUpdate  bool                `json:"docker_managed_update,omitempty"`
+	AgentVersion         string              `json:"agent_version,omitempty"`
+	AgentUpdateDisabled  bool                `json:"agent_update_disabled,omitempty"`
+	AgentUpdateInsecure  bool                `json:"agent_update_insecure,omitempty"`
+	AgentRemoteUpdate    bool                `json:"agent_remote_update,omitempty"`
+	UptimeSec            uint64              `json:"uptime_sec"`
+	Timestamp            int64               `json:"timestamp"`
+	NetSpeedMbps         float64             `json:"net_speed_mbps,omitempty"`
+	CPU                  CPUInfo             `json:"cpu"`
+	Memory               MemInfo             `json:"memory"`
 	Disk                 []DiskPartition     `json:"disk"`
 	DiskType             string              `json:"disk_type,omitempty"`
 	DiskIO               DiskIO              `json:"disk_io"`
@@ -164,13 +164,13 @@ type NodeStats struct {
 	DiskDetailsCollected bool                `json:"disk_details_collected,omitempty"`
 	DiskDetailsUpdatedAt int64               `json:"disk_details_updated_at,omitempty"`
 	Network              NetworkIO           `json:"network"`
-	GPU                 []GPUInfo           `json:"gpu,omitempty"`
-	GPUCollected        bool                `json:"gpu_collected,omitempty"`
-	ProcessCount        int                 `json:"process_count,omitempty"`
-	TCPConns            int                 `json:"tcp_conns,omitempty"`
-	UDPConns            int                 `json:"udp_conns,omitempty"`
-	NetworkTestsChanged bool                `json:"network_tests_changed,omitempty"`
-	NetworkTests        []NetworkTestResult `json:"network_tests,omitempty"`
+	GPU                  []GPUInfo           `json:"gpu,omitempty"`
+	GPUCollected         bool                `json:"gpu_collected,omitempty"`
+	ProcessCount         int                 `json:"process_count,omitempty"`
+	TCPConns             int                 `json:"tcp_conns,omitempty"`
+	UDPConns             int                 `json:"udp_conns,omitempty"`
+	NetworkTestsChanged  bool                `json:"network_tests_changed,omitempty"`
+	NetworkTests         []NetworkTestResult `json:"network_tests,omitempty"`
 }
 
 type publicIPFamily string
@@ -189,6 +189,7 @@ const (
 	hostProcsRefreshInterval     = 30 * time.Second
 	hostMountsRefreshInterval    = 10 * time.Second
 	partitionsRefreshInterval    = 10 * time.Second
+	remoteDiskRefreshInterval    = 30 * time.Second
 
 	publicIPv4Family publicIPFamily = "ipv4"
 	publicIPv6Family publicIPFamily = "ipv6"
@@ -199,14 +200,14 @@ var defaultPublicIPv4Endpoints = []string{
 	"https://api64.ipify.org",
 	"https://api.ipify.org",
 	"https://icanhazip.com",
-	"https://ipinfo.io",
+	"https://ipinfo.io/ip",
 }
 
 var defaultPublicIPv6Endpoints = []string{
 	"https://api-ipv6.ip.sb/ip",
 	"https://api64.ipify.org",
 	"https://icanhazip.com",
-	"https://6.ipinfo.io",
+	"https://6.ipinfo.io/ip",
 }
 
 type publicIPLookupFunc func(context.Context, publicIPFamily) (string, error)
@@ -246,12 +247,15 @@ type Collector struct {
 	hostHostnameAt       time.Time
 	hostMounts           []hostMount
 	hostMountsAt         time.Time
+	gpuMu                sync.Mutex
 	nvidiaSMIPath        string
 	nvidiaSMIPathAt      time.Time
 	gpuSample            []GPUInfo
 	gpuSampleStatic      bool
 	gpuSampleAt          time.Time
 	gpuSampleOK          bool
+	gpuRefreshing        bool
+	gpuPendingStatic     bool
 	winGPUAdapters       []windowsGPUStaticAdapter
 	winGPUAdaptersAt     time.Time
 	winGPUChecked        bool
@@ -265,8 +269,12 @@ type Collector struct {
 	sourceWarningsShown  map[string]struct{}
 	sourceWarningsMu     sync.Mutex
 
-	partitionsCache    []disk.PartitionStat
-	partitionsCachedAt time.Time
+	partitionsCache      []disk.PartitionStat
+	partitionsCachedAt   time.Time
+	remoteDiskMu         sync.RWMutex
+	remoteDiskCache      []DiskPartition
+	remoteDiskAt         time.Time
+	remoteDiskRefreshing bool
 
 	publicIPs               publicIPInfo
 	publicIPRefreshInterval time.Duration
@@ -353,9 +361,9 @@ func (c *Collector) Collect() NodeStats {
 	diskRead, diskWrite := sumDiskIOBytesWithCache(diskCounters, c.hostRoot, c.blockPartitionAttr, c.readBlockDeviceSlaves)
 	c.recordPerDiskIORates(now, diskCounters)
 
-	netFilter := c.resolveNetFilterAt(now)
-	netCounters, err := gnet.IOCounters(true)
+	netCounters, err := c.readNetIOCounters()
 	c.warnOnce("net.IOCounters", err)
+	netFilter := c.resolveNetFilterAt(now, netCounters)
 	var netStat gnet.IOCountersStat
 	if err != nil && c.prevNet != nil {
 		// 网卡计数器瞬时读取失败时沿用上次累计值，避免上报 0/0 触发服务端流量回绕误算。
@@ -529,8 +537,12 @@ func (c *Collector) ForceStaticRefresh() {
 	}
 	c.staticInfoMu.Lock()
 	c.staticInfoInitialized = false
-	c.gpuSampleStatic = false
 	c.staticInfoMu.Unlock()
+
+	c.gpuMu.Lock()
+	c.gpuSampleStatic = false
+	c.gpuPendingStatic = true
+	c.gpuMu.Unlock()
 }
 
 func (c *Collector) snapshotStaticInfo() (collectorStaticInfo, time.Time) {
@@ -634,15 +646,25 @@ func (c *Collector) warnOnce(source string, err error) {
 	log.Printf("指标源 %s 采集失败: %v", source, err)
 }
 
-func (c *Collector) resolveNetFilterAt(now time.Time) map[string]struct{} {
+func (c *Collector) readNetIOCounters() ([]gnet.IOCountersStat, error) {
+	if root := strings.TrimSpace(c.hostRoot); root != "" {
+		pid1NetDev := filepath.Join(root, "proc", "1", "net", "dev")
+		if counters, err := gnet.IOCountersByFile(true, pid1NetDev); err == nil && len(counters) > 0 {
+			return counters, nil
+		}
+	}
+	return gnet.IOCounters(true)
+}
+
+func (c *Collector) resolveNetFilterAt(now time.Time, netCounters []gnet.IOCountersStat) map[string]struct{} {
 	if len(c.netIfaces) > 0 {
 		return c.netIfaces
 	}
 	if !c.resolvedNetFilterAt.IsZero() && now.Sub(c.resolvedNetFilterAt) < netFilterRefreshInterval {
 		return c.resolvedNetFilter
 	}
-	if counters, err := gnet.IOCounters(true); err == nil {
-		c.resolvedNetFilter = buildDefaultInterfaceFilter(counters, c.readInterfaceMasterName, c.isAggregatingMaster, c.readInterfaceLowerName)
+	if len(netCounters) > 0 {
+		c.resolvedNetFilter = buildDefaultInterfaceFilter(netCounters, c.readInterfaceMasterName, c.isAggregatingMaster, c.readInterfaceLowerName)
 		c.resolvedNetFilterAt = now
 	}
 	return c.resolvedNetFilter
@@ -835,7 +857,7 @@ func lookupPublicIPAddress(
 			cancel()
 			continue
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
 		cancel()
 		if err != nil {
@@ -985,8 +1007,10 @@ func shouldIgnoreDefaultInterface(
 	}
 	if readMaster != nil && len(knownInterfaces) > 0 {
 		master := normalizeInterfaceName(readMaster(name))
-		if _, inCounters := knownInterfaces[master]; inCounters && isAggregatingMaster(master) {
-			return true
+		if master != "" && !isVirtualInterface(master) {
+			if _, inCounters := knownInterfaces[master]; inCounters && isAggregatingMaster != nil && isAggregatingMaster(master) {
+				return true
+			}
 		}
 	}
 	if readLower != nil && len(knownInterfaces) > 0 {
@@ -1277,13 +1301,12 @@ func (c *Collector) readBlockDeviceSlaves(name string) []string {
 }
 
 func (c *Collector) collectDiskUsage(now time.Time, partitions []disk.PartitionStat) []DiskPartition {
+	var local []DiskPartition
 	if hostUsage := c.collectHostDiskUsage(now); len(hostUsage) > 0 {
-		return hostUsage
-	}
-
-	if hostRoot := strings.TrimSpace(c.hostRoot); hostRoot != "" && isDir(hostRoot) {
+		local = hostUsage
+	} else if hostRoot := strings.TrimSpace(c.hostRoot); hostRoot != "" && isDir(hostRoot) {
 		if usageStat, err := statFilesystemUsage(hostRoot); err == nil {
-			return []DiskPartition{
+			local = []DiskPartition{
 				{
 					Device:      "host-root",
 					Mountpoint:  "/",
@@ -1295,19 +1318,22 @@ func (c *Collector) collectDiskUsage(now time.Time, partitions []disk.PartitionS
 				},
 			}
 		}
+	} else {
+		candidates := make([]mountCandidate, 0, len(partitions))
+		for _, p := range partitions {
+			candidates = append(candidates, mountCandidate{
+				Device:     p.Device,
+				Mountpoint: p.Mountpoint,
+				Fstype:     p.Fstype,
+				StatPath:   p.Mountpoint,
+				ReadOnly:   slices.Contains(p.Opts, "ro"),
+			})
+		}
+		local = collectPartitionUsageCached(candidates, c.hostRoot, c.mountpointIsDir, c.blockDeviceTotal)
 	}
 
-	candidates := make([]mountCandidate, 0, len(partitions))
-	for _, p := range partitions {
-		candidates = append(candidates, mountCandidate{
-			Device:     p.Device,
-			Mountpoint: p.Mountpoint,
-			Fstype:     p.Fstype,
-			StatPath:   p.Mountpoint,
-			ReadOnly:   slices.Contains(p.Opts, "ro"),
-		})
-	}
-	return collectPartitionUsageCached(candidates, c.hostRoot, c.mountpointIsDir, c.blockDeviceTotal)
+	remote := c.sampleMountedRemotePartitionsAt(now)
+	return mergeMountedRemotePartitions(local, remote)
 }
 
 type filesystemUsage struct {
@@ -1372,31 +1398,44 @@ func (c *Collector) readHostMountsAt(now time.Time) ([]hostMount, error) {
 
 var apfsContainerDevicePattern = regexp.MustCompile(`^(/dev/disk\d+)(?:s\d+)+$`)
 
-func apfsContainerDevice(fstype, device string) string {
-	if !strings.EqualFold(strings.TrimSpace(fstype), "apfs") {
-		return device
+func sharedPoolDeviceKey(fstype, device string) (key string, isZFS bool) {
+	fs := strings.ToLower(strings.TrimSpace(fstype))
+	switch fs {
+	case "apfs":
+		if match := apfsContainerDevicePattern.FindStringSubmatch(device); match != nil {
+			return match[1], false
+		}
+	case "zfs":
+		if device != "" && !strings.HasPrefix(device, "/") {
+			pool := strings.SplitN(device, "/", 2)[0]
+			if pool != "" {
+				return "zfs:" + pool, true
+			}
+		}
 	}
-	if match := apfsContainerDevicePattern.FindStringSubmatch(device); match != nil {
-		return match[1]
-	}
-	return device
+	return device, false
 }
 
 func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, mountpointDirCache map[string]bool, blockTotalCache map[string]uint64) []DiskPartition {
 	seenMountpoints := make(map[string]struct{})
 	seenDevices := make(map[string]struct{})
-	apfsEntryIndex := make(map[string]int)
+	seenZFSDatasets := make(map[string]struct{})
+	sharedPoolEntryIndex := make(map[string]int)
 	diskUsage := make([]DiskPartition, 0, len(candidates))
 	for _, candidate := range candidates {
 		device := strings.TrimSpace(candidate.Device)
 		if device == "" {
 			continue
 		}
+		statPath := strings.TrimSpace(candidate.StatPath)
+		if statPath == "" {
+			statPath = candidate.Mountpoint
+		}
 		if shouldSkipPartition(disk.PartitionStat{
 			Device:     device,
 			Mountpoint: candidate.Mountpoint,
 			Fstype:     candidate.Fstype,
-		}, mountpointDirCache) {
+		}, statPath, mountpointDirCache) {
 			continue
 		}
 		// B-06：只读挂载（ISO、只读镜像卷等）不参与总硬盘口径；只读的根分区
@@ -1407,40 +1446,65 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 		if _, exists := seenMountpoints[candidate.Mountpoint]; exists {
 			continue
 		}
-		deviceKey := apfsContainerDevice(candidate.Fstype, device)
+		deviceKey, isZFS := sharedPoolDeviceKey(candidate.Fstype, device)
 		if device != "none" {
 			if _, exists := seenDevices[deviceKey]; exists {
-				if index, ok := apfsEntryIndex[deviceKey]; ok && candidate.Mountpoint == "/" && diskUsage[index].Mountpoint != "/" {
-					diskUsage[index].Device = deviceKey
-					diskUsage[index].Mountpoint = candidate.Mountpoint
+				if index, ok := sharedPoolEntryIndex[deviceKey]; ok {
+					if isZFS {
+						if _, dupDataset := seenZFSDatasets[device]; !dupDataset {
+							if usageStat, err := statFilesystemUsage(statPath); err == nil {
+								seenMountpoints[candidate.Mountpoint] = struct{}{}
+								seenZFSDatasets[device] = struct{}{}
+								entry := &diskUsage[index]
+								entry.Used += usageStat.Used
+								if usageStat.Free > entry.Free {
+									entry.Free = usageStat.Free
+								}
+								entry.Total = entry.Used + entry.Free
+								entry.UsedPercent = percentOf(entry.Used, entry.Total)
+							}
+						}
+					}
+					if candidate.Mountpoint == "/" && diskUsage[index].Mountpoint != "/" {
+						diskUsage[index].Device = deviceKey
+						diskUsage[index].Mountpoint = candidate.Mountpoint
+					}
 				}
 				continue
 			}
 		}
 
-		usageStat, err := statFilesystemUsage(candidate.StatPath)
+		usageStat, err := statFilesystemUsage(statPath)
 		if err != nil {
 			continue
 		}
 		seenMountpoints[candidate.Mountpoint] = struct{}{}
 		if device != "none" {
 			seenDevices[deviceKey] = struct{}{}
+			if isZFS {
+				seenZFSDatasets[device] = struct{}{}
+			}
 		}
 		if candidate.Fstype != "" {
 			usageStat.Fstype = candidate.Fstype
 		}
-		total := resolvePartitionTotalCached(device, hostRoot, usageStat.Total, blockTotalCache)
-		if usageStat.Used > total {
-			total = usageStat.Total
-		} else if total != usageStat.Total {
-			usageStat.UsedPercent = percentOf(usageStat.Used, total)
+		if isZFS {
+			usageStat.Total = usageStat.Used + usageStat.Free
+			usageStat.UsedPercent = percentOf(usageStat.Used, usageStat.Total)
+		} else {
+			total := resolvePartitionTotalCached(device, hostRoot, usageStat.Total, blockTotalCache)
+			if usageStat.Used > total {
+				total = usageStat.Total
+			} else if total != usageStat.Total {
+				usageStat.UsedPercent = percentOf(usageStat.Used, total)
+			}
+			usageStat.Total = total
 		}
-		usageStat.Total = total
 
 		entryDevice := device
 		if deviceKey != device {
 			entryDevice = deviceKey
-			apfsEntryIndex[deviceKey] = len(diskUsage)
+			sharedPoolEntryIndex[deviceKey] = len(diskUsage)
 		}
 		diskUsage = append(diskUsage, DiskPartition{
 			Device:      entryDevice,
@@ -1567,7 +1631,16 @@ var skipFilesystems = map[string]struct{}{
 	"nfs4":        {},
 	"cifs":        {},
 	"smbfs":       {},
+	"smb":         {},
 	"smb2":        {},
+	"smb3":        {},
+	"fuse":        {},
+	"macfuse":     {},
+	"osxfuse":     {},
+	"fuse-t":      {},
+	"rclone":      {},
+	"webdav":      {},
+	"davfs":       {},
 	"9p":          {},
 	"virtiofs":    {},
 	"afs":         {},
@@ -1589,19 +1662,9 @@ var skipFilesystems = map[string]struct{}{
 	"udf":      {},
 }
 
-func shouldSkipPartition(p disk.PartitionStat, mountpointDirCache map[string]bool) bool {
+func shouldSkipPartition(p disk.PartitionStat, statPath string, mountpointDirCache map[string]bool) bool {
 	if p.Mountpoint == "" || p.Mountpoint == "none" {
 		return true
-	}
-	if isDir, ok := mountpointDirCache[p.Mountpoint]; ok {
-		if !isDir {
-			return true
-		}
-	} else if info, err := os.Stat(p.Mountpoint); err == nil && !info.IsDir() {
-		mountpointDirCache[p.Mountpoint] = false
-		return true
-	} else if err == nil {
-		mountpointDirCache[p.Mountpoint] = true
 	}
 	mountpoint := filepath.Clean(strings.TrimSpace(p.Mountpoint))
 	for _, prefix := range skipMountPrefixes {
@@ -1615,6 +1678,25 @@ func shouldSkipPartition(p disk.PartitionStat, mountpointDirCache map[string]boo
 	}
 	if strings.HasPrefix(fstype, "fuse.") {
 		return true
+	}
+	checkPath := strings.TrimSpace(statPath)
+	if checkPath == "" {
+		checkPath = p.Mountpoint
+	}
+	if mountpointDirCache != nil {
+		if isDir, ok := mountpointDirCache[checkPath]; ok {
+			return !isDir
+		}
+	}
+	info, err := os.Stat(checkPath)
+	if err != nil || !info.IsDir() {
+		if mountpointDirCache != nil {
+			mountpointDirCache[checkPath] = false
+		}
+		return true
+	}
+	if mountpointDirCache != nil {
+		mountpointDirCache[checkPath] = true
 	}
 	return false
 }
@@ -2107,53 +2189,213 @@ func (c *Collector) refreshNVIDIASMIPathAt(now time.Time) string {
 	return c.nvidiaSMIPath
 }
 
+func cloneGPUInfos(src []GPUInfo) []GPUInfo {
+	if src == nil {
+		return nil
+	}
+	copied := make([]GPUInfo, len(src))
+	for i, item := range src {
+		if item.Engine3DPercent != nil {
+			v := *item.Engine3DPercent
+			item.Engine3DPercent = &v
+		}
+		if item.EngineCopyPercent != nil {
+			v := *item.EngineCopyPercent
+			item.EngineCopyPercent = &v
+		}
+		if item.EngineVideoEncodePercent != nil {
+			v := *item.EngineVideoEncodePercent
+			item.EngineVideoEncodePercent = &v
+		}
+		if item.EngineVideoDecodePercent != nil {
+			v := *item.EngineVideoDecodePercent
+			item.EngineVideoDecodePercent = &v
+		}
+		copied[i] = item
+	}
+	return copied
+}
+
+func mergeGPUStaticFields(next, prev []GPUInfo) []GPUInfo {
+	if len(next) == 0 || len(prev) == 0 {
+		return next
+	}
+	merged := cloneGPUInfos(next)
+	prevByID := make(map[string]GPUInfo, len(prev))
+	prevByIndex := make(map[int]GPUInfo, len(prev))
+	for _, p := range prev {
+		if id := strings.TrimSpace(p.ID); id != "" {
+			prevByID[id] = p
+		}
+		prevByIndex[p.Index] = p
+	}
+	for i := range merged {
+		var prior GPUInfo
+		var found bool
+		if id := strings.TrimSpace(merged[i].ID); id != "" {
+			prior, found = prevByID[id]
+		}
+		if !found {
+			prior, found = prevByIndex[merged[i].Index]
+		}
+		if !found {
+			continue
+		}
+		if merged[i].ID == "" {
+			merged[i].ID = prior.ID
+		}
+		if merged[i].Name == "" {
+			merged[i].Name = prior.Name
+		}
+		if merged[i].Vendor == "" {
+			merged[i].Vendor = prior.Vendor
+		}
+		if merged[i].DriverVersion == "" {
+			merged[i].DriverVersion = prior.DriverVersion
+		}
+		if merged[i].DriverDate == "" {
+			merged[i].DriverDate = prior.DriverDate
+		}
+		if merged[i].DirectXVersion == "" {
+			merged[i].DirectXVersion = prior.DirectXVersion
+		}
+		if merged[i].SharedMemoryTotal == 0 {
+			merged[i].SharedMemoryTotal = prior.SharedMemoryTotal
+		}
+	}
+	return merged
+}
+
 func (c *Collector) collectGPUStatsAt(
 	now time.Time,
 	includeStatic bool,
 	sampler gpuSampler,
 ) ([]GPUInfo, bool) {
+	c.gpuMu.Lock()
+	effectiveIncludeStatic := includeStatic || c.gpuPendingStatic
 	fresh := !c.gpuSampleAt.IsZero() && now.Sub(c.gpuSampleAt) < gpuSampleRefreshInterval
-	if fresh && (!includeStatic || c.gpuSampleStatic) {
-		return c.gpuSample, c.gpuSampleOK
+	if fresh && (!effectiveIncludeStatic || c.gpuSampleStatic) {
+		res, ok := cloneGPUInfos(c.gpuSample), c.gpuSampleOK
+		c.gpuMu.Unlock()
+		return res, ok
 	}
 
-	var (
-		gpus []GPUInfo
-		err  error
-	)
-	if sampler != nil {
-		gpus, err = sampler(c.nvidiaSMIPath, includeStatic)
-	} else {
-		switch runtime.GOOS {
-		case "darwin":
-			gpus, err = runDarwinGPUSample("", includeStatic)
-		case "windows":
-			nvidiaPath := c.refreshNVIDIASMIPathAt(now)
-			gpus, err = c.collectWindowsGPUs(now, nvidiaPath, includeStatic)
-		case "linux":
-			nvidiaPath := c.refreshNVIDIASMIPathAt(now)
-			gpus, err = collectLinuxGPUs(c.hostRoot, nvidiaPath, includeStatic, runNVIDIAGPUSample)
-		default:
-			nvidiaPath := c.refreshNVIDIASMIPathAt(now)
-			if nvidiaPath == "" {
-				return nil, true
+	if c.gpuSampleAt.IsZero() {
+		if c.gpuRefreshing {
+			if includeStatic {
+				c.gpuPendingStatic = true
 			}
-			gpus, err = runNVIDIAGPUSample(nvidiaPath, includeStatic)
+			res, ok := cloneGPUInfos(c.gpuSample), c.gpuSampleOK
+			c.gpuMu.Unlock()
+			return res, ok
 		}
+		c.gpuRefreshing = true
+		if effectiveIncludeStatic {
+			c.gpuPendingStatic = false
+		}
+		c.gpuMu.Unlock()
+		gpus, ok := c.executeGPUSample(now, effectiveIncludeStatic, sampler)
+		return cloneGPUInfos(gpus), ok
 	}
-	if err != nil {
-		c.warnOnce("gpu", err)
-		c.gpuSample = nil
-		c.gpuSampleStatic = includeStatic
-		c.gpuSampleAt = now
-		c.gpuSampleOK = false
-		return nil, false
+
+	if c.gpuRefreshing {
+		if includeStatic {
+			c.gpuPendingStatic = true
+		}
+		res, ok := cloneGPUInfos(c.gpuSample), c.gpuSampleOK
+		c.gpuMu.Unlock()
+		return res, ok
 	}
-	c.gpuSample = gpus
-	c.gpuSampleStatic = includeStatic
-	c.gpuSampleAt = now
-	c.gpuSampleOK = true
-	return gpus, true
+
+	c.gpuRefreshing = true
+	if effectiveIncludeStatic {
+		c.gpuPendingStatic = false
+	}
+	res, ok := cloneGPUInfos(c.gpuSample), c.gpuSampleOK
+	c.gpuMu.Unlock()
+
+	go func() {
+		c.executeGPUSample(time.Now(), effectiveIncludeStatic, sampler)
+	}()
+	return res, ok
+}
+
+func (c *Collector) executeGPUSample(
+	now time.Time,
+	includeStatic bool,
+	sampler gpuSampler,
+) ([]GPUInfo, bool) {
+	finished := false
+	defer func() {
+		if !finished {
+			c.gpuMu.Lock()
+			c.gpuRefreshing = false
+			c.gpuMu.Unlock()
+		}
+	}()
+
+	var (
+		lastGPUs []GPUInfo
+		lastOK   bool
+	)
+	sampleTime := now
+	wantStatic := includeStatic
+	for {
+		var (
+			gpus []GPUInfo
+			err  error
+		)
+		if sampler != nil {
+			gpus, err = sampler(c.nvidiaSMIPath, wantStatic)
+		} else {
+			switch runtime.GOOS {
+			case "darwin":
+				gpus, err = runDarwinGPUSample("", wantStatic)
+			case "windows":
+				nvidiaPath := c.refreshNVIDIASMIPathAt(sampleTime)
+				gpus, err = c.collectWindowsGPUs(sampleTime, nvidiaPath, wantStatic)
+			case "linux":
+				nvidiaPath := c.refreshNVIDIASMIPathAt(sampleTime)
+				gpus, err = collectLinuxGPUs(c.hostRoot, nvidiaPath, wantStatic, runNVIDIAGPUSample)
+			default:
+				nvidiaPath := c.refreshNVIDIASMIPathAt(sampleTime)
+				if nvidiaPath != "" {
+					gpus, err = runNVIDIAGPUSample(nvidiaPath, wantStatic)
+				}
+			}
+		}
+
+		c.gpuMu.Lock()
+		if err != nil {
+			c.warnOnce("gpu", err)
+			c.gpuSample = nil
+			c.gpuSampleStatic = false
+			c.gpuSampleAt = sampleTime
+			c.gpuSampleOK = false
+			lastGPUs, lastOK = nil, false
+		} else {
+			if !wantStatic {
+				gpus = mergeGPUStaticFields(gpus, c.gpuSample)
+			}
+			c.gpuSample = gpus
+			c.gpuSampleStatic = wantStatic
+			c.gpuSampleAt = sampleTime
+			c.gpuSampleOK = true
+			lastGPUs, lastOK = gpus, true
+		}
+
+		if c.gpuPendingStatic {
+			c.gpuPendingStatic = false
+			c.gpuMu.Unlock()
+			sampleTime = time.Now()
+			wantStatic = true
+			continue
+		}
+		c.gpuRefreshing = false
+		finished = true
+		c.gpuMu.Unlock()
+		return lastGPUs, lastOK
+	}
 }
 
 func collectLinuxGPUs(hostRoot, nvidiaPath string, includeStatic bool, nvSampler gpuSampler) ([]GPUInfo, error) {
@@ -2188,6 +2430,9 @@ func runNVIDIAGPUSample(path string, includeStatic bool) ([]GPUInfo, error) {
 	cmdutil.HideWindow(cmd)
 	output, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("采样失败: %w", ctx.Err())
+		}
 		// 兼容不支持 utilization.encoder/decoder 的旧版驱动，回退 10 列查询。
 		ctxFallback, cancelFallback := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancelFallback()
@@ -2228,9 +2473,9 @@ func parseNVIDIAGPUStats(raw string, includeStatic bool) ([]GPUInfo, error) {
 			continue
 		}
 		var (
-			encField, decField                   string
-			totalField, usedField, freeField     string
-			tempField, powerField                string
+			encField, decField               string
+			totalField, usedField, freeField string
+			tempField, powerField            string
 		)
 		if len(record) >= 12 {
 			encField = record[5]

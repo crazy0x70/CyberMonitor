@@ -961,7 +961,7 @@ func legacyTestCatalogKey(name, testType, host string, port int) string {
 }
 
 func writeJSONFileAtomic(path string, payload any) error {
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -1642,16 +1642,75 @@ func notifyChannelsForView(channels []NotifyChannel) []NotifyChannel {
 	return view
 }
 
-// mergeNotifyChannelSecrets 在保存时按 ID 匹配已有渠道：某个 secret 为空就保留旧值
-// （与 OAuth Client Secret 的掩码保存语义一致）；secrets_clear 中的 key（B-08/D-04）
-// 例外——不从旧值补齐，并从提交值中删除，实现「清除可选密钥」。
+// notifyChannelEndpointMatches 判断保存/导入时的渠道是否仍指向同一出站目标：
+// 渠道类型变化或出站端点（Telegram api_endpoint、Bark server_url、Email host/port、
+// 或 webhook 类渠道显式改写了不同 webhook）发生变化时，禁止继承旧的脱敏密钥，
+// 防止通过改写目标地址把已保存密钥外发到第三方。
+func notifyChannelEndpointMatches(incoming, stored NotifyChannel) bool {
+	incomingType := normalizeNotifyChannelType(incoming.Type)
+	storedType := normalizeNotifyChannelType(stored.Type)
+	if incomingType == "" || incomingType != storedType {
+		return false
+	}
+	switch incomingType {
+	case notifyChannelTypeTelegram:
+		left := strings.TrimSpace(incoming.Config["api_endpoint"])
+		if left == "" {
+			left = defaultTelegramAPIEndpoint
+		}
+		right := strings.TrimSpace(stored.Config["api_endpoint"])
+		if right == "" {
+			right = defaultTelegramAPIEndpoint
+		}
+		return sameAIBaseURL(left, right)
+	case notifyChannelTypeBark:
+		left := strings.TrimSpace(incoming.Config["server_url"])
+		if left == "" {
+			left = defaultBarkServerURL
+		}
+		right := strings.TrimSpace(stored.Config["server_url"])
+		if right == "" {
+			right = defaultBarkServerURL
+		}
+		return sameAIBaseURL(left, right)
+	case notifyChannelTypeEmail:
+		leftHost := strings.ToLower(strings.TrimSpace(incoming.Config["host"]))
+		rightHost := strings.ToLower(strings.TrimSpace(stored.Config["host"]))
+		if leftHost != rightHost {
+			return false
+		}
+		return normalizeNotifyEmailPort(incoming.Config["port"]) == normalizeNotifyEmailPort(stored.Config["port"])
+	default:
+		if incomingWebhook := strings.TrimSpace(incoming.Secrets["webhook"]); incomingWebhook != "" {
+			if storedWebhook := strings.TrimSpace(stored.Secrets["webhook"]); storedWebhook != "" && incomingWebhook != storedWebhook {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func normalizeNotifyEmailPort(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return strconv.Itoa(defaultEmailPort)
+	}
+	if port, err := strconv.Atoi(trimmed); err == nil && port >= 1 && port <= 65535 {
+		return strconv.Itoa(port)
+	}
+	return trimmed
+}
+
+// mergeNotifyChannelSecrets 在保存时按 ID 匹配已有渠道：某个 secret 为空且出站目标未变时
+// 保留旧值（与 OAuth Client Secret 的掩码保存语义一致）；secrets_clear 中的 key
+// （B-08/D-04）例外——不从旧值补齐，并从提交值中删除，实现「清除可选密钥」。
 func mergeNotifyChannelSecrets(incoming, existing []NotifyChannel) []NotifyChannel {
 	if len(incoming) == 0 {
 		return cloneNotifyChannels(incoming)
 	}
-	existingSecrets := make(map[string]map[string]string, len(existing))
+	existingByID := make(map[string]NotifyChannel, len(existing))
 	for _, channel := range existing {
-		existingSecrets[channel.ID] = channel.Secrets
+		existingByID[channel.ID] = channel
 	}
 	merged := make([]NotifyChannel, len(incoming))
 	for i, channel := range incoming {
@@ -1665,8 +1724,8 @@ func mergeNotifyChannelSecrets(incoming, existing []NotifyChannel) []NotifyChann
 			cleared[key] = struct{}{}
 			delete(item.Secrets, key)
 		}
-		if stored, ok := existingSecrets[item.ID]; ok {
-			for key, value := range stored {
+		if stored, ok := existingByID[item.ID]; ok && notifyChannelEndpointMatches(item, stored) {
+			for key, value := range stored.Secrets {
 				if _, skip := cleared[key]; skip {
 					continue
 				}
@@ -1746,7 +1805,8 @@ func redactNotifyChannelConfigForExport(config map[string]string) map[string]str
 }
 
 // preserveRedactedNotifyChannels 在导入时按 ID 合并保留：导出文件中 Secrets 与
-// chat_ids / to 均已脱敏为空，为空时沿用现有配置，避免导入清掉收件人与密钥。
+// chat_ids / to 均已脱敏为空，为空时沿用现有配置，避免导入清掉收件人与密钥；
+// 若渠道类型或出站端点发生变化，则不再继承旧密钥。
 func preserveRedactedNotifyChannels(incoming, existing []NotifyChannel) []NotifyChannel {
 	if len(incoming) == 0 {
 		return cloneNotifyChannels(incoming)
@@ -1759,20 +1819,24 @@ func preserveRedactedNotifyChannels(incoming, existing []NotifyChannel) []Notify
 	for i, channel := range incoming {
 		item := cloneNotifyChannel(channel)
 		if stored, ok := existingByID[item.ID]; ok {
-			for key, value := range stored.Secrets {
-				if strings.TrimSpace(item.Secrets[key]) == "" && strings.TrimSpace(value) != "" {
-					if item.Secrets == nil {
-						item.Secrets = make(map[string]string)
+			if notifyChannelEndpointMatches(item, stored) {
+				for key, value := range stored.Secrets {
+					if strings.TrimSpace(item.Secrets[key]) == "" && strings.TrimSpace(value) != "" {
+						if item.Secrets == nil {
+							item.Secrets = make(map[string]string)
+						}
+						item.Secrets[key] = value
 					}
-					item.Secrets[key] = value
 				}
 			}
-			for _, key := range []string{"chat_ids", "to"} {
-				if strings.TrimSpace(item.Config[key]) == "" && strings.TrimSpace(stored.Config[key]) != "" {
-					if item.Config == nil {
-						item.Config = make(map[string]string)
+			if normalizeNotifyChannelType(item.Type) == normalizeNotifyChannelType(stored.Type) {
+				for _, key := range []string{"chat_ids", "to"} {
+					if strings.TrimSpace(item.Config[key]) == "" && strings.TrimSpace(stored.Config[key]) != "" {
+						if item.Config == nil {
+							item.Config = make(map[string]string)
+						}
+						item.Config[key] = stored.Config[key]
 					}
-					item.Config[key] = stored.Config[key]
 				}
 			}
 		}
