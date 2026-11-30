@@ -2,7 +2,6 @@ import type {
   AdminBootPayload,
   AlertRule,
   AlertRulePreviewItem,
-  AlertTestPayload,
   AgentUpdateInfo,
   AIProviderConfig,
   AdminLogLevel,
@@ -383,21 +382,8 @@ export async function fetchAgentUpdateInfo(nodeID: string) {
   return unwrapResponse<AgentUpdateInfo>(resp, "获取 Agent 更新状态失败");
 }
 
-export async function testAlertChannels(payload: AlertTestPayload) {
-  const resp = await apiFetch(
-    "/api/v1/admin/alerts/test",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    },
-  );
-  return unwrapResponse<{ status: string }>(resp, "测试告警失败");
-}
-
 // F5 渠道草稿测试：POST {channel} 请求体（接受未保存草稿，secret 为空时服务端按
 // 同 ID 已存值补齐），返回 {ok, error, latency_ms} 并写入该渠道的 last_test。
-// 旧的 webhook/telegram 请求体走 testAlertChannels，保持兼容。
 export async function testNotifyChannelDraft(channel: NotifyChannel) {
   const resp = await apiFetch(
     "/api/v1/admin/alerts/test",

@@ -25,11 +25,10 @@ import {
   X,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
-import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import {
-  AdminGroupedFieldRow,
-  AdminGroupedSwitchRow,
+  AdminGroupedCard,
+  adminGroupedCardRowClass,
 } from "@/components/admin-section-panel";
 import {
   AlertDialog,
@@ -45,7 +44,6 @@ import { useAsyncAction, useDirtyNotification } from "@/lib/admin-hooks";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -70,6 +68,7 @@ import {
   TestSelection, } from "@/lib/admin-types";
 import {
   flattenGroupTree,
+  formatBinaryBytes,
   formatNodeRenewal,
   formatVersionLabel,
   getErrorMessage,
@@ -111,7 +110,6 @@ import {
   adminSegmentedItemClass,
   adminSegmentedItemInactiveClass,
   adminSegmentedTrackClass,
-  adminSubtleOutlineBadgeClass,
 } from "@/lib/admin-ui";
 import {
   DEFAULT_ALERT_RULE_RATIO,
@@ -185,6 +183,24 @@ function writeAgentInstallExpanded(expanded: boolean) {
 
 type RenewPlan = "none" | "month" | "quarter" | "half" | "year";
 
+type DiskCheckIntervalOption = "86400" | "604800" | "2592000";
+
+const DISK_CHECK_INTERVAL_LABELS: Record<DiskCheckIntervalOption, string> = {
+  "86400": "1 天",
+  "604800": "1 周",
+  "2592000": "1 个月",
+};
+
+function normalizeDiskCheckIntervalInput(sec?: number): DiskCheckIntervalOption {
+  if (sec === 604800) {
+    return "604800";
+  }
+  if (sec === 2592000) {
+    return "2592000";
+  }
+  return "86400";
+}
+
 // A-01 步骤 3：「续费周期」下拉的中文标签（与 RenewPlan 一一对应，不增删选项）。
 const RENEW_PLAN_LABELS: Record<RenewPlan, string> = {
   none: "不续费",
@@ -229,7 +245,9 @@ type NodeListEntry = {
 type FormState = {
   alias: string;
   region: string;
+  virtualization: string;
   diskType: string;
+  diskCheckIntervalSec: DiskCheckIntervalOption;
   netSpeedMbps: string;
   alertEnabled: boolean;
   visibleInCR: boolean;
@@ -428,7 +446,9 @@ function buildFormState(node: NodeView, catalog: TestCatalogItem[]): FormState {
     region: node.region || "",
     visibleInCR: node.hidden_from_cr !== true,
     visibleInAll: node.hidden_from_all !== true,
+    virtualization: node.virtualization || "",
     diskType: node.disk_type || "",
+    diskCheckIntervalSec: normalizeDiskCheckIntervalInput(node.disk_check_interval_sec),
     netSpeedMbps: node.net_speed_mbps ? String(node.net_speed_mbps) : "",
     alertEnabled: node.alert_enabled !== false,
     expireAt: toDateTimeLocalValue(node.expire_at),
@@ -448,7 +468,9 @@ function formDraftSignature(form: FormState) {
     alertEnabled: form.alertEnabled,
     visibleInCR: form.visibleInCR,
     visibleInAll: form.visibleInAll,
+    virtualization: form.virtualization,
     diskType: form.diskType,
+    diskCheckIntervalSec: form.diskCheckIntervalSec,
     expireAt: form.expireAt,
     groups: normalizeSelectionValues(form.groups),
     netSpeedMbps: form.netSpeedMbps,
@@ -514,7 +536,9 @@ function buildPayload(
     hide_from_cr: !form.visibleInCR,
     hide_from_all: !form.visibleInAll,
     auto_renew: autoRenew,
+    virtualization: form.virtualization.trim(),
     disk_type: form.diskType.trim(),
+    disk_check_interval_sec: Number(form.diskCheckIntervalSec),
     groups: normalizeSelectionValues(form.groups),
     net_speed_mbps:
       Number.isFinite(normalizedSpeed) && normalizedSpeed >= 0 ? normalizedSpeed : 0,
@@ -894,6 +918,47 @@ function mergeNodeRuleDrafts(
   return { rules, modifiedButMissing };
 }
 
+// 字节 → 十进制可读文本（与流量配额 1000 进制一致）。
+function formatDecimalBytes(bytes: number | null | undefined): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = Number(bytes || 0);
+  if (!Number.isFinite(value) || value < 0) {
+    value = 0;
+  }
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[index]}`;
+}
+
+function formatLastSeenRelative(timestamp?: number): { label: string; full: string } {
+  if (!timestamp || !Number.isFinite(timestamp) || timestamp <= 0) {
+    return { label: "--", full: "" };
+  }
+  const date = new Date(timestamp * 1000);
+  const full = Number.isNaN(date.getTime())
+    ? ""
+    : date.toLocaleString("zh-CN", { hour12: false });
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - timestamp));
+  if (diffSec < 10) {
+    return { label: "刚刚", full };
+  }
+  if (diffSec < 60) {
+    return { label: `${diffSec} 秒前`, full };
+  }
+  if (diffSec < 3600) {
+    return { label: `${Math.floor(diffSec / 60)} 分钟前`, full };
+  }
+  if (diffSec < 86400) {
+    return { label: `${Math.floor(diffSec / 3600)} 小时前`, full };
+  }
+  return { label: `${Math.floor(diffSec / 86400)} 天前`, full };
+}
+
+type NodeStatusFilter = "all" | "online" | "offline" | "ungrouped";
+
 // 计算方式输入归一：后端 normalizeTrafficLimitType 对未知值回落 sum。
 function normalizeTrafficLimitTypeInput(raw: string | undefined): "sum" | "max" | "up" | "down" {
   return raw === "max" || raw === "up" || raw === "down" ? raw : "sum";
@@ -913,6 +978,7 @@ export default function ServerManagement({
   onTriggerAgentUpdate,
 }: ServerManagementProps) {
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<NodeStatusFilter>("all");
   const [editingNodeId, setEditingNodeId] = useState("");
   const [form, setForm] = useState<FormState | null>(null);
   const [saving, setSaving] = useState(false);
@@ -990,7 +1056,20 @@ export default function ServerManagement({
         nodeId,
         nodeName,
         statusRank: node.status === "online" ? 0 : 1,
-        searchText: [nodeName, nodeId, node.stats.hostname, node.region, ...nodeGroups]
+        searchText: [
+          nodeName,
+          nodeId,
+          node.stats.hostname,
+          node.region,
+          node.stats.public_ipv4,
+          node.stats.public_ipv6,
+          node.stats.os,
+          node.virtualization || node.stats.virtualization,
+          node.disk_type || node.stats.disk_type,
+          ...(node.stats.gpu || []).map((item) => item.name),
+          ...(node.stats.disk_details || []).flatMap((item) => [item.model, item.name]),
+          ...nodeGroups,
+        ]
           .filter(Boolean)
           .join(" ")
           .toLowerCase(),
@@ -1052,20 +1131,59 @@ export default function ServerManagement({
     [nodeListEntries],
   );
 
+  const toggleStatusFilter = (target: NodeStatusFilter) => {
+    setStatusFilter((current) => (current === target && target !== "all" ? "all" : target));
+  };
+
   const metricItems = [
-    { label: "节点总数", value: metrics.total },
-    { label: "在线节点", value: metrics.online },
-    { label: "离线节点", value: metrics.offline },
-    { label: "未分组节点", value: metrics.ungrouped },
-  ] as const;
+    {
+      label: "节点总数",
+      value: metrics.total,
+      tone: "neutral" as const,
+      active: statusFilter === "all",
+      onClick: () => setStatusFilter("all"),
+    },
+    {
+      label: "在线节点",
+      value: metrics.online,
+      tone: "ok" as const,
+      active: statusFilter === "online",
+      onClick: () => toggleStatusFilter("online"),
+    },
+    {
+      label: "离线节点",
+      value: metrics.offline,
+      tone: "danger" as const,
+      active: statusFilter === "offline",
+      onClick: () => toggleStatusFilter("offline"),
+    },
+    {
+      label: "未分组节点",
+      value: metrics.ungrouped,
+      tone: "warn" as const,
+      active: statusFilter === "ungrouped",
+      onClick: () => toggleStatusFilter("ungrouped"),
+    },
+  ];
 
   const filteredNodes = useMemo(() => {
     const keyword = search.trim().toLowerCase();
-    if (!keyword) {
-      return sortedNodeListEntries;
-    }
-    return sortedNodeListEntries.filter((entry) => entry.searchText.includes(keyword));
-  }, [search, sortedNodeListEntries]);
+    return sortedNodeListEntries.filter((entry) => {
+      if (statusFilter === "online" && entry.node.status !== "online") {
+        return false;
+      }
+      if (statusFilter === "offline" && entry.node.status === "online") {
+        return false;
+      }
+      if (statusFilter === "ungrouped" && entry.nodeGroups.length > 0) {
+        return false;
+      }
+      if (keyword && !entry.searchText.includes(keyword)) {
+        return false;
+      }
+      return true;
+    });
+  }, [search, sortedNodeListEntries, statusFilter]);
 
   const configuredAgentEndpoint = settings?.agent_endpoint?.trim() || "";
   const agentEndpointSuggestion = settings?.agent_endpoint_suggestion?.trim() || "";
@@ -1981,7 +2099,7 @@ export default function ServerManagement({
           ariaLabel="节点列表"
           columns={nodeTableColumns}
           fixed
-          tableClassName="max-md:min-w-[60rem]"
+          tableClassName="min-w-[56rem]"
           rows={filteredNodes}
           rowKey={(entry) => entry.nodeId}
           rowAttributes={(entry) => ({ "data-node-card-id": entry.nodeId })}
@@ -2082,6 +2200,225 @@ export default function ServerManagement({
       >
         {editingNode && form ? (
           <>
+            {(() => {
+              const lastSeen = formatLastSeenRelative(editingNode.last_seen);
+              const detectedVirt = editingNode.stats.virtualization?.trim() || "";
+              const osParts = [
+                editingNode.stats.os?.trim(),
+                editingNode.stats.arch?.trim(),
+                detectedVirt,
+              ].filter(Boolean);
+              const cpu = editingNode.stats.cpu;
+              const cpuModel = cpu?.model?.trim() || "";
+              const cpuCores = Number(cpu?.cores || 0);
+              const cpuUsage = Number.isFinite(cpu?.usage_percent) ? cpu.usage_percent : null;
+              const mem = editingNode.stats.memory;
+              const memTotal = Number(mem?.total || 0);
+              const memUsed = Number(mem?.used || 0);
+              const memPercent = Number.isFinite(mem?.used_percent) ? mem.used_percent : null;
+              const diskDetails = editingNode.stats.disk_details || [];
+              const fallbackDiskTotals = (editingNode.stats.disk || []).reduce(
+                (acc, part) => ({
+                  used: acc.used + Number(part.used || 0),
+                  total: acc.total + Number(part.total || 0),
+                }),
+                { used: 0, total: 0 },
+              );
+              const gpus = editingNode.stats.gpu || [];
+              return (
+                <div className="mb-4">
+                  <AdminGroupedCard>
+                    <div className={cn(adminGroupedCardRowClass, "min-h-0 py-3")}>
+                      <h3 className="text-sm font-semibold text-[var(--label-1)]">
+                        运行与硬件概览
+                      </h3>
+                    </div>
+                    <div
+                      className={cn(
+                        adminGroupedCardRowClass,
+                        "flex min-h-0 flex-wrap items-center justify-between gap-2 py-2.5",
+                      )}
+                    >
+                      <span className="text-[13px] font-medium text-[var(--label-2)]">运行状态</span>
+                      <span className="flex flex-wrap items-center justify-end gap-2">
+                        {renderStatusBadge(editingNode.status)}
+                        <span
+                          className="text-xs text-[var(--label-3)]"
+                          title={lastSeen.full || undefined}
+                        >
+                          {lastSeen.label}
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      className={cn(
+                        adminGroupedCardRowClass,
+                        "flex min-h-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5",
+                      )}
+                    >
+                      <span className="text-[13px] font-medium text-[var(--label-2)]">系统与环境</span>
+                      <span
+                        className="text-right text-[13px] text-[var(--label-1)]"
+                        data-admin-i18n-skip={osParts.length > 0 ? true : undefined}
+                      >
+                        {osParts.length > 0 ? osParts.join(" · ") : "--"}
+                      </span>
+                    </div>
+                    <div
+                      className={cn(
+                        adminGroupedCardRowClass,
+                        "flex min-h-0 flex-wrap items-start justify-between gap-x-4 gap-y-1 py-2.5",
+                      )}
+                    >
+                      <span className="shrink-0 text-[13px] font-medium text-[var(--label-2)]">处理器</span>
+                      <span className="min-w-0 text-right text-[13px] text-[var(--label-1)]">
+                        {cpuModel ? (
+                          <span className="block truncate" data-admin-i18n-skip="" title={cpuModel}>
+                            {cpuModel}
+                          </span>
+                        ) : null}
+                        <span className="data-text text-xs text-[var(--label-2)]">
+                          {[
+                            cpuCores > 0 ? `${cpuCores}C` : "",
+                            cpuUsage !== null ? `${cpuUsage.toFixed(1)}%` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "--"}
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      className={cn(
+                        adminGroupedCardRowClass,
+                        "flex min-h-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5",
+                      )}
+                    >
+                      <span className="text-[13px] font-medium text-[var(--label-2)]">内存</span>
+                      <span className="data-text text-right text-[13px] text-[var(--label-1)]">
+                        {memTotal > 0
+                          ? `${formatBinaryBytes(memUsed)} / ${formatBinaryBytes(memTotal)}${
+                              memPercent !== null ? ` (${memPercent.toFixed(1)}%)` : ""
+                            }`
+                          : "--"}
+                      </span>
+                    </div>
+                    <div
+                      className={cn(
+                        adminGroupedCardRowClass,
+                        "flex min-h-0 flex-col gap-1.5 py-2.5",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13px] font-medium text-[var(--label-2)]">磁盘</span>
+                        {diskDetails.length === 0 ? (
+                          <span className="data-text text-[13px] text-[var(--label-1)]">
+                            {fallbackDiskTotals.total > 0
+                              ? `${formatBinaryBytes(fallbackDiskTotals.used)} / ${formatBinaryBytes(fallbackDiskTotals.total)}`
+                              : "--"}
+                          </span>
+                        ) : null}
+                      </div>
+                      {diskDetails.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {diskDetails.map((disk, index) => {
+                            const title = disk.model?.trim() || disk.name || `Disk ${index + 1}`;
+                            const diskType = disk.type?.trim() || "";
+                            const diskTotal = Number(disk.total || 0);
+                            const diskUsed = Number(disk.used || 0);
+                            const powerOnHours =
+                              typeof disk.power_on_hours === "number" && disk.power_on_hours > 0
+                                ? Math.round(disk.power_on_hours)
+                                : null;
+                            return (
+                              <div
+                                key={`${disk.name || "disk"}-${index}`}
+                                className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5 text-[var(--label-1)]">
+                                  <span className="truncate font-medium" data-admin-i18n-skip="" title={title}>
+                                    {title}
+                                  </span>
+                                  {diskType ? (
+                                    <span
+                                      className="shrink-0 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--label-2)]"
+                                      data-admin-i18n-skip=""
+                                    >
+                                      {diskType}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className="ml-auto flex shrink-0 items-center gap-2 text-[var(--label-2)]">
+                                  {diskTotal > 0 ? (
+                                    <span className="data-text">
+                                      {`${formatBinaryBytes(diskUsed)} / ${formatBinaryBytes(diskTotal)}`}
+                                    </span>
+                                  ) : null}
+                                  {powerOnHours !== null ? (
+                                    <span className="tabular-nums text-[var(--label-3)]">
+                                      {`通电 ${powerOnHours} 小时`}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                    {gpus.length > 0 ? (
+                      <div
+                        className={cn(
+                          adminGroupedCardRowClass,
+                          "flex min-h-0 flex-col gap-1.5 py-2.5",
+                        )}
+                      >
+                        <span className="text-[13px] font-medium text-[var(--label-2)]">GPU</span>
+                        <div className="space-y-1.5">
+                          {gpus.map((gpu) => {
+                            const gpuName = gpu.name?.trim() || `GPU #${gpu.index}`;
+                            const vramTotal = Number(gpu.memory_total || 0);
+                            const vramUsed = Number(gpu.memory_used || 0);
+                            const util = Number.isFinite(gpu.utilization_percent)
+                              ? `${gpu.utilization_percent.toFixed(0)}%`
+                              : "";
+                            const temp =
+                              typeof gpu.temperature_c === "number" && gpu.temperature_c > 0
+                                ? `${Math.round(gpu.temperature_c)}°C`
+                                : "";
+                            return (
+                              <div
+                                key={`${gpu.id || gpu.index}`}
+                                className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
+                              >
+                                <span
+                                  className="min-w-0 truncate font-medium text-[var(--label-1)]"
+                                  data-admin-i18n-skip=""
+                                  title={gpuName}
+                                >
+                                  {gpuName}
+                                </span>
+                                <span className="data-text ml-auto flex shrink-0 flex-wrap items-center gap-2 text-[var(--label-2)]">
+                                  {util ? <span>{util}</span> : null}
+                                  {vramTotal > 0 ? (
+                                    <span>
+                                      {`${formatBinaryBytes(vramUsed)} / ${formatBinaryBytes(vramTotal)}`}
+                                    </span>
+                                  ) : null}
+                                  {temp ? (
+                                    <span className="text-[var(--label-3)]">{temp}</span>
+                                  ) : null}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                  </AdminGroupedCard>
+                </div>
+              );
+            })()}
+
             <section>
               <h3 className="text-sm font-semibold text-[var(--label-1)]">
                 Agent 更新
@@ -2168,17 +2505,35 @@ export default function ServerManagement({
                     id="node-region"
                     name="node-region"
                     autoComplete="off"
-                    maxLength={2}
+                    maxLength={32}
                     className={adminInputClass}
                     value={form.region}
                     disabled={editorInputDisabled}
-                    onChange={(event) =>
-                      updateFormField(
-                        "region",
-                        event.target.value.replace(/[^a-zA-Z]/g, "").toUpperCase(),
-                      )
-                    }
+                    onChange={(event) => updateFormField("region", event.target.value)}
+                    onBlur={() => {
+                      const normalized = normalizeRegionInput(form.region);
+                      if (normalized && normalized !== form.region) {
+                        updateFormField("region", normalized);
+                      }
+                    }}
                     placeholder="两位代码，如 SG / JP / HK"
+                  />
+                </AdminKVField>
+                <AdminKVField label="虚拟化" htmlFor="node-virtualization">
+                  <Input
+                    id="node-virtualization"
+                    name="node-virtualization"
+                    autoComplete="off"
+                    maxLength={64}
+                    className={adminInputClass}
+                    value={form.virtualization}
+                    disabled={editorInputDisabled}
+                    onChange={(event) => updateFormField("virtualization", event.target.value)}
+                    placeholder={
+                      editingNode.stats?.virtualization?.trim()
+                        ? `留空默认使用自动检测（${editingNode.stats.virtualization.trim()}），填 none 隐藏`
+                        : "留空自动检测（如 KVM / Xen / LXC；物理机自动隐藏）"
+                    }
                   />
                 </AdminKVField>
                 <AdminKVField label="磁盘类型" htmlFor="node-disk-type">
@@ -2190,8 +2545,38 @@ export default function ServerManagement({
                     value={form.diskType}
                     disabled={editorInputDisabled}
                     onChange={(event) => updateFormField("diskType", event.target.value)}
-                    placeholder="NVMe / SSD / HDD"
+                    placeholder={
+                      editingNode.stats?.disk_type?.trim()
+                        ? `留空默认使用自动检测（${editingNode.stats.disk_type.trim()}）`
+                        : "留空自动检测（如 NVMe / SSD / HDD）"
+                    }
                   />
+                </AdminKVField>
+                <AdminKVField label="硬盘检测周期" htmlFor="node-disk-check-interval">
+                  <Select
+                    value={form.diskCheckIntervalSec}
+                    onValueChange={(value) => {
+                      if (editorInputDisabled || value === null) {
+                        return;
+                      }
+                      updateFormField(
+                        "diskCheckIntervalSec",
+                        normalizeDiskCheckIntervalInput(Number(value)),
+                      );
+                    }}
+                    disabled={editorInputDisabled}
+                  >
+                    <SelectTrigger id="node-disk-check-interval" className={adminSelectTriggerClass}>
+                      <SelectValue>
+                        {DISK_CHECK_INTERVAL_LABELS[form.diskCheckIntervalSec]}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent className={adminSelectContentClass}>
+                      <SelectItem value="86400">1 天</SelectItem>
+                      <SelectItem value="604800">1 周</SelectItem>
+                      <SelectItem value="2592000">1 个月</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </AdminKVField>
                 <AdminKVField label="带宽（Mbps）" htmlFor="node-net-speed">
                   <Input
@@ -2509,12 +2894,60 @@ export default function ServerManagement({
               )}
             </section>
 
-            {/* A-02 流量配额：一行三列（配额 + 单位 / 计算方式 / 重置日）。 */}
+            {/* A-02 流量配额：本周期用量概览 + 两行输入布局，适配 560px 抽屉不截断标签。 */}
             <section>
               <h3 className="text-sm font-semibold text-[var(--label-1)]">
                 流量配额
               </h3>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.8fr)]">
+              {(() => {
+                const usedBytes = Number(editingNode.traffic_used_bytes || 0);
+                const limitBytes = Number(editingNode.traffic_limit_bytes || 0);
+                const cycleStart = Number(editingNode.traffic_cycle_start || 0);
+                const hasUsageInfo = usedBytes > 0 || limitBytes > 0 || cycleStart > 0;
+                if (!hasUsageInfo) {
+                  return null;
+                }
+                const ratioPct = limitBytes > 0 ? Math.min(100, Math.max(0, (usedBytes / limitBytes) * 100)) : 0;
+                const cycleStartText =
+                  cycleStart > 0
+                    ? new Date(cycleStart * 1000).toLocaleDateString("zh-CN")
+                    : "";
+                return (
+                  <div className="space-y-2 rounded-[var(--r-md)] bg-[var(--surface-sunken)] px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                      <span className="font-medium text-[var(--label-2)]">本周期用量</span>
+                      <span className="data-text text-[var(--label-1)]">
+                        {limitBytes > 0
+                          ? `${formatDecimalBytes(usedBytes)} / ${formatDecimalBytes(limitBytes)} (${ratioPct.toFixed(1)}%)`
+                          : formatDecimalBytes(usedBytes)}
+                      </span>
+                    </div>
+                    {limitBytes > 0 ? (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--meter-track)]">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{
+                            width: `${ratioPct}%`,
+                            background:
+                              ratioPct >= 90
+                                ? "var(--meter-hot)"
+                                : ratioPct >= 80
+                                  ? "var(--warn)"
+                                  : "var(--meter-net)",
+                          }}
+                        />
+                      </div>
+                    ) : null}
+                    {cycleStartText ? (
+                      <p className="text-[11px] text-[var(--label-3)]">
+                        <span>周期起始：</span>
+                        <span className="data-text">{cycleStartText}</span>
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })()}
+              <div className="space-y-3">
                 <AdminKVField label="配额" htmlFor="node-traffic-limit">
                   {/* 数字输入 + 紧贴右侧的单位 Select，共用外框与圆角，中间 1px 分隔。 */}
                   <div className="flex h-9 w-full items-stretch overflow-hidden rounded-lg border border-[var(--cm-control-border)] bg-[var(--cm-control-bg)] transition-colors focus-within:border-[var(--primary)] focus-within:ring-[3px] focus-within:ring-[var(--primary-ring)]">
@@ -2544,7 +2977,7 @@ export default function ServerManagement({
                     >
                       <SelectTrigger
                         aria-label="单位"
-                        className="h-auto w-[68px] shrink-0 rounded-none border-0 border-l border-[var(--hairline)] bg-transparent shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
+                        className="h-auto w-[72px] shrink-0 rounded-none border-0 border-l border-[var(--hairline)] bg-transparent shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
                       >
                         <SelectValue>{form.trafficLimitUnit}</SelectValue>
                       </SelectTrigger>
@@ -2558,53 +2991,55 @@ export default function ServerManagement({
                     </Select>
                   </div>
                 </AdminKVField>
-                <AdminKVField label="计算方式" htmlFor="node-traffic-limit-type">
-                  <Select
-                    value={form.trafficLimitType}
-                    onValueChange={(value) => {
-                      if (editorInputDisabled || value === null) {
-                        return;
-                      }
-                      updateFormField("trafficLimitType", normalizeTrafficLimitTypeInput(value));
-                    }}
-                    disabled={quotaEmpty || editorInputDisabled}
-                  >
-                    <SelectTrigger id="node-traffic-limit-type" className={adminSelectTriggerClass}>
-                      <SelectValue>
-                        {TRAFFIC_LIMIT_TYPE_LABELS[form.trafficLimitType]}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent className={adminSelectContentClass}>
-                      <SelectItem value="sum">上下行合计</SelectItem>
-                      <SelectItem value="max">取较大值</SelectItem>
-                      <SelectItem value="up">仅上行</SelectItem>
-                      <SelectItem value="down">仅下行</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </AdminKVField>
-                <AdminKVField label="重置日" htmlFor="node-traffic-reset-day">
-                  <Select
-                    value={form.trafficResetDay}
-                    onValueChange={(value) => {
-                      if (editorInputDisabled || value === null) {
-                        return;
-                      }
-                      updateFormField("trafficResetDay", value);
-                    }}
-                    disabled={quotaEmpty || editorInputDisabled}
-                  >
-                    <SelectTrigger id="node-traffic-reset-day" className={adminSelectTriggerClass}>
-                      <SelectValue>{`每月 ${form.trafficResetDay} 日`}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent className={adminSelectContentClass}>
-                      {Array.from({ length: 28 }, (_, index) => index + 1).map((day) => (
-                        <SelectItem key={day} value={String(day)}>
-                          {`每月 ${day} 日`}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </AdminKVField>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <AdminKVField label="计算方式" htmlFor="node-traffic-limit-type">
+                    <Select
+                      value={form.trafficLimitType}
+                      onValueChange={(value) => {
+                        if (editorInputDisabled || value === null) {
+                          return;
+                        }
+                        updateFormField("trafficLimitType", normalizeTrafficLimitTypeInput(value));
+                      }}
+                      disabled={quotaEmpty || editorInputDisabled}
+                    >
+                      <SelectTrigger id="node-traffic-limit-type" className={cn(adminSelectTriggerClass, "w-full")}>
+                        <SelectValue>
+                          {TRAFFIC_LIMIT_TYPE_LABELS[form.trafficLimitType]}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent className={adminSelectContentClass}>
+                        <SelectItem value="sum">上下行合计</SelectItem>
+                        <SelectItem value="max">取较大值</SelectItem>
+                        <SelectItem value="up">仅上行</SelectItem>
+                        <SelectItem value="down">仅下行</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </AdminKVField>
+                  <AdminKVField label="重置日" htmlFor="node-traffic-reset-day">
+                    <Select
+                      value={form.trafficResetDay}
+                      onValueChange={(value) => {
+                        if (editorInputDisabled || value === null) {
+                          return;
+                        }
+                        updateFormField("trafficResetDay", value);
+                      }}
+                      disabled={quotaEmpty || editorInputDisabled}
+                    >
+                      <SelectTrigger id="node-traffic-reset-day" className={cn(adminSelectTriggerClass, "w-full")}>
+                        <SelectValue>{`每月 ${form.trafficResetDay} 日`}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent className={adminSelectContentClass}>
+                        {Array.from({ length: 28 }, (_, index) => index + 1).map((day) => (
+                          <SelectItem key={day} value={String(day)}>
+                            {`每月 ${day} 日`}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </AdminKVField>
+                </div>
               </div>
             </section>
 
@@ -2663,7 +3098,7 @@ export default function ServerManagement({
                                   ? "bg-primary text-primary-foreground"
                                   : "text-slate-700 hover:bg-white dark:text-neutral-200 dark:hover:bg-[var(--surface-3)]"
                               }`}
-                              disabled={tagSelectedCount > 0 || editorInputDisabled}
+                              disabled={editorInputDisabled}
                               onClick={() => handleToggleGroupSelection(item.group)}
                             >
                               <span className="flex items-center gap-2">
@@ -2700,7 +3135,7 @@ export default function ServerManagement({
                                           ? "bg-primary text-primary-foreground"
                                           : "text-slate-600 hover:bg-white dark:text-neutral-300 dark:hover:bg-[var(--surface-3)]"
                                       }`}
-                                      disabled={groupSelected || editorInputDisabled}
+                                      disabled={editorInputDisabled}
                                       onClick={() => handleToggleGroupSelection(value)}
                                     >
                                       <span className="truncate">{tag}</span>

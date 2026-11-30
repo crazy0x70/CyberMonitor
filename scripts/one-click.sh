@@ -315,6 +315,53 @@ uninstall_server() {
 
 # ---------- Agent ----------
 
+# 尽力安装 smartmontools 以支持硬盘 SMART 通电时间与累计读写采集；失败不阻塞 Agent 安装或升级。
+ensure_smartmontools() {
+  if command -v smartctl >/dev/null 2>&1 ||
+    [[ -x /opt/homebrew/sbin/smartctl ]] || [[ -x /opt/homebrew/bin/smartctl ]] ||
+    [[ -x /usr/local/sbin/smartctl ]] || [[ -x /usr/local/bin/smartctl ]]; then
+    return 0
+  fi
+  echo "正在尝试安装 smartmontools（用于采集硬盘 SMART 信息，失败不影响 Agent 运行）..."
+  if [[ "${OS}" == "linux" ]]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends smartmontools) ||
+        echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -Sy --noconfirm --needed smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    elif command -v zypper >/dev/null 2>&1; then
+      zypper --non-interactive install -y smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+    else
+      echo "警告: 未识别的包管理器，跳过 smartmontools 安装" >&2
+    fi
+  elif [[ "${OS}" == "darwin" ]]; then
+    local brew_bin=""
+    brew_bin="$(command -v brew 2>/dev/null || true)"
+    if [[ -z "${brew_bin}" ]]; then
+      for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+        if [[ -x "${candidate}" ]]; then
+          brew_bin="${candidate}"
+          break
+        fi
+      done
+    fi
+    if [[ -n "${brew_bin}" ]]; then
+      if [[ "$(id -u)" -ne 0 ]]; then
+        "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        sudo -u "${SUDO_USER}" "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      fi
+    fi
+  fi
+  return 0
+}
+
 install_agent() {
   local server_url="${1%/}" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version
   [[ -n "${server_url}" ]] || die "缺少 --server-url"
@@ -331,13 +378,15 @@ install_agent() {
 
   # 用接入 Token 换取本节点专属凭据。
   local response node_token
-  response="$(curl -fsS -X POST -H "X-AGENT-TOKEN: ${token}" \
-    "${server_url}/api/v1/agent/register?node_id=${node_id}")" ||
+  response="$(curl -fsS -G -X POST -H "X-AGENT-TOKEN: ${token}" \
+    --data-urlencode "node_id=${node_id}" \
+    "${server_url}/api/v1/agent/register")" ||
     die "注册失败，请检查 Server 地址与 Agent Token"
   node_token="$(printf '%s' "${response}" | sed -n 's/.*"agent_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
   [[ -n "${node_token}" ]] || die "注册失败：服务端未返回节点凭据"
 
   download_binary agent "${version}"
+  ensure_smartmontools
   (
     umask 077
     printf '%s\n' "${node_id}" >"${id_file}"
@@ -367,6 +416,9 @@ upgrade() {
   [[ -x "${INSTALL_DIR}/cyber-monitor-${type}" ]] || die "未找到已安装的 ${type}: ${INSTALL_DIR}/cyber-monitor-${type}"
   version="$(resolve_version "$2")"
   download_binary "${type}" "${version}"
+  if [[ "${type}" == "agent" ]]; then
+    ensure_smartmontools
+  fi
   restart_service "${type}"
   echo "CyberMonitor ${type} 已升级到 ${version}"
 }

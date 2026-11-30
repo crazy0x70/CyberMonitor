@@ -1,0 +1,696 @@
+package metrics
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"cyber_monitor/internal/cmdutil"
+)
+
+const windowsGPUDynamicThrottleInterval = 15 * time.Second
+
+type windowsGPUStaticAdapter struct {
+	Index             int
+	ID                string
+	Name              string
+	Vendor            string
+	DriverVersion     string
+	DriverDate        string
+	DirectXVersion    string
+	MemoryTotal       uint64
+	SharedMemoryTotal uint64
+}
+
+type windowsGPUStaticPayload struct {
+	SharedMemoryTotal uint64                       `json:"shared_memory_total"`
+	DirectXRegVersion string                       `json:"directx_reg_version"`
+	Adapters          []windowsGPUStaticRawAdapter `json:"adapters"`
+}
+
+type windowsGPUStaticRawAdapter struct {
+	Name          string `json:"name"`
+	Vendor        string `json:"vendor"`
+	PNPDeviceID   string `json:"pnp_device_id"`
+	DriverVersion string `json:"driver_version"`
+	DriverDate    string `json:"driver_date"`
+	MemoryBytes   uint64 `json:"memory_bytes"`
+}
+
+type windowsGPUDynamicPayload struct {
+	Engines []windowsGPUEngineSample `json:"engines"`
+	Memory  []windowsGPUMemorySample `json:"memory"`
+}
+
+type windowsGPUEngineSample struct {
+	Name        string  `json:"name"`
+	Utilization float64 `json:"utilization"`
+}
+
+type windowsGPUMemorySample struct {
+	Name           string `json:"name"`
+	DedicatedUsage uint64 `json:"dedicated_usage"`
+	SharedUsage    uint64 `json:"shared_usage"`
+}
+
+type windowsGPUDynamicAgg struct {
+	Engine3D     *float64
+	EngineCopy   *float64
+	EngineEncode *float64
+	EngineDecode *float64
+	EngineOther  *float64
+	DedicatedUse uint64
+	SharedUse    uint64
+}
+
+const windowsGPUStaticPS = `
+$ErrorActionPreference = 'SilentlyContinue'
+$sys = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1
+$sharedTotal = 0
+if ($sys -and $sys.TotalPhysicalMemory) {
+  $sharedTotal = [uint64]([math]::Floor([double]$sys.TotalPhysicalMemory / 2))
+}
+$dxReg = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\DirectX' -Name 'Version' -ErrorAction SilentlyContinue).Version
+$regMap = @{}
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+  $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+  if ($p -and $p.DriverDesc) {
+    $mem = 0
+    if ($p.'HardwareInformation.qwMemorySize' -is [uint64] -or $p.'HardwareInformation.qwMemorySize' -is [int64] -or $p.'HardwareInformation.qwMemorySize' -is [int]) {
+      $mem = [uint64]$p.'HardwareInformation.qwMemorySize'
+    } elseif ($p.'HardwareInformation.MemorySize' -is [byte[]] -and $p.'HardwareInformation.MemorySize'.Length -ge 4) {
+      $mem = [uint64][BitConverter]::ToUInt32($p.'HardwareInformation.MemorySize', 0)
+    } elseif ($p.'HardwareInformation.MemorySize') {
+      $mem = [uint64]$p.'HardwareInformation.MemorySize'
+    }
+    $key = ([string]$p.DriverDesc).Trim().ToLowerInvariant()
+    if (-not $regMap.ContainsKey($key) -or $mem -gt $regMap[$key].mem) {
+      $regMap[$key] = @{ mem = $mem; ver = [string]$p.DriverVersion; date = [string]$p.DriverDate }
+    }
+  }
+}
+$adapters = @()
+Get-CimInstance Win32_VideoController | ForEach-Object {
+  $name = [string]$_.Name
+  $key = $name.Trim().ToLowerInvariant()
+  $mem = 0
+  if ($_.AdapterRAM) { $mem = [uint64]$_.AdapterRAM }
+  $ver = [string]$_.DriverVersion
+  $dateStr = ''
+  if ($_.DriverDate) {
+    try { $dateStr = ([datetime]$_.DriverDate).ToString('yyyy-MM-dd') } catch {}
+  }
+  if ($regMap.ContainsKey($key)) {
+    if ($regMap[$key].mem -gt $mem) { $mem = $regMap[$key].mem }
+    if (-not $ver -and $regMap[$key].ver) { $ver = $regMap[$key].ver }
+  }
+  $adapters += [PSCustomObject]@{
+    name = $name
+    vendor = [string]$_.AdapterCompatibility
+    pnp_device_id = [string]$_.PNPDeviceID
+    driver_version = $ver
+    driver_date = $dateStr
+    memory_bytes = $mem
+  }
+}
+[PSCustomObject]@{
+  shared_memory_total = $sharedTotal
+  directx_reg_version = [string]$dxReg
+  adapters = $adapters
+} | ConvertTo-Json -Depth 4 -Compress
+`
+
+const windowsGPUDynamicPS = `
+$ErrorActionPreference = 'SilentlyContinue'
+$engines = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | ForEach-Object {
+  [PSCustomObject]@{
+    name = [string]$_.Name
+    utilization = [double]$_.UtilizationPercentage
+  }
+})
+$memory = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | ForEach-Object {
+  [PSCustomObject]@{
+    name = [string]$_.Name
+    dedicated_usage = [uint64]$_.DedicatedUsage
+    shared_usage = [uint64]$_.SharedUsage
+  }
+})
+[PSCustomObject]@{
+  engines = $engines
+  memory = $memory
+} | ConvertTo-Json -Depth 4 -Compress
+`
+
+var winPhysIdxRe = regexp.MustCompile(`(?i)phys_(\d+)`)
+var winEngTypeRe = regexp.MustCompile(`(?i)engtype_([a-z0-9_]+)`)
+
+func isIgnoredVirtualGPUName(name, vendor string) bool {
+	combined := strings.ToLower(strings.TrimSpace(name + " " + vendor))
+	if combined == "" {
+		return true
+	}
+	ignored := []string{
+		"microsoft basic display",
+		"microsoft hyper-v",
+		"microsoft remote display",
+		"remote desktop",
+		"parsec virtual",
+		"virtual desktop monitor",
+		"vmware svga",
+		"red hat qxl",
+		"virtio",
+		"citrix",
+		"aspeed",
+		"matrox g200",
+		"bochs",
+		"cirrus",
+		"oray",
+		"sunlogin",
+		"todesk",
+	}
+	for _, token := range ignored {
+		if strings.Contains(combined, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeGPUVendor(raw, name string) string {
+	combined := strings.ToLower(strings.TrimSpace(raw + " " + name))
+	switch {
+	case strings.Contains(combined, "nvidia") || strings.Contains(combined, "geforce") || strings.Contains(combined, "quadro") || strings.Contains(combined, "tesla"):
+		return "NVIDIA"
+	case strings.Contains(combined, "amd") || strings.Contains(combined, "ati") || strings.Contains(combined, "radeon"):
+		return "AMD"
+	case strings.Contains(combined, "intel") || strings.Contains(combined, "arc ") || strings.Contains(combined, "iris") || strings.Contains(combined, "uhd graphics"):
+		return "Intel"
+	case strings.Contains(combined, "apple"):
+		return "Apple"
+	default:
+		return cleanGPUText(raw, 64)
+	}
+}
+
+func inferWindowsDirectXVersion(driverVersion, dxRegVersion string) string {
+	ver := strings.TrimSpace(driverVersion)
+	if ver != "" {
+		parts := strings.Split(ver, ".")
+		if major, err := strconv.Atoi(parts[0]); err == nil {
+			// WDDM 2.0+ (driver major >= 20) on Windows 10/11 corresponds to DirectX 12.
+			if major >= 20 {
+				return "12"
+			}
+			if major >= 10 {
+				return "11"
+			}
+		}
+	}
+	if strings.HasPrefix(strings.TrimSpace(dxRegVersion), "4.09") {
+		return "12"
+	}
+	return ""
+}
+
+func parseWindowsGPUStaticJSON(raw string) ([]windowsGPUStaticAdapter, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var payload windowsGPUStaticPayload
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		// Handle single-object adapters when PowerShell emits an object instead of array.
+		var alt struct {
+			SharedMemoryTotal uint64                     `json:"shared_memory_total"`
+			DirectXRegVersion string                     `json:"directx_reg_version"`
+			Adapters          windowsGPUStaticRawAdapter `json:"adapters"`
+		}
+		if err2 := json.Unmarshal([]byte(trimmed), &alt); err2 != nil {
+			return nil, err
+		}
+		payload.SharedMemoryTotal = alt.SharedMemoryTotal
+		payload.DirectXRegVersion = alt.DirectXRegVersion
+		if strings.TrimSpace(alt.Adapters.Name) != "" {
+			payload.Adapters = []windowsGPUStaticRawAdapter{alt.Adapters}
+		}
+	}
+	adapters := make([]windowsGPUStaticAdapter, 0, len(payload.Adapters))
+	for _, rawAdapter := range payload.Adapters {
+		name := cleanGPUText(rawAdapter.Name, 160)
+		vendor := normalizeGPUVendor(rawAdapter.Vendor, name)
+		if name == "" || isIgnoredVirtualGPUName(name, vendor) {
+			continue
+		}
+		driverVer := cleanGPUText(rawAdapter.DriverVersion, 64)
+		adapters = append(adapters, windowsGPUStaticAdapter{
+			Index:             len(adapters),
+			ID:                cleanGPUText(rawAdapter.PNPDeviceID, 128),
+			Name:              name,
+			Vendor:            vendor,
+			DriverVersion:     driverVer,
+			DriverDate:        cleanGPUText(rawAdapter.DriverDate, 32),
+			DirectXVersion:    inferWindowsDirectXVersion(driverVer, payload.DirectXRegVersion),
+			MemoryTotal:       rawAdapter.MemoryBytes,
+			SharedMemoryTotal: payload.SharedMemoryTotal,
+		})
+	}
+	return adapters, nil
+}
+
+func parseWindowsGPUDynamicJSON(raw string) (map[int]*windowsGPUDynamicAgg, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var payload windowsGPUDynamicPayload
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return nil, err
+	}
+	result := make(map[int]*windowsGPUDynamicAgg)
+	getAgg := func(phys int) *windowsGPUDynamicAgg {
+		agg, ok := result[phys]
+		if !ok {
+			agg = &windowsGPUDynamicAgg{}
+			result[phys] = agg
+		}
+		return agg
+	}
+	addEngine := func(dst **float64, val float64) {
+		if val < 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+			return
+		}
+		if *dst == nil {
+			v := clampPercent(val)
+			*dst = &v
+			return
+		}
+		v := clampPercent(**dst + val)
+		*dst = &v
+	}
+
+	for _, e := range payload.Engines {
+		phys := extractWindowsPhysIndex(e.Name)
+		agg := getAgg(phys)
+		engMatch := winEngTypeRe.FindStringSubmatch(e.Name)
+		if len(engMatch) < 2 {
+			addEngine(&agg.EngineOther, e.Utilization)
+			continue
+		}
+		engType := strings.ToLower(engMatch[1])
+		switch {
+		case engType == "3d" || strings.HasPrefix(engType, "3d_"):
+			addEngine(&agg.Engine3D, e.Utilization)
+		case engType == "copy" || strings.HasPrefix(engType, "copy"):
+			addEngine(&agg.EngineCopy, e.Utilization)
+		case strings.HasPrefix(engType, "videoencode") || strings.HasPrefix(engType, "encode"):
+			addEngine(&agg.EngineEncode, e.Utilization)
+		case strings.HasPrefix(engType, "videodecode") || strings.HasPrefix(engType, "decode"):
+			addEngine(&agg.EngineDecode, e.Utilization)
+		default:
+			addEngine(&agg.EngineOther, e.Utilization)
+		}
+	}
+
+	for _, m := range payload.Memory {
+		phys := extractWindowsPhysIndex(m.Name)
+		agg := getAgg(phys)
+		if m.DedicatedUsage > agg.DedicatedUse {
+			agg.DedicatedUse = m.DedicatedUsage
+		}
+		if m.SharedUsage > agg.SharedUse {
+			agg.SharedUse = m.SharedUsage
+		}
+	}
+	return result, nil
+}
+
+func extractWindowsPhysIndex(name string) int {
+	if match := winPhysIdxRe.FindStringSubmatch(name); len(match) >= 2 {
+		if idx, err := strconv.Atoi(match[1]); err == nil && idx >= 0 {
+			return idx
+		}
+	}
+	return 0
+}
+
+func mergeWindowsAndNVIDIAGPUs(
+	staticAdapters []windowsGPUStaticAdapter,
+	dynamic map[int]*windowsGPUDynamicAgg,
+	nvidiaGPUs []GPUInfo,
+	includeStatic bool,
+) []GPUInfo {
+	if len(staticAdapters) == 0 {
+		return nvidiaGPUs
+	}
+
+	usedNV := make([]bool, len(nvidiaGPUs))
+	findNVIDIA := func(adapter windowsGPUStaticAdapter) *GPUInfo {
+		targetName := strings.ToLower(strings.TrimSpace(adapter.Name))
+		for i := range nvidiaGPUs {
+			if usedNV[i] {
+				continue
+			}
+			nvName := strings.ToLower(strings.TrimSpace(nvidiaGPUs[i].Name))
+			if nvName != "" && targetName != "" && (nvName == targetName || strings.Contains(targetName, nvName) || strings.Contains(nvName, targetName)) {
+				usedNV[i] = true
+				return &nvidiaGPUs[i]
+			}
+		}
+		if adapter.Vendor == "NVIDIA" {
+			for i := range nvidiaGPUs {
+				if !usedNV[i] {
+					usedNV[i] = true
+					return &nvidiaGPUs[i]
+				}
+			}
+		}
+		return nil
+	}
+
+	out := make([]GPUInfo, 0, len(staticAdapters))
+	for i, adapter := range staticAdapters {
+		gpu := GPUInfo{
+			Index:             i,
+			ID:                adapter.ID,
+			MemoryTotal:       adapter.MemoryTotal,
+			SharedMemoryTotal: adapter.SharedMemoryTotal,
+		}
+		if includeStatic {
+			gpu.Name = adapter.Name
+			gpu.Vendor = adapter.Vendor
+			gpu.DriverVersion = adapter.DriverVersion
+			gpu.DriverDate = adapter.DriverDate
+			gpu.DirectXVersion = adapter.DirectXVersion
+		}
+
+		if agg, ok := dynamic[i]; ok && agg != nil {
+			gpu.Engine3DPercent = sanitizeOptionalPercentPtr(agg.Engine3D)
+			gpu.EngineCopyPercent = sanitizeOptionalPercentPtr(agg.EngineCopy)
+			gpu.EngineVideoEncodePercent = sanitizeOptionalPercentPtr(agg.EngineEncode)
+			gpu.EngineVideoDecodePercent = sanitizeOptionalPercentPtr(agg.EngineDecode)
+			maxUtil := 0.0
+			for _, ptr := range []*float64{agg.Engine3D, agg.EngineCopy, agg.EngineEncode, agg.EngineDecode, agg.EngineOther} {
+				if ptr != nil && *ptr > maxUtil {
+					maxUtil = *ptr
+				}
+			}
+			gpu.UtilizationPercent = clampPercent(maxUtil)
+			gpu.MemoryUsed = agg.DedicatedUse
+			gpu.SharedMemoryUsed = agg.SharedUse
+		}
+
+		if nv := findNVIDIA(adapter); nv != nil {
+			if nv.ID != "" {
+				gpu.ID = nv.ID
+			}
+			if nv.MemoryTotal > 0 {
+				gpu.MemoryTotal = nv.MemoryTotal
+			}
+			if gpu.MemoryUsed == 0 && nv.MemoryUsed > 0 {
+				gpu.MemoryUsed = nv.MemoryUsed
+			}
+			if nv.TemperatureC > 0 {
+				gpu.TemperatureC = nv.TemperatureC
+			}
+			if nv.PowerW > 0 {
+				gpu.PowerW = nv.PowerW
+			}
+			if gpu.UtilizationPercent == 0 && nv.UtilizationPercent > 0 {
+				gpu.UtilizationPercent = nv.UtilizationPercent
+			}
+			if gpu.EngineVideoEncodePercent == nil && nv.EngineVideoEncodePercent != nil {
+				gpu.EngineVideoEncodePercent = sanitizeOptionalPercentPtr(nv.EngineVideoEncodePercent)
+			}
+			if gpu.EngineVideoDecodePercent == nil && nv.EngineVideoDecodePercent != nil {
+				gpu.EngineVideoDecodePercent = sanitizeOptionalPercentPtr(nv.EngineVideoDecodePercent)
+			}
+			if includeStatic && gpu.DriverVersion == "" && nv.DriverVersion != "" {
+				gpu.DriverVersion = nv.DriverVersion
+			}
+		}
+
+		if gpu.MemoryTotal > 0 {
+			if gpu.MemoryUsed > gpu.MemoryTotal {
+				gpu.MemoryUsed = gpu.MemoryTotal
+			}
+			gpu.MemoryFree = gpu.MemoryTotal - gpu.MemoryUsed
+			gpu.MemoryUsedPercent = clampPercent(float64(gpu.MemoryUsed) * 100 / float64(gpu.MemoryTotal))
+		}
+		out = append(out, gpu)
+	}
+	return out
+}
+
+func runPowerShellJSON(timeout time.Duration, script string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmdutil.HideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func (c *Collector) collectWindowsGPUs(now time.Time, nvidiaPath string, includeStatic bool) ([]GPUInfo, error) {
+	needStatic := !c.winGPUChecked || includeStatic || now.Sub(c.winGPUAdaptersAt) >= defaultStaticInfoRefreshInterval
+	if needStatic {
+		raw, err := runPowerShellJSON(3*time.Second, windowsGPUStaticPS)
+		if err == nil {
+			if adapters, parseErr := parseWindowsGPUStaticJSON(raw); parseErr == nil {
+				c.winGPUAdapters = adapters
+				c.winGPUAdaptersAt = now
+				c.winGPUChecked = true
+			} else if !c.winGPUChecked || len(c.winGPUAdapters) == 0 {
+				c.winGPUAdaptersAt = now.Add(-defaultStaticInfoRefreshInterval + 60*time.Second)
+				c.winGPUChecked = true
+			}
+		} else if !c.winGPUChecked || len(c.winGPUAdapters) == 0 {
+			c.winGPUAdaptersAt = now.Add(-defaultStaticInfoRefreshInterval + 60*time.Second)
+			c.winGPUChecked = true
+		}
+	}
+
+	if len(c.winGPUAdapters) == 0 && nvidiaPath == "" {
+		return nil, nil
+	}
+
+	var nvidiaGPUs []GPUInfo
+	if nvidiaPath != "" {
+		if nv, err := runNVIDIAGPUSample(nvidiaPath, true); err == nil {
+			nvidiaGPUs = nv
+		}
+	}
+
+	var dynamic map[int]*windowsGPUDynamicAgg
+	if len(c.winGPUAdapters) > 0 {
+		needDynamic := len(nvidiaGPUs) == 0 || c.winGPUDynamicAt.IsZero() || now.Sub(c.winGPUDynamicAt) >= windowsGPUDynamicThrottleInterval
+		if needDynamic {
+			if rawDyn, err := runPowerShellJSON(2500*time.Millisecond, windowsGPUDynamicPS); err == nil {
+				if parsed, parseErr := parseWindowsGPUDynamicJSON(rawDyn); parseErr == nil {
+					c.winGPUDynamic = parsed
+					c.winGPUDynamicAt = now
+				}
+			}
+		}
+		dynamic = c.winGPUDynamic
+	}
+
+	return mergeWindowsAndNVIDIAGPUs(c.winGPUAdapters, dynamic, nvidiaGPUs, includeStatic), nil
+}
+
+// collectLinuxSysfsGPUs inspects <hostRoot>/sys/class/drm/card* for hardware AMD/Intel/NVIDIA GPUs
+// when nvidia-smi is unavailable, skipping virtual/BMC VGA adapters (QEMU/VirtIO/ASPEED/Matrox).
+func collectLinuxSysfsGPUs(hostRoot string, includeStatic bool) ([]GPUInfo, error) {
+	return collectLinuxSysfsGPUsWithOptions(hostRoot, includeStatic, true)
+}
+
+func collectLinuxSysfsGPUsWithOptions(hostRoot string, includeStatic bool, includeNVIDIA bool) ([]GPUInfo, error) {
+	root := strings.TrimSpace(hostRoot)
+	if root == "" {
+		root = "/"
+	}
+	drmDir := filepath.Join(root, "sys", "class", "drm")
+	entries, err := os.ReadDir(drmDir)
+	if err != nil {
+		return nil, nil
+	}
+	cardNames := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "card") || strings.Contains(name, "-") {
+			continue
+		}
+		if _, err := strconv.Atoi(strings.TrimPrefix(name, "card")); err != nil {
+			continue
+		}
+		cardNames = append(cardNames, name)
+	}
+	sort.Strings(cardNames)
+
+	gpus := make([]GPUInfo, 0, len(cardNames))
+	for _, cardName := range cardNames {
+		devDir := filepath.Join(drmDir, cardName, "device")
+		vendorHex := strings.ToLower(strings.TrimSpace(readSmallTextFile(filepath.Join(devDir, "vendor"), 64)))
+		var vendor string
+		switch vendorHex {
+		case "0x1002":
+			vendor = "AMD"
+		case "0x8086":
+			vendor = "Intel"
+		case "0x10de":
+			if !includeNVIDIA {
+				continue
+			}
+			vendor = "NVIDIA"
+		default:
+			// Ignore ASPEED (0x1a03), Matrox (0x102b), QEMU/Bochs (0x1234), VirtIO (0x1af4), QXL (0x1b36), VMware (0x15ad), Hyper-V (0x1414), etc.
+			continue
+		}
+
+		vramTotal, hasVRAMTotal := readSysfsUint64(filepath.Join(devDir, "mem_info_vram_total"))
+		vramUsed, _ := readSysfsUint64(filepath.Join(devDir, "mem_info_vram_used"))
+		gttTotal, _ := readSysfsUint64(filepath.Join(devDir, "mem_info_gtt_total"))
+		gttUsed, _ := readSysfsUint64(filepath.Join(devDir, "mem_info_gtt_used"))
+		busyPct, hasBusy := readSysfsFloat64(filepath.Join(devDir, "gpu_busy_percent"))
+		tempC, powerW, hasHwmon := readLinuxGPUHwmon(devDir)
+		hasGT := pathExists(filepath.Join(drmDir, cardName, "gt_act_freq_mhz")) || pathExists(filepath.Join(drmDir, cardName, "gt", "gt0"))
+		driverMod := strings.ToLower(readLinuxGPUDriverModule(devDir))
+		hasNVDriver := driverMod == "nvidia" || driverMod == "nouveau"
+
+		if vendor == "NVIDIA" {
+			if !hasHwmon && !hasNVDriver {
+				continue
+			}
+		} else {
+			// Require at least one real GPU telemetry source so headless server integrated graphics without sensors are not falsely shown.
+			if !hasVRAMTotal && !hasBusy && !hasHwmon && !hasGT {
+				continue
+			}
+		}
+
+		gpu := GPUInfo{
+			Index:              len(gpus),
+			ID:                 cardName,
+			UtilizationPercent: clampPercent(busyPct),
+			MemoryTotal:        vramTotal,
+			MemoryUsed:         vramUsed,
+			SharedMemoryTotal:  gttTotal,
+			SharedMemoryUsed:   gttUsed,
+			TemperatureC:       finiteNonNegative(tempC),
+			PowerW:             finiteNonNegative(powerW),
+		}
+		if gpu.MemoryTotal > 0 {
+			if gpu.MemoryUsed > gpu.MemoryTotal {
+				gpu.MemoryUsed = gpu.MemoryTotal
+			}
+			gpu.MemoryFree = gpu.MemoryTotal - gpu.MemoryUsed
+			gpu.MemoryUsedPercent = clampPercent(float64(gpu.MemoryUsed) * 100 / float64(gpu.MemoryTotal))
+		}
+		if includeStatic {
+			gpu.Vendor = vendor
+			gpu.Name = readLinuxGPUName(devDir, vendor)
+			gpu.DriverVersion = readLinuxGPUDriverVersion(root, devDir, vendor)
+		}
+		gpus = append(gpus, gpu)
+	}
+	return gpus, nil
+}
+
+func readLinuxGPUHwmon(devDir string) (tempC float64, powerW float64, found bool) {
+	hwmonDir := filepath.Join(devDir, "hwmon")
+	entries, err := os.ReadDir(hwmonDir)
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, entry := range entries {
+		dir := filepath.Join(hwmonDir, entry.Name())
+		if milliC, ok := readSysfsFloat64(filepath.Join(dir, "temp1_input")); ok && milliC > 0 {
+			tempC = milliC / 1000.0
+			found = true
+		}
+		if microW, ok := readSysfsFloat64(filepath.Join(dir, "power1_average")); ok && microW > 0 {
+			powerW = microW / 1_000_000.0
+			found = true
+		} else if microW, ok := readSysfsFloat64(filepath.Join(dir, "power1_input")); ok && microW > 0 {
+			powerW = microW / 1_000_000.0
+			found = true
+		}
+		if found {
+			break
+		}
+	}
+	return tempC, powerW, found
+}
+
+func readLinuxGPUName(devDir, vendor string) string {
+	if prod := cleanGPUText(readSmallTextFile(filepath.Join(devDir, "product_name"), 256), 160); prod != "" {
+		return prod
+	}
+	devHex := strings.TrimSpace(readSmallTextFile(filepath.Join(devDir, "device"), 64))
+	if devHex != "" {
+		return fmt.Sprintf("%s GPU (%s)", vendor, devHex)
+	}
+	return vendor + " GPU"
+}
+
+func readLinuxGPUDriverModule(devDir string) string {
+	if uevent := readSmallTextFile(filepath.Join(devDir, "uevent"), 2048); uevent != "" {
+		for _, line := range strings.Split(uevent, "\n") {
+			if strings.HasPrefix(line, "DRIVER=") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "DRIVER="))
+			}
+		}
+	}
+	return ""
+}
+
+func readLinuxGPUDriverVersion(root, devDir, vendor string) string {
+	driverMod := readLinuxGPUDriverModule(devDir)
+	if driverMod != "" {
+		if ver := cleanGPUText(readSmallTextFile(filepath.Join(root, "sys", "module", driverMod, "version"), 128), 64); ver != "" {
+			return ver
+		}
+	}
+	if rel := cleanGPUText(readSmallTextFile(filepath.Join(root, "proc", "sys", "kernel", "osrelease"), 128), 64); rel != "" {
+		if driverMod != "" {
+			return fmt.Sprintf("%s (%s)", driverMod, rel)
+		}
+		return rel
+	}
+	return cleanGPUText(vendor, 64)
+}
+
+func readSysfsUint64(path string) (uint64, bool) {
+	raw := strings.TrimSpace(readSmallTextFile(path, 128))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func readSysfsFloat64(path string) (float64, bool) {
+	raw := strings.TrimSpace(readSmallTextFile(path, 128))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}

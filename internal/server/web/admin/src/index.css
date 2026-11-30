@@ -217,7 +217,7 @@
     --muted: oklch(0.968 0.008 242);
     --muted-foreground: var(--label-2);
     /* --accent 由上方 4.1 令牌定义（主色），此处不再重复定义 */
-    --accent-foreground: oklch(0.31 0.02 246);
+    --accent-foreground: #ffffff;
     --destructive: oklch(0.62 0.19 23);
     --border: oklch(0.9 0.01 238);
     --input: oklch(0.938 0.008 238);

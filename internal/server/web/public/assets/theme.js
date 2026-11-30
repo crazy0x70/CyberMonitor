@@ -288,9 +288,35 @@ function setupGlobalMenuDismiss() {
     closeChoiceMenus();
   });
 
+  document.addEventListener("focusin", (event) => {
+    const target = event.target;
+    menuControllers.forEach((controller) => {
+      if (controller.panel.hidden) return;
+      if (
+        target !== controller.toggle &&
+        !controller.toggle.contains(target) &&
+        !controller.panel.contains(target)
+      ) {
+        controller.toggle.setAttribute("aria-expanded", "false");
+        controller.panel.hidden = true;
+      }
+    });
+  });
+
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       closeChoiceMenus(null, true);
+      return;
+    }
+    if (event.key === "Tab") {
+      const active = menuControllers.find((controller) => !controller.panel.hidden);
+      if (active) {
+        const wasInsidePanel = active.panel.contains(document.activeElement);
+        closeChoiceMenus(null, false);
+        if (wasInsidePanel && typeof active.toggle.focus === "function") {
+          active.toggle.focus({ preventScroll: true });
+        }
+      }
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -305,6 +331,10 @@ function setupGlobalMenuDismiss() {
     items[nextIndex].focus();
   });
 }
+
+window.CyberMonitorPublic = Object.assign(window.CyberMonitorPublic || {}, {
+  closeMenus: () => closeChoiceMenus(null, false),
+});
 
 function setupThemeToggle() {
   setupThemeControls();

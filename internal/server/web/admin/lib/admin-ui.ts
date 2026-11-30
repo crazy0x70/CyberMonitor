@@ -118,7 +118,7 @@ export const adminSelectTriggerClass =
   "h-9 rounded-[var(--r-md)] bg-[var(--surface-sunken)] px-3.5 text-sm text-[var(--label-1)] outline-none [transition:background-color_var(--dur-2),box-shadow_var(--dur-2)] hover:bg-[color-mix(in_oklab,var(--surface-sunken)_98%,black)] focus:bg-[var(--surface-solid)] focus:shadow-[0_0_0_1px_var(--accent),0_0_0_4px_var(--accent-ring)] disabled:cursor-not-allowed disabled:opacity-50";
 
 export const adminSelectContentClass =
-  "rounded-[14px] border border-[var(--cm-control-border)] bg-[var(--surface-3)] text-slate-900 dark:text-neutral-50";
+  "rounded-[14px] border border-[var(--hairline)] bg-[var(--mat-popover-bg)] text-popover-foreground shadow-[inset_0_1px_0_var(--glass-edge),var(--shadow-3)] [-webkit-backdrop-filter:var(--blur-thick)] [backdrop-filter:var(--blur-thick)]";
 
 export const adminDialogContentClass =
   "overflow-hidden rounded-2xl border-slate-200/60 bg-[var(--surface-3)] p-0 gap-0 dark:border-neutral-800/60 shadow-[var(--cm-elev-2)]";

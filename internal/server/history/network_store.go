@@ -192,12 +192,44 @@ func (s *NetworkStore) QueryRangeRaw(ctx context.Context, nodeID string, from, t
 	return s.queryRangeWithOptions(ctx, nodeID, from, to, true, 0)
 }
 
+const maxOverviewLatencyReservoir = 4096
+
+type overviewReservoirRNG uint64
+
+func (r *overviewReservoirRNG) next() uint64 {
+	x := uint64(*r)
+	if x == 0 {
+		x = 0x9e3779b97f4a7c15
+	}
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	*r = overviewReservoirRNG(x)
+	return x
+}
+
+func observeLatencyReservoir(dst *[]float64, seen int, value float64, limit int, rng *overviewReservoirRNG) {
+	if limit <= 0 {
+		return
+	}
+	if len(*dst) < limit {
+		*dst = append(*dst, value)
+		return
+	}
+	idx := int(rng.next() % uint64(seen))
+	if idx < limit {
+		(*dst)[idx] = value
+	}
+}
+
 // NetworkOverviewStats 是单个节点单个探测目标在窗口内的原始样本统计（流式聚合，不经过
 // 面向图表的降采样桶，也不物化完整时间序列 map）。
 type NetworkOverviewStats struct {
 	AvailSamples int
 	AvailOK      int
 	Latencies    []float64
+	LatencySum   float64
+	LatencyCount int
 	LossSum      float64
 	LossCount    int
 }
@@ -234,6 +266,7 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 	}, nameMatcher, nodeMatcher)
 
 	result := make(map[string]*NetworkOverviewStats)
+	rng := overviewReservoirRNG(0x9e3779b97f4a7c15)
 	dropped := 0
 	for seriesSet.Next() {
 		series := seriesSet.At()
@@ -270,7 +303,9 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 				}
 			case networkLatencyMetric:
 				if value >= 0 {
-					stats.Latencies = append(stats.Latencies, value)
+					stats.LatencySum += value
+					stats.LatencyCount++
+					observeLatencyReservoir(&stats.Latencies, stats.LatencyCount, value, maxOverviewLatencyReservoir, &rng)
 				}
 			case networkLossMetric:
 				if value >= 0 {

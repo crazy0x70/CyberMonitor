@@ -111,6 +111,12 @@ func main() {
 		Commit:              resolvedCommit(),
 		TrustedProxyHeaders: *trustProxyHeaders,
 	}
+	if handled, err := maybeRunServerAsService(cfg); handled {
+		if err != nil {
+			log.Fatalf("服务启动失败: %v", err)
+		}
+		return
+	}
 	if err := server.Run(ctx, cfg); err != nil {
 		log.Fatalf("服务启动失败: %v", err)
 	}

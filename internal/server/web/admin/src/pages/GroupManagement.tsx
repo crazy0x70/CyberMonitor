@@ -64,7 +64,7 @@ import {
   adminWideInputClass,
 } from "@/lib/admin-ui";
 import { useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
-import { resolveNodeSelections } from "@/lib/admin-format";
+import { parseSelectionValue, resolveNodeSelections } from "@/lib/admin-format";
 import type { GroupMove, GroupNode, NodeView, SettingsView } from "@/lib/admin-types";
 import { cn } from "@/lib/utils";
 
@@ -294,6 +294,17 @@ function analyzeDraftTree(tree: EditableGroupNode[]): DraftTreeAnalysis {
         const message = `${groupLabel} 下的标签与展示页固定标签冲突，请换一个名称。`;
         validationIssues.push({
           key: `tag-reserved-${groupIndex}-${tagIndex}`,
+          message,
+          target: { groupIndex, tagIndex },
+        });
+        tagErrors[`${groupIndex}-${tagIndex}`] = message;
+        return;
+      }
+
+      if (tagName.includes(":") || tagName.includes("/")) {
+        const message = "标签名称不能包含“:”或“/”。";
+        validationIssues.push({
+          key: `tag-separator-${groupIndex}-${tagIndex}`,
           message,
           target: { groupIndex, tagIndex },
         });
@@ -585,6 +596,22 @@ export default function GroupManagement({
     };
   }, [nodes]);
 
+  const resolveGroupUsageCount = (groupId: string) => {
+    const baselineGroup = baselineSelectionsRef.current.get(groupId);
+    return baselineGroup ? usageStats.groupCount.get(baselineGroup) || 0 : 0;
+  };
+
+  const resolveTagUsageCount = (tagId: string) => {
+    const baselineSelection = baselineSelectionsRef.current.get(tagId);
+    if (!baselineSelection) {
+      return 0;
+    }
+    const parsed = parseSelectionValue(baselineSelection);
+    return parsed.group && parsed.tag
+      ? usageStats.tagCount.get(`${parsed.group}::${parsed.tag}`) || 0
+      : 0;
+  };
+
   const ledgerRows = useMemo<GroupLedgerRow[]>(() => {
     const rows: GroupLedgerRow[] = [];
     draftTree.forEach((group, groupIndex) => {
@@ -596,10 +623,9 @@ export default function GroupManagement({
         groupIndex,
         group,
         tagCount: tags.filter((tag) => String(tag.name || "").trim()).length,
-        nodeCount: groupName ? usageStats.groupCount.get(groupName) || 0 : 0,
+        nodeCount: resolveGroupUsageCount(group.id),
       });
       tags.forEach((tag, tagIndex) => {
-        const tagName = String(tag.name || "").trim();
         rows.push({
           kind: "tag",
           id: tag.id,
@@ -607,10 +633,7 @@ export default function GroupManagement({
           tagIndex,
           tag,
           groupName,
-          nodeCount:
-            groupName && tagName
-              ? usageStats.tagCount.get(`${groupName}::${tagName}`) || 0
-              : 0,
+          nodeCount: resolveTagUsageCount(tag.id),
         });
       });
     });
@@ -876,6 +899,8 @@ export default function GroupManagement({
             }
           }, 250);
         }
+      } else {
+        toast.error(firstIssue.message);
       }
       return;
     }
@@ -898,15 +923,8 @@ export default function GroupManagement({
     });
   };
 
-  const editingGroupUsage = editingGroup
-    ? usageStats.groupCount.get(String(editingGroup.name || "").trim()) || 0
-    : 0;
-  const editingTagUsage =
-    editingTag && editingTagGroup
-      ? usageStats.tagCount.get(
-          `${String(editingTagGroup.name || "").trim()}::${String(editingTag.name || "").trim()}`,
-        ) || 0
-      : 0;
+  const editingGroupUsage = editingGroup ? resolveGroupUsageCount(editingGroup.id) : 0;
+  const editingTagUsage = editingTag ? resolveTagUsageCount(editingTag.id) : 0;
 
   return (
     <div className={adminPageShellClass}>
@@ -934,7 +952,7 @@ export default function GroupManagement({
         title="分组列表"
         icon={<FolderTree className="h-4 w-4 text-[var(--label-3)]" />}
       >
-        {generalValidationMessage && draftTree.length > 0 ? (
+        {generalValidationMessage ? (
           <div className="pb-4">
             <div
               className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[13px] font-medium leading-5 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
@@ -1147,12 +1165,7 @@ export default function GroupManagement({
             ) : (
               <div className="divide-y divide-[var(--separator)]">
                 {(editingGroup.children || []).map((tag, tagIndex) => {
-                  const tagName = String(tag.name || "").trim();
-                  const tagKey =
-                    String(editingGroup.name || "").trim() && tagName
-                      ? `${String(editingGroup.name || "").trim()}::${tagName}`
-                      : "";
-                  const tagUsageCount = tagKey ? usageStats.tagCount.get(tagKey) || 0 : 0;
+                  const tagUsageCount = resolveTagUsageCount(tag.id);
 
                   return (
                     <div key={tag.id} className="flex items-start gap-2.5 py-3 first:pt-0 last:pb-0">

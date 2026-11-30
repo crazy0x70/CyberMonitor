@@ -241,6 +241,9 @@ func telegramEscapedRuneLen(r rune) int {
 // 断开，单行超限再按 rune 硬切（不切断多字节字符）。权重函数返回单个 rune 的
 // 长度贡献（telegram 渠道传入转义后长度，保证 HTML 实体不会把分片撑爆上限）。
 func splitTelegramMessage(text string, limit int, weight func(rune) int) []string {
+	if weight == nil {
+		weight = utf8.RuneLen
+	}
 	if measureWeightedLen(text, weight) <= limit {
 		return []string{text}
 	}
@@ -299,6 +302,9 @@ func splitTelegramMessage(text string, limit int, weight func(rune) int) []strin
 }
 
 func measureWeightedLen(text string, weight func(rune) int) int {
+	if weight == nil {
+		weight = utf8.RuneLen
+	}
 	total := 0
 	for _, r := range text {
 		total += weight(r)

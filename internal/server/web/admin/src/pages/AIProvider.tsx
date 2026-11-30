@@ -343,7 +343,8 @@ export default function AIProvider({
     }
     return (
       item.baseURL.trim() !== (source.base_url || "").trim() ||
-      item.model.trim() !== (source.model || "").trim()
+      item.model.trim() !== (source.model || "").trim() ||
+      item.allowPrivateBaseURL !== Boolean(source.allow_private_base_url)
     );
   };
 
@@ -831,7 +832,7 @@ export default function AIProvider({
                   className={adminInputClass}
                   autoComplete="off"
                   value={providerForm.name}
-                  disabled={isBusy}
+                  disabled={isBusy || editingItem.provider === "openai"}
                   onChange={(event) => updateProviderFormField("name", event.target.value)}
                 />
               </AdminKVField>

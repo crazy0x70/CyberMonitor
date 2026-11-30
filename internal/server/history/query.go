@@ -222,10 +222,11 @@ func NormalizeFloat(value float64) *float64 {
 }
 
 func availabilityForTest(test metrics.NetworkTestResult) float64 {
-	if strings.EqualFold(strings.TrimSpace(test.Status), "online") {
-		return 1
+	status := strings.ToLower(strings.TrimSpace(test.Status))
+	if status == "timeout" || status == "error" || test.PacketLoss >= 100 {
+		return 0
 	}
-	if test.LatencyMs != nil {
+	if status == "ok" || status == "online" || test.LatencyMs != nil {
 		return 1
 	}
 	return 0

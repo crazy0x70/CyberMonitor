@@ -2,7 +2,7 @@
 #
 #   .\one-click.ps1                                     interactive menu
 #   .\one-click.ps1 install-server   [-Listen :25012] [-DataDir DIR] [-Version V]
-#   .\one-click.ps1 install-agent    -ServerUrl URL -AgentToken TOKEN [-NodeId ID] [-DisableUpdate] [-Version V]
+#   .\one-click.ps1 install-agent    -ServerUrl URL -AgentToken TOKEN [-NodeId ID] [-NetIface IFACE] [-DisableUpdate] [-Version V]
 #   .\one-click.ps1 upgrade-server   [-Version V]
 #   .\one-click.ps1 upgrade-agent    [-Version V]
 #   .\one-click.ps1 uninstall-server [-KeepData]
@@ -14,6 +14,7 @@ param(
   [string]$ServerUrl = "",
   [string]$AgentToken = "",
   [string]$NodeId = "",
+  [string]$NetIface = "",
   [switch]$DisableUpdate,
   [string]$Listen = "",
   [string]$DataDir = "",
@@ -56,6 +57,7 @@ function Install-Binary([string]$Type, [string]$Ver) {
   $asset = "cyber-monitor-$Type-windows-$arch.exe"
   $base = "https://github.com/$Repo/releases/download/$Ver"
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+  Protect-InstallDir
   $tmp = Join-Path $InstallDir (".download-" + [guid]::NewGuid().ToString("N"))
   try {
     Write-Host "Downloading $asset $Ver ..."
@@ -76,8 +78,16 @@ function Install-Binary([string]$Type, [string]$Ver) {
   }
 }
 
+function Protect-InstallDir {
+  if (Test-Path $InstallDir) {
+    & icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+  }
+}
+
 function Quote([string]$Value) {
-  return '"' + $Value.TrimEnd('\') + '"'
+  $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
 }
 
 function Stop-IfRunning([string]$Name) {
@@ -178,7 +188,34 @@ function Uninstall-Server([bool]$Keep) {
 
 # ---------- Agent ----------
 
-function Install-Agent([string]$Url, [string]$Token, [string]$Id, [bool]$NoUpdate, [string]$Ver) {
+# Best-effort smartmontools installation for SMART disk metrics; never aborts install/upgrade.
+function Ensure-Smartmontools {
+  if ((Get-Command smartctl -ErrorAction SilentlyContinue) -or
+      (Test-Path "C:\Program Files\smartmontools\bin\smartctl.exe") -or
+      (Test-Path "C:\Program Files (x86)\smartmontools\bin\smartctl.exe")) {
+    return
+  }
+  Write-Host "Attempting to install smartmontools (optional, for SMART disk details) ..."
+  try {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+      & winget install --id smartmontools.smartmontools --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "winget failed to install smartmontools (exit $LASTEXITCODE); continuing without SMART details."
+      }
+    } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
+      & choco install smartmontools -y --no-progress 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "choco failed to install smartmontools (exit $LASTEXITCODE); continuing without SMART details."
+      }
+    } else {
+      Write-Warning "Neither winget nor choco found; skipping smartmontools installation."
+    }
+  } catch {
+    Write-Warning "Failed to install smartmontools (continuing without SMART details): $_"
+  }
+}
+
+function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface, [bool]$NoUpdate, [string]$Ver) {
   $Url = "$Url".Trim().TrimEnd("/")
   if (-not $Url) { throw "-ServerUrl is required." }
   if (-not $Token) { throw "-AgentToken is required." }
@@ -193,11 +230,13 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [bool]$NoUpdat
 
   Stop-IfRunning $AgentService
   Install-Binary "agent" $Ver
+  Ensure-Smartmontools
   [IO.File]::WriteAllText($NodeIdFile, $Id)
   [IO.File]::WriteAllText($TokenFile, [string]$resp.agent_token)
 
   $cmd = "{0} --server-url {1} --node-id-file {2} --agent-token-file {3}" -f `
     (Quote (Get-BinaryPath "agent")), (Quote $Url), (Quote $NodeIdFile), (Quote $TokenFile)
+  if ($Iface) { $cmd += " --net-iface " + (Quote $Iface) }
   if ($NoUpdate) { $cmd += " --disable-update" }
   Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd
   Write-Host ""
@@ -221,6 +260,7 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   $Ver = Resolve-Version $Ver
   Stop-IfRunning $Name
   Install-Binary $Type $Ver
+  if ($Type -eq "agent") { Ensure-Smartmontools }
   Start-Service -Name $Name
   Write-Host "CyberMonitor $Type upgraded to $Ver"
 }
@@ -235,7 +275,7 @@ function Show-Menu {
   Write-Host "  0) Exit"
   switch (Read-Host "Select") {
     "1" { Install-Server (Read-Host "Listen address [:25012]") (Read-Host "Data directory [$InstallDir\data]") "" }
-    "2" { Install-Agent (Read-Host "Server URL (e.g. http://1.2.3.4:25012)") (Read-Host "Agent token") "" $false "" }
+    "2" { Install-Agent (Read-Host "Server URL (e.g. http://1.2.3.4:25012)") (Read-Host "Agent token") "" "" $false "" }
     "3" { Upgrade-Component "server" $ServerService "" }
     "4" { Upgrade-Component "agent" $AgentService "" }
     "5" { Uninstall-Server ((Read-Host "Keep data directory? [y/N]") -match '^[Yy]') }
@@ -252,7 +292,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 switch ($Command) {
   "" { Show-Menu }
   "install-server" { Install-Server $Listen $DataDir $Version }
-  "install-agent" { Install-Agent $ServerUrl $AgentToken $NodeId $DisableUpdate.IsPresent $Version }
+  "install-agent" { Install-Agent $ServerUrl $AgentToken $NodeId $NetIface $DisableUpdate.IsPresent $Version }
   "upgrade-server" { Upgrade-Component "server" $ServerService $Version }
   "upgrade-agent" { Upgrade-Component "agent" $AgentService $Version }
   "uninstall-server" { Uninstall-Server $KeepData.IsPresent }

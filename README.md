@@ -1,70 +1,85 @@
 <div align="center">
   <img src="./docs/icon.svg" width="72" height="72" alt="CyberMonitor" />
   <h1>CyberMonitor</h1>
-  <p>Lightweight, self-hosted server monitoring. One server binary with the status page and admin console built in, plus a small agent on each machine you want to watch. No database to set up — everything lives in one data directory.</p>
+  <p>Lightweight, self-hosted server monitoring. A single server binary embeds both the public status page and the admin console with zero external database dependencies—all state and time-series history reside in a single data directory.</p>
   <p><strong>English</strong> · <a href="./README_zh-CN.md">简体中文</a></p>
 </div>
 
 ## Features
 
-- **Live status page** — online state, CPU, memory, disk, GPU and network for every node updated every second, with usage-based progress bar coloring, instant node search (`/`), and TCP/ICMP latency & packet loss charts (1 hour / 1 day / 1 week, with optional spike clipping). Light and dark themes, English and Chinese.
-- **AI operations assistant** — ask questions about your fleet in natural language; the snapshot it reasons over includes CPU, memory and network history summaries over the last hour, day and week.
-- **Admin console** — unified dashboard (online rate, active alerts, live network throughput, server load, full-width node overview and resource hotspots), plus node groups and tags, expiry tracking, monthly traffic quotas and per-node probe assignment.
-- **Alerts** — rules on CPU, memory, disk, GPU, bandwidth, connections, probe latency/loss, expiry and traffic quota, plus node offline. Clean, structured alert and recovery notices are delivered to Telegram, Feishu, DingTalk, WeCom, Slack, Bark or email.
-- **One-click updates** — update the server and every agent from the admin console.
-- **Small footprint** — the server idles at about 35 MB of memory; agents read system counters directly and send one small report per second.
-- **Secure sign-in** — random admin path, GitHub / OIDC login, Cloudflare Turnstile and brute-force lockout.
+- **Real-Time Status Page**: Updates node status, CPU, memory, disk, GPU, and network throughput every second. Includes utilization-based progress bar coloring, multi-keyword hardware and cross-locale search (`/`), TCP / ICMP latency and packet-loss charts (`1H` / `1D` / `1W` with optional spike clipping), light/dark themes, and English/Chinese UI.
+- **Hardware & SMART Telemetry**: Automatically detects host virtualization (`KVM`, `Xen`, `LXC`, `VMware`, `Hyper-V`, etc.) with manual admin override and bare-metal suppression. Clickable detail dialogs expose per-disk model, media type, capacity, SMART power-on hours, and cumulative/live R/W, alongside GPU model, dedicated/shared memory, engine utilization, temperature, power draw, and driver metadata.
+- **Unified Admin Console**: Central dashboard featuring online rate, active alerts, aggregate network throughput, control-server load, full-width node overview, and resource hotspots. Supports hierarchical groups/tags, expiry & renewal tracking, monthly traffic quotas, per-node disk SMART intervals (`1d` / `1w` / `1m`), and per-node probe assignments.
+- **Multi-Metric Alerting & Notifications**: Windowed rules across CPU, memory, disk, GPU, bandwidth, connection counts, probe latency/loss, offline state, expiry, and traffic quotas. Delivers structured alert and recovery notices via Telegram (with interactive `/status` and `/ai` bot commands), Feishu, DingTalk, WeCom, Slack, Bark, and SMTP email.
+- **AI Operations Assistant**: Reasons over live hardware/SMART/GPU snapshots and `1H` / `1D` / `7D` resource and network time-series summaries through OpenAI-, Anthropic-, or Gemini-compatible APIs.
+- **One-Click Fleet Updates**: Upgrade the control server and all connected agents directly from the admin console (supported on Linux, macOS, and Docker deployments with Docker socket access).
+- **Low Overhead & Hardened Access**: ~35 MB idle server memory footprint with direct OS counter collection. Includes randomized admin path, GitHub / OIDC SSO, Cloudflare Turnstile verification, and brute-force lockout.
 
-Runs on Linux (amd64, arm64, armv7), macOS (Intel, Apple silicon) and Windows (x64; agent also on ARM64). FreeBSD binaries are available on the [Releases](https://github.com/crazy0x70/CyberMonitor/releases) page.
+**Supported Platforms**: Linux (`amd64`, `arm64`, `armv7`), macOS (`Intel`, `Apple Silicon`), and Windows (`x64`; Agent also supports `arm64`). FreeBSD binaries are published on the [Releases](https://github.com/crazy0x70/CyberMonitor/releases) page.
 
-## Quick start
+## Architecture & Data Flow
 
-### 1. Install the server
+<p align="center">
+  <img src="./docs/dataflow-en.svg" width="100%" alt="CyberMonitor Architecture and Data Flow" />
+</p>
 
-**Linux / macOS**
+- **Tiered Collection Cadence**: Agents sample live system and GPU counters every second, execute ICMP / TCP probes asynchronously on background workers, and run physical disk & SMART sweeps on a configurable low-frequency schedule (`1d` / `7d` / `30d`) so slow hardware probes never block 1s heartbeats.
+- **Single-Port Transport**: Agents enroll with a bootstrap token to obtain an isolated per-node credential and communicate over a single port (default `25012`), preferring gRPC with automatic fallback to plain HTTP when traversing proxies without gRPC support.
+- **Zero-Dependency Local Storage**: Configuration, node profiles, and traffic quota counters are persisted in `data/state.json`, while probe metrics, resource trends, and offline sessions are stored in embedded TSDB directories under `data/history/`. Backing up or migrating only requires copying the `data/` directory.
+
+## Quick Start
+
+### 1. Deploy the Server
+
+#### Linux / macOS
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
 sudo bash one-click.sh install-server
 ```
 
-When it finishes, the script prints the status page URL, the admin console URL, the username and a one-time password. Sign in and change the password.
+Upon completion, the installer prints the status page URL, randomized admin console path, admin username, and one-time initial password. Change the password immediately after first sign-in.
 
-The server listens on port `25012` by default. Use `--listen :8080` to change the port and `--data-dir /path` to change where data is stored. On macOS, running without `sudo` installs for the current user only.
+- Default listen address is `:25012`. Override with `--listen :8080` and `--data-dir /path`.
+- On macOS, omitting `sudo` installs a user-scoped service under `~/CyberMonitor/`.
 
-**Windows** (PowerShell as Administrator)
+#### Windows (Administrator PowerShell)
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1 -OutFile one-click.ps1
 powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-server
 ```
 
-**Docker**
+#### Docker
 
 ```bash
 docker run -d --name cyber-monitor-server --restart=always \
   -p 25012:25012 -v "$PWD/data:/data" \
   ghcr.io/crazy0x70/cyber-monitor-server:latest
-docker logs cyber-monitor-server                        # username and password (printed once)
-sudo grep -o '"admin_path": *"[^"]*"' data/state.json    # admin console path
+docker logs cyber-monitor-server                        # Initial username and one-time password
+sudo grep -o '"admin_path": *"[^"]*"' data/state.json    # Randomized admin console path
 ```
 
-A Compose file is available in [server-example.yml](./server-example.yml).
+See [server-example.yml](./server-example.yml) for a complete Docker Compose configuration.
 
-### 2. Add machines
+### 2. Enroll Monitored Nodes (Agent)
 
-In the admin console, open **Nodes**. The **Quick Agent onboarding** panel shows a command with your server address and token already filled in. Run it on each machine you want to monitor. Once you have nodes the panel collapses to a **Connect new node** button; on a fresh install with no nodes it stays expanded:
+Open **Nodes** in the admin console and copy the pre-filled command from the **Quick Agent onboarding** panel (automatically collapses to **Connect new node** once at least one node is registered):
+
+#### Linux / macOS
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
 sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN
 ```
 
+#### Windows (Administrator PowerShell)
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN
 ```
 
-Docker (Linux hosts):
+#### Docker (Linux Hosts)
 
 ```bash
 docker run -d --name cyber-monitor-agent --restart=always \
@@ -73,84 +88,106 @@ docker run -d --name cyber-monitor-agent --restart=always \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
 ```
 
-The node shows up on the status page within a few seconds. A Compose file is available in [agent-example.yml](./agent-example.yml). The install script needs root on Linux, so drop `sudo` only if you are already running as root.
+The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. Linux installation requires root privileges (omit `sudo` if already running as root).
 
-## Upgrade
+## Upgrade & Uninstall
 
-**From the admin console (recommended).** **Settings → System info** shows when a new version is available and updates the server in one click. On the **Nodes** page, **Update all** updates every agent. This works for Linux and macOS installs, and for Docker when the container has access to the Docker socket (see [server-example.yml](./server-example.yml)). Windows does not support in-place updates; use the script.
+### Upgrade
 
-**With the script** (keeps your configuration and data):
+1. **Admin Console One-Click Update (Recommended)**:
+   - Update the server under **Settings → System info**.
+   - Update all connected agents via **Update all** on the **Nodes** page.
+   - Supported on Linux, macOS, and Docker containers with Docker socket access (see [server-example.yml](./server-example.yml)). For Windows, use the upgrade script below.
+2. **Script Upgrade** (preserves configuration and history):
+   ```bash
+   # Linux / macOS
+   sudo bash one-click.sh upgrade-server            # or: upgrade-agent
+   sudo bash one-click.sh upgrade-server --version v1.2.3
+   ```
+   ```powershell
+   # Windows
+   powershell -ExecutionPolicy Bypass -File .\one-click.ps1 upgrade-server   # or: upgrade-agent
+   ```
+3. **Docker Image Upgrade**:
+   ```bash
+   docker pull ghcr.io/crazy0x70/cyber-monitor-server:latest
+   docker rm -f cyber-monitor-server
+   # Re-run your original docker run command with the same volume and env vars
+   ```
+
+### Uninstall
 
 ```bash
-sudo bash one-click.sh upgrade-server            # or: upgrade-agent
-sudo bash one-click.sh upgrade-server --version v1.2.3
-```
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 upgrade-server   # or: upgrade-agent
-```
-
-**Docker:** pull the new image and recreate the container with the same volume and environment:
-
-```bash
-docker pull ghcr.io/crazy0x70/cyber-monitor-server:latest
-docker rm -f cyber-monitor-server
-# then run the same `docker run` command as before
-```
-
-## Uninstall
-
-```bash
+# Linux / macOS
 sudo bash one-click.sh uninstall-agent
-sudo bash one-click.sh uninstall-server              # deletes the data directory
-sudo bash one-click.sh uninstall-server --keep-data  # keeps it
+sudo bash one-click.sh uninstall-server              # Removes the data directory
+sudo bash one-click.sh uninstall-server --keep-data  # Preserves the data directory
 ```
 
 ```powershell
+# Windows
 powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-agent
 powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-server -KeepData
 ```
 
-Running `one-click.sh` or `one-click.ps1` with no arguments opens an interactive menu with the same options.
+Running `one-click.sh` or `one-click.ps1` without arguments launches an interactive menu covering all lifecycle operations.
 
-## Where things are
+## Directory Layout & Configuration
 
-| | Linux / macOS (sudo) | macOS (current user) | Windows |
+### Installation Paths
+
+| Component | Linux / macOS (System) | macOS (User) | Windows |
 |---|---|---|---|
-| Programs | `/opt/CyberMonitor/` | `~/CyberMonitor/` | `C:\ProgramData\CyberMonitor\` |
-| Data | `/opt/CyberMonitor/data/` | `~/CyberMonitor/data/` | `C:\ProgramData\CyberMonitor\data\` |
-| Service config | `/etc/cybermonitor/*.conf` | `~/CyberMonitor/etc/*.conf` | Windows service settings |
-| Server log | `data/server.log`, also shown on the admin console's **Logs** page | same | same |
+| Binaries | `/opt/CyberMonitor/` | `~/CyberMonitor/` | `C:\ProgramData\CyberMonitor\` |
+| Data directory | `/opt/CyberMonitor/data/` | `~/CyberMonitor/data/` | `C:\ProgramData\CyberMonitor\data\` |
+| Service config | `/etc/cybermonitor/*.conf` | `~/CyberMonitor/etc/*.conf` | Windows Service parameters |
+| Server log | `data/server.log` (also in **Logs**) | Same | Same |
 
-To back up, copy the data directory. It contains settings, nodes and history. History is split by kind: `data/history/network/` (probe latency and loss), `data/history/offline/` (offline events) and `data/history/resource/` (CPU, memory and network, recorded for the AI operations assistant). Resource history retention is chosen under **Settings → System → Resource history retention** (1 / 7 / 30 days) and applies immediately.
+### Data Directory Layout
 
-## Configuration
+| Path | Description |
+|---|---|
+| `data/state.json` | Settings, node profiles, alert rules, and traffic quota counters |
+| `data/history/network/` | Probe latency, packet loss, and availability time-series (TSDB) |
+| `data/history/resource/` | CPU, memory, and network history (retention configurable as `1` / `7` / `30` days under **Settings → System info**) |
+| `data/history/offline/` | Node offline and recovery session records |
 
-The server reads these flags or environment variables. When installed with the script, edit `/etc/cybermonitor/server.conf` and restart the service.
+### Server Flags & Environment Variables
 
-| Flag | Environment | Default | Description |
+For script installations, edit `/etc/cybermonitor/server.conf` and restart the service. Run with `-h` for the complete flag list.
+
+| Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `-listen` | `CM_LISTEN` | `:25012` | Address for the status page, admin console and agents |
-| `-data-dir` | `CM_DATA_DIR` | `./data` | Data directory |
-| `-public-listen` | `CM_PUBLIC_LISTEN` | — | Serve the status page and agents on a separate port, so the admin console can stay private |
-| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-*` from your reverse proxy (needed for correct client IPs) |
-| `-admin-path` | `CM_ADMIN_PATH` | random | Admin console path |
+| `-listen` | `CM_LISTEN` | `:25012` | Unified listen address for the status page, admin console, and agents |
+| `-data-dir` | `CM_DATA_DIR` | `./data` | Data and time-series storage directory |
+| `-public-listen` | `CM_PUBLIC_LISTEN` | — | Serve the status page and agent ingress on a separate port so the admin console can remain private |
+| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-*` headers from a reverse proxy (required for accurate client IPs behind a proxy) |
+| `-admin-path` | `CM_ADMIN_PATH` | Random | Custom admin console path |
 
-Agent options: `-server-url` / `CM_SERVER_URL`, `-agent-token` / `CM_AGENT_TOKEN`, `-net-iface` / `CM_NET_IFACE` (only count these network interfaces) and `-disable-update` / `CM_DISABLE_UPDATE` (ignore update requests from the server). Run either binary with `-h` for the full list.
+### Agent Flags & Environment Variables
 
-## Reverse proxy
+| Flag | Environment Variable | Description |
+|---|---|---|
+| `-server-url` | `CM_SERVER_URL` | Control server endpoint (prefers gRPC, falls back to HTTP automatically) |
+| `-agent-token` | `CM_AGENT_TOKEN` | Bootstrap registration token (exchanged for an isolated per-node token on enrollment) |
+| `-net-iface` | `CM_NET_IFACE` | Comma-separated list of network interfaces to measure |
+| `-disable-update` | `CM_DISABLE_UPDATE` | Ignore remote update instructions issued by the server |
 
-Agents connect over gRPC and fall back to plain HTTP when the proxy can't carry it. Everything is on one port. An nginx example with HTTPS:
+## Reverse Proxy
+
+Agents connect over HTTP/2 gRPC and fall back to standard HTTP automatically; all traffic shares one port. Example Nginx + HTTPS configuration:
 
 ```nginx
 server {
     listen 443 ssl http2;
     server_name monitor.example.com;
-    # ssl_certificate ...;
+    # ssl_certificate /path/to/fullchain.pem;
+    # ssl_certificate_key /path/to/privkey.pem;
 
     location /cyber_monitor.agentrpc.AgentService/ {
         grpc_pass grpc://127.0.0.1:25012;
     }
+
     location / {
         proxy_pass http://127.0.0.1:25012;
         proxy_http_version 1.1;
@@ -163,39 +200,49 @@ server {
 }
 ```
 
-Start the server with `CM_TRUST_PROXY_HEADERS=true` and give agents `--server-url https://monitor.example.com`.
+Enable `CM_TRUST_PROXY_HEADERS=true` on the server and point agents' `--server-url` to `https://monitor.example.com`.
 
 ## FAQ
 
-**I lost the admin password.** Stop the server, reset it, and start it again:
+1. **Q: How do I reset a forgotten admin password?**<br>
+   **A:** Stop the server service, run `-reset-password`, and start it again. The terminal prints the newly generated password and active admin path:
 
-```bash
-sudo systemctl stop cyber-monitor-server
-sudo /opt/CyberMonitor/cyber-monitor-server -reset-password -data-dir /opt/CyberMonitor/data
-sudo systemctl start cyber-monitor-server
-```
+   ```bash
+   sudo systemctl stop cyber-monitor-server
+   sudo /opt/CyberMonitor/cyber-monitor-server -reset-password -data-dir /opt/CyberMonitor/data
+   sudo systemctl start cyber-monitor-server
+   ```
 
-The new password and the admin path are printed.
+2. **Q: Why do ICMP probes report no latency data?**<br>
+   **A:** ICMP requires raw sockets. Run the agent as `root` (default with the install script) or grant the binary `CAP_NET_RAW`. Use TCP probes in unprivileged environments.
 
-**ICMP probes show no data.** ICMP needs raw sockets: run the agent as root (the script does this), or give it `CAP_NET_RAW`. TCP probes need no extra permission.
+3. **Q: Why does a Docker agent register as a new node after recreating the container?**<br>
+   **A:** Container recreation resets internal container identifiers. Mount the host root (`-v /:/host:ro`) so the agent derives a stable host fingerprint, persist the agent state volume (see [agent-example.yml](./agent-example.yml)), or explicitly set `CM_NODE_ID`.
 
-**A node in Docker shows up as new after recreating the container.** Mount the host root (`-v /:/host:ro`) so the agent derives a stable node ID from the host, or set `CM_NODE_ID`.
+4. **Q: How do I enable physical disk SMART telemetry inside a Docker agent?**<br>
+   **A:** Non-root containers cannot query host block devices. To collect SMART power-on hours and lifetime I/O, follow the commented options in [agent-example.yml](./agent-example.yml): mount `-v /dev:/dev:ro`, run with `CM_RUNTIME_USER=root` (or `user: "0:0"`), and add `SYS_RAWIO` (`SYS_ADMIN` is also required by Linux NVMe ioctls).
 
-**An agent can't connect over IPv6 to a CDN.** Fix the host's IPv6 route, or pin the server name to IPv4 with `--add-host monitor.example.com:<ipv4>` (Docker) or `/etc/hosts`.
+5. **Q: How do I work around an agent failing to reach a CDN or server over IPv6?**<br>
+   **A:** Fix host IPv6 routing, or pin the server hostname to an IPv4 address using `--add-host monitor.example.com:<ipv4>` (Docker) or `/etc/hosts` (host installs).
 
-**The status page on a static host.** Upload `internal/server/web/public/` to any static host and set `<meta name="cm-api-base">` in `index.html` to your server URL.
+6. **Q: Can I deploy the public status page on a separate static host?**<br>
+   **A:** Yes. Upload `internal/server/web/public/` to any static hosting provider and update `<meta name="cm-api-base">` in `index.html` to point to your CyberMonitor server URL.
 
-**A notification fails with `目标 … 是内网/保留地址，已被安全策略拒绝` ("target is a private or reserved address, rejected by the security policy").** The server refuses notification targets that resolve to private or reserved addresses. The usual causes are a fake-ip proxy on the server machine (Clash, Surge, OpenClash and similar resolve public domains to `198.18.0.0/15`) and a target that really is an internal service (self-hosted Bark, self-hosted Telegram Bot API, internal SMTP). Turn on **Allow private network addresses** in that channel's settings under **Alerts → Channels**; the switch exists for every channel type, email included.
+7. **Q: Why does a notification fail with a private/reserved address policy error?**<br>
+   **A:** To prevent SSRF, the server blocks outbound notification targets resolving to private or reserved IP ranges. This commonly occurs when a fake-ip proxy (Clash, Surge, OpenClash) maps domains to `198.18.0.0/15`, or when targeting internal services (self-hosted Bark, internal Telegram Bot API, private SMTP). Enable **Allow private network addresses** inside that channel's drawer under **Alerts → Channels**.
 
-**How is a rule's duration judged?** The duration is a window statistic, not "continuously over the threshold". A rule fires when the metric stays over the threshold for more than about 70% of the window, and recovers once that share drops below about 30%. The gap in between is a hysteresis band: the rule keeps its current state, so a value hovering around the threshold no longer sends alert/recovery pairs. **Immediately** judges every single sample.
+8. **Q: How is the "Duration" parameter evaluated in alert rules?**<br>
+   **A:** Duration is evaluated as a sliding window ratio rather than a strictly unbroken streak: a rule fires when over ~`70%` of samples in the window exceed the threshold and recovers once that share drops below ~`30%`. The hysteresis band in between prevents flapping alerts. Selecting **Immediately** evaluates every individual sample.
 
-**Moving to a new server.** Copying the data directory is still the recommended way (see [Where things are](#where-things-are)). If you use **Settings → System info → Configuration backup → Export configuration** instead, note that the exported file contains no secrets: webhook URLs, bot tokens, email passwords, chat IDs and recipient lists are cleared. After importing it on the new server, re-enter those values under **Alerts → Channels**; channels that are still missing required fields are marked **Missing required fields** and cannot send alerts.
+9. **Q: What is the recommended way to migrate to a new server, and what does Export Configuration include?**<br>
+   **A:** Copying the entire `data/` directory preserves all history, tokens, and secrets. If you use **Settings → System info → Configuration backup → Export configuration**, sensitive credentials (webhooks, bot tokens, SMTP passwords, OAuth secrets, chat IDs, and recipients) are intentionally redacted; upon import on a fresh server, channels or OAuth providers missing secrets are automatically disabled until you re-enter their credentials.
 
-**The install command says `localhost` or `127.0.0.1`.** When no Agent endpoint is configured, the command uses the address you are currently using to reach the admin console; that address is only used to build the command and is never saved. If agents cannot reach it (you open the console through a reverse proxy or from the machine itself, or the agent-facing address differs), fill in **Agent endpoint** under **Settings → Agent onboarding**. With a separate public port (`-public-listen`) the suggestion uses the status page port.
+10. **Q: Why does the onboarding command show `localhost` or `127.0.0.1`?**<br>
+    **A:** When **Agent endpoint** is blank, the console derives a temporary URL from your current browser origin (never persisted). If you access the console via loopback, reverse proxy, or an internal address unreachable by agents, configure a reachable **Agent endpoint** under **Settings → Agent onboarding**. In split-port mode (`-public-listen`), the suggestion automatically uses the status page port.
 
-## Build from source
+## Build from Source
 
-Requires Go (version in `go.mod` or newer) and Node.js (current LTS). The admin console is embedded into the server binary, so build it first:
+Requires Go (version specified in `go.mod` or newer) and Node.js (current LTS). Because the admin console is embedded into the server binary via `go:embed`, build the frontend first:
 
 ```bash
 npm --prefix internal/server/web/admin ci
@@ -204,8 +251,8 @@ go build -o dist/cyber-monitor-server ./cmd/server
 go build -o dist/cyber-monitor-agent ./cmd/agent
 ```
 
-For admin console development, `npm --prefix internal/server/web/admin run dev` starts a dev server on port 3000.
+For local admin UI development, run `npm --prefix internal/server/web/admin run dev` (serves on port `3000`).
 
 ## License
 
-[MIT](./LICENSE)
+Released under the [MIT](./LICENSE) License.

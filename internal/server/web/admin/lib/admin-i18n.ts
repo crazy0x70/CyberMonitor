@@ -231,9 +231,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["恢复登录会话失败", "Failed to restore login session"],
   ["加载登录配置失败", "Failed to load login configuration"],
   ["加载服务端更新状态失败", "Failed to load server update status"],
-  ["刷新服务端更新状态失败", "Failed to refresh server update status"],
   ["设置已保存", "Settings saved"],
-  ["配置已导入", "Configuration imported"],
   ["当前服务端已经是最新正式版", "The server is already on the latest stable release"],
   ["节点配置已保存并下发", "Node configuration saved and dispatched"],
   ["节点已删除", "Node deleted"],
@@ -543,11 +541,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["地址", "Address"],
   ["TCP 参数", "TCP parameters"],
   ["ICMP 参数", "ICMP parameters"],
-  ["确认登录", "Sign in"],
-  ["运维助手配置已保存", "Ops assistant configuration saved"],
-  ["尚未获取模型列表", "No model list fetched yet"],
-  ["验证失败", "Test failed"],
-  ["获取模型列表失败", "Failed to fetch model list"],
   ["端点或模型有未保存修改，请先保存后再测试。", "Endpoint or model has unsaved changes. Save before testing."],
   ["端点或模型有未保存修改，请先保存后再获取模型。", "Endpoint or model has unsaved changes. Save before fetching models."],
   ["资源标注", "Resource labels"],
@@ -589,8 +582,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["按半年续费（180 天）", "Half-year renewal (180 days)"],
   ["按年续费（365 天）", "Yearly renewal (365 days)"],
   ["接收告警", "Receive alerts"],
-  ["开启", "On"],
-  ["关闭", "Off"],
   // F4 节点抽屉个性化：适用告警规则列表、「为此节点新增规则」抽屉与流量配额三行。
   ["暂无适用规则", "No applicable rules"],
   ["设置数据未加载，无法查看告警规则。", "Settings not loaded; alert rules are unavailable."],
@@ -616,11 +607,9 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["分组与标签", "Groups & tags"],
   ["当前还没有分组树，请先在“分组管理”页维护结构。", "No group tree yet. Maintain it on the Groups page first."],
   ["点击分组或其下方标签即可选择；同一分组下会在分组与标签之间互斥。", "Click a group or its tags to select. Groups and tags under the same group are mutually exclusive."],
-  ["删除节点", "Delete node"],
   ["确认删除节点？", "Delete this node?"],
 
   ["保存配置", "Save configuration"],
-  ["确认保存", "Confirm save"],
   ["后台路径已更新为", "Admin path updated to"],
   ["管理员凭证或会话已更新，请重新登录后继续。", "Admin credentials or session changed. Sign in again to continue."],
   ["服务端更新状态查询失败，当前登录态已失效，请重新登录。", "Failed to query server update status. Your session expired. Sign in again."],
@@ -633,7 +622,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["检测登录会话失败", "Failed to check login session"],
   ["加载设置失败", "Failed to load settings"],
   ["保存设置失败", "Failed to save settings"],
-  ["导出配置失败", "Failed to export configuration"],
   ["加载节点失败", "Failed to load nodes"],
   ["保存节点失败", "Failed to save node"],
   ["获取服务端更新状态失败", "Failed to fetch server update status"],
@@ -687,7 +675,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   // 部分渠道缺必填：英文开头带空格，因为前一句的可删句点后直接接文案。
   ["请前往", " Fill in the missing fields under "],
   ["补全。", " and save."],
-  ["清除", "Clear"],
   // 节点抽屉「到期时间」「告警设置」两卡文案（第 6 轮 M-04 / M-05）。
   ["截止时间", "Deadline"],
   ["告警设置", "Alert settings"],
@@ -714,10 +701,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["当前 Token 已回显，可选中复制；输入新值并保存即完成更换，更换后新接入 Agent 需使用新 Token。", "The current token is shown and can be copied; enter a new value and save to replace it. New agents must use the new token afterward."],
   ["国家地区分组导航", "Country/region group navigation"],
   ["展示页按节点地区代码（C&R）二级分组。", "Group the monitor page by node region code (C&R) as a second level."],
-  ["端点或模型有未保存修改，请先保存后再测试。", "Unsaved changes to endpoint or model. Save before testing."],
-  ["端点或模型有未保存修改，请先保存后再获取模型。", "Unsaved changes to endpoint or model. Save before fetching models."],
-  ["获取模型列表", "Fetch model list"],
-  ["测试连接", "Test connection"],
   ["已放弃本地修改，已重置为服务端当前配置。", "Local changes discarded; reset to the current server configuration."],
   ["该条目已被服务端更新重置，请关闭抽屉后重新编辑。", "This entry was reset by a server update; close the drawer and edit it again."],
   ["已移除", "Removed"],
@@ -784,7 +767,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["暂无节点数据", "No node data yet"],
   ["主控负载", "Server load"],
   ["网络连通性", "Network connectivity"],
-  ["节点概览", "Node overview"],
   ["节点名称", "Node name"],
   ["节点健康度", "Node health"],
   ["已接入 Agent", "Connected agents"],
@@ -880,6 +862,39 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   [
     "接入节点后，这里会显示 CPU、内存、磁盘使用率 ≥ 80% 的节点",
     "After a node connects, nodes with CPU, memory, or disk usage ≥ 80% will appear here.",
+  ],
+  ["硬盘检测周期", "Disk check interval"],
+  ["1 周", "1 week"],
+  ["1 个月", "1 month"],
+  [
+    "留空自动检测（如 NVMe / SSD / HDD）",
+    "Leave blank for auto-detection (e.g. NVMe / SSD / HDD)",
+  ],
+  ["虚拟化", "Virtualization"],
+  [
+    "留空自动检测（如 KVM / Xen / LXC；物理机自动隐藏）",
+    "Leave blank for auto-detection (e.g. KVM / Xen / LXC; bare metal hidden)",
+  ],
+  // 补齐缺漏词条与新增硬件/流量概览、日志搜索、安全提示文案
+  ["还没有服务商", "No providers yet"],
+  ["内网地址", "Private addresses"],
+  ["保存告警规则失败", "Failed to save alert rules"],
+  ["安装平台", "Install platform"],
+  ["正在加载…", "Loading..."],
+  ["加载主控状态失败", "Failed to load server status"],
+  ["加载探测总览失败", "Failed to load probe overview"],
+  ["搜索日志内容、来源", "Search log message or source"],
+  ["运行与硬件概览", "Runtime & hardware overview"],
+  ["运行状态", "Status"],
+  ["系统与环境", "OS & environment"],
+  ["处理器", "CPU"],
+  ["本周期用量", "Current cycle usage"],
+  ["周期起始：", "Cycle started: "],
+  ["标签名称不能包含“:”或“/”。", "Tag names cannot contain \":\" or \"/\"."],
+  ["请输入大于 0 的阈值。", "Enter a threshold greater than 0."],
+  [
+    "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，保存后将无法登录管理后台。",
+    "Password login is disabled and no OAuth / OIDC provider is enabled. You will be locked out after saving.",
   ],
 ] as const;
 
@@ -1027,6 +1042,12 @@ const ADMIN_TEXT_PATTERNS: Array<{
     toEn: (match) => `${match[1]} nodes`,
     en: /^(\d+)\s+nodes$/,
     toZh: (match) => `${match[1]} 个节点`,
+  },
+  {
+    zh: /^(\d+)\s+个分组\s+·\s+(\d+)\s+个节点$/,
+    toEn: (match) => `${match[1]} groups · ${match[2]} nodes`,
+    en: /^(\d+)\s+groups\s+·\s+(\d+)\s+nodes$/,
+    toZh: (match) => `${match[1]} 个分组 · ${match[2]} 个节点`,
   },
   {
     // O-01：探测设置「下发」列的「N 个分组」。
@@ -1582,6 +1603,24 @@ const ADMIN_TEXT_PATTERNS: Array<{
     en: /^(.+)\s+probe interval \(seconds\)$/,
     toZh: (match) => `${match[1]} 探测间隔（秒）`,
   },
+  {
+    zh: /^留空默认使用自动检测（(.+)），填 none 隐藏$/,
+    toEn: (match) => `Leave blank for auto-detected (${match[1]}), or enter none to hide`,
+    en: /^Leave blank for auto-detected \((.+)\), or enter none to hide$/,
+    toZh: (match) => `留空默认使用自动检测（${match[1]}），填 none 隐藏`,
+  },
+  {
+    zh: /^留空默认使用自动检测（(.+)）$/,
+    toEn: (match) => `Leave blank for auto-detected (${match[1]})`,
+    en: /^Leave blank for auto-detected \((.+)\)$/,
+    toZh: (match) => `留空默认使用自动检测（${match[1]}）`,
+  },
+  {
+    zh: /^通电\s+(\d+)\s+小时$/,
+    toEn: (match) => `${match[1]}h power-on`,
+    en: /^(\d+)h power-on$/,
+    toZh: (match) => `通电 ${match[1]} 小时`,
+  },
 ];
 
 export function normalizeAdminLocale(value?: string | null): AdminLocale {
@@ -1714,6 +1753,14 @@ function shouldSkipTextNodeElement(element: HTMLElement | null): boolean {
   );
 }
 
+type OriginalTranslationRecord = {
+  original: string;
+  translated: string;
+};
+
+const originalTextNodeValues = new WeakMap<Text, OriginalTranslationRecord>();
+const originalAttributeValues = new WeakMap<Element, Map<string, OriginalTranslationRecord>>();
+
 export function translateAdminDOM(root: ParentNode | null, locale: AdminLocale) {
   if (!root) {
     return;
@@ -1731,9 +1778,26 @@ export function translateAdminDOM(root: ParentNode | null, locale: AdminLocale) 
     textNodes.push(walker.currentNode as Text);
   }
   textNodes.forEach((node) => {
-    const next = translateExact(node.nodeValue || "", locale);
-    if (next !== node.nodeValue) {
+    const current = node.nodeValue || "";
+    const record = originalTextNodeValues.get(node);
+    if (locale === "zh-CN") {
+      if (record) {
+        if (current === record.translated) {
+          node.nodeValue = record.original;
+        }
+        originalTextNodeValues.delete(node);
+      }
+      return;
+    }
+    if (record && current === record.translated) {
+      return;
+    }
+    const next = translateExact(current, locale);
+    if (next !== current) {
+      originalTextNodeValues.set(node, { original: current, translated: next });
       node.nodeValue = next;
+    } else if (record) {
+      originalTextNodeValues.delete(node);
     }
   });
 
@@ -1741,14 +1805,36 @@ export function translateAdminDOM(root: ParentNode | null, locale: AdminLocale) 
     if (shouldSkipElement(element)) {
       return;
     }
+    let attrMap = originalAttributeValues.get(element);
     ["placeholder", "aria-label", "title"].forEach((attribute) => {
       const current = element.getAttribute(attribute);
       if (!current) {
+        attrMap?.delete(attribute);
+        return;
+      }
+      const record = attrMap?.get(attribute);
+      if (locale === "zh-CN") {
+        if (record) {
+          if (current === record.translated) {
+            element.setAttribute(attribute, record.original);
+          }
+          attrMap?.delete(attribute);
+        }
+        return;
+      }
+      if (record && current === record.translated) {
         return;
       }
       const next = translateExact(current, locale);
       if (next !== current) {
+        if (!attrMap) {
+          attrMap = new Map<string, OriginalTranslationRecord>();
+          originalAttributeValues.set(element, attrMap);
+        }
+        attrMap.set(attribute, { original: current, translated: next });
         element.setAttribute(attribute, next);
+      } else if (record) {
+        attrMap?.delete(attribute);
       }
     });
   });

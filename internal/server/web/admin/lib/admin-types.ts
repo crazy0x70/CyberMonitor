@@ -315,6 +315,22 @@ interface DiskPartition {
   used_percent: number;
 }
 
+export interface DiskDeviceView {
+  name: string;
+  model?: string;
+  type?: string;
+  system?: boolean;
+  total?: number;
+  used?: number;
+  free?: number;
+  used_percent?: number;
+  power_on_hours?: number;
+  read_bytes?: number;
+  write_bytes?: number;
+  read_bytes_per_sec?: number;
+  write_bytes_per_sec?: number;
+}
+
 interface DiskIO {
   read_bytes: number;
   write_bytes: number;
@@ -335,11 +351,19 @@ interface GPUInfo {
   name?: string;
   vendor?: string;
   driver_version?: string;
+  driver_date?: string;
+  directx_version?: string;
   utilization_percent: number;
+  engine_3d_percent?: number;
+  engine_copy_percent?: number;
+  engine_video_encode_percent?: number;
+  engine_video_decode_percent?: number;
   memory_total: number;
   memory_used: number;
   memory_free: number;
   memory_used_percent: number;
+  shared_memory_total?: number;
+  shared_memory_used?: number;
   temperature_c?: number;
   power_w?: number;
 }
@@ -363,7 +387,11 @@ interface NodeStats {
   cpu: CPUInfo;
   memory: MemInfo;
   disk: DiskPartition[];
+  virtualization?: string;
   disk_type?: string;
+  disk_details?: DiskDeviceView[];
+  disk_details_collected?: boolean;
+  disk_details_updated_at?: number;
   disk_io: DiskIO;
   network: NetworkIO;
   gpu?: GPUInfo[];
@@ -391,7 +419,9 @@ export interface NodeView {
   tags?: string[];
   groups?: string[];
   region?: string;
+  virtualization?: string;
   disk_type?: string;
+  disk_check_interval_sec?: number;
   net_speed_mbps?: number;
   expire_at?: number;
   auto_renew?: boolean;
@@ -540,7 +570,9 @@ export interface NodeProfilePayload {
   hide_from_display?: boolean;
   hide_from_cr?: boolean;
   hide_from_all?: boolean;
+  virtualization?: string;
   disk_type?: string;
+  disk_check_interval_sec?: number;
   net_speed_mbps?: number;
   expire_at?: number;
   auto_renew?: boolean;
@@ -551,10 +583,4 @@ export interface NodeProfilePayload {
   traffic_limit_bytes?: number;
   traffic_limit_type?: string;
   traffic_reset_day?: number;
-}
-
-export interface AlertTestPayload {
-  webhook?: string;
-  telegram_token?: string;
-  telegram_user_ids?: number[];
 }

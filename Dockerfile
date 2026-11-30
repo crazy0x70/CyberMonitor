@@ -98,7 +98,7 @@ ARG VERSION=dev
 ARG COMMIT=none
 COPY --from=build-agent /out/cyber-monitor /app/cyber-monitor
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends iputils-ping libcap2-bin && \
+    apt-get install -y --no-install-recommends iputils-ping libcap2-bin smartmontools && \
     rm -rf /var/lib/apt/lists/* && \
     ping_path="$(readlink -f "$(command -v ping)")" && \
     setcap cap_net_raw+ep "$ping_path"
@@ -152,7 +152,7 @@ RUN --mount=type=bind,source=docker-release,target=/release,readonly \
     chmod 0755 /app/cyber-monitor; \
     chown cm:cm /app/cyber-monitor
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends iputils-ping libcap2-bin && \
+    apt-get install -y --no-install-recommends iputils-ping libcap2-bin smartmontools && \
     rm -rf /var/lib/apt/lists/* && \
     ping_path="$(readlink -f "$(command -v ping)")" && \
     setcap cap_net_raw+ep "$ping_path"

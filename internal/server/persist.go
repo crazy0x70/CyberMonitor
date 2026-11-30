@@ -438,6 +438,7 @@ type ConfigTransferData struct {
 }
 
 type ConfigTransferProfile struct {
+	ServerID         string   `json:"server_id,omitempty"`
 	AlertEnabled     *bool    `json:"alert_enabled,omitempty"`
 	Alias            string   `json:"alias,omitempty"`
 	Group            string   `json:"group,omitempty"`
@@ -446,9 +447,11 @@ type ConfigTransferProfile struct {
 	Region           string   `json:"region,omitempty"`
 	HideFromCR       bool     `json:"hide_from_cr,omitempty"`
 	HideFromAll      bool     `json:"hide_from_all,omitempty"`
-	HideFromDisplay  bool     `json:"hide_from_display,omitempty"`
-	DiskType         string   `json:"disk_type,omitempty"`
-	NetSpeedMbps     int      `json:"net_speed_mbps,omitempty"`
+	HideFromDisplay      bool            `json:"hide_from_display,omitempty"`
+	Virtualization       string          `json:"virtualization,omitempty"`
+	DiskType             string          `json:"disk_type,omitempty"`
+	DiskCheckIntervalSec int             `json:"disk_check_interval_sec,omitempty"`
+	NetSpeedMbps         int             `json:"net_speed_mbps,omitempty"`
 	ExpireAt         int64    `json:"expire_at,omitempty"`
 	AutoRenew        bool     `json:"auto_renew,omitempty"`
 	RenewIntervalSec int64    `json:"renew_interval_sec,omitempty"`
@@ -1025,6 +1028,7 @@ func configTransferProfilesFromNodeProfiles(profiles map[string]*NodeProfile) ma
 			continue
 		}
 		transfer := ConfigTransferProfile{
+			ServerID:          strings.TrimSpace(profile.ServerID),
 			Alias:             profile.Alias,
 			Group:             profile.Group,
 			Tags:              slices.Clone(profile.Tags),
@@ -1032,9 +1036,11 @@ func configTransferProfilesFromNodeProfiles(profiles map[string]*NodeProfile) ma
 			Region:            profile.Region,
 			HideFromCR:        profile.HideFromCR,
 			HideFromAll:       profile.HideFromAll,
-			HideFromDisplay:   profile.HideFromDisplay,
-			DiskType:          profile.DiskType,
-			NetSpeedMbps:      profile.NetSpeedMbps,
+			HideFromDisplay:      profile.HideFromDisplay,
+			Virtualization:       profile.Virtualization,
+			DiskType:             profile.DiskType,
+			DiskCheckIntervalSec: normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec),
+			NetSpeedMbps:         profile.NetSpeedMbps,
 			ExpireAt:          profile.ExpireAt,
 			AutoRenew:         profile.AutoRenew,
 			RenewIntervalSec:  profile.RenewIntervalSec,
@@ -1064,6 +1070,7 @@ func configTransferProfilesToNodeProfiles(profiles map[string]*ConfigTransferPro
 			continue
 		}
 		profile := NodeProfile{
+			ServerID:          strings.TrimSpace(transfer.ServerID),
 			Alias:             transfer.Alias,
 			Group:             transfer.Group,
 			Tags:              slices.Clone(transfer.Tags),
@@ -1071,9 +1078,11 @@ func configTransferProfilesToNodeProfiles(profiles map[string]*ConfigTransferPro
 			Region:            transfer.Region,
 			HideFromCR:        transfer.HideFromCR,
 			HideFromAll:       transfer.HideFromAll,
-			HideFromDisplay:   transfer.HideFromDisplay,
-			DiskType:          transfer.DiskType,
-			NetSpeedMbps:      transfer.NetSpeedMbps,
+			HideFromDisplay:      transfer.HideFromDisplay,
+			Virtualization:       cleanAgentText(transfer.Virtualization, 64),
+			DiskType:             transfer.DiskType,
+			DiskCheckIntervalSec: normalizeDiskCheckIntervalSec(transfer.DiskCheckIntervalSec),
+			NetSpeedMbps:         transfer.NetSpeedMbps,
 			ExpireAt:          transfer.ExpireAt,
 			AutoRenew:         transfer.AutoRenew,
 			RenewIntervalSec:  transfer.RenewIntervalSec,

@@ -10,11 +10,13 @@ import {
 } from "@/components/admin-data-table";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { fetchAdminLogs } from "@/lib/admin-api";
 import type { AdminLogEntry, AdminLogLevel } from "@/lib/admin-types";
 import { getErrorMessage } from "@/lib/admin-format";
 import {
   adminHelpTextClass,
+  adminInputClass,
   adminPageShellClass,
   adminSegmentedItemActiveClass,
   adminSegmentedItemClass,
@@ -22,7 +24,7 @@ import {
   adminSegmentedTrackClass,
 } from "@/lib/admin-ui";
 import { cn } from "@/lib/utils";
-import { Radio } from "lucide-react";
+import { Radio, Search } from "lucide-react";
 import { toast } from "sonner";
 
 const LOG_LIMIT = 300;
@@ -115,7 +117,7 @@ const logTableColumns: ReadonlyArray<AdminDataTableColumn<AdminLogEntry>> = [
     key: "source",
     label: "来源",
     width: "120px",
-    render: (entry) => entry.source || "server",
+    render: (entry) => <span data-admin-i18n-skip="">{entry.source || "server"}</span>,
   },
   {
     key: "level",
@@ -134,7 +136,7 @@ const logTableColumns: ReadonlyArray<AdminDataTableColumn<AdminLogEntry>> = [
     // P2：单行省略依赖固定表单宽，列宽交给 AdminDataTable 的 fixed 布局（table-fixed）
     // 计算——消息列占满剩余宽度，其余列宽不被挤压。
     render: (entry) => (
-      <span className="block truncate text-left" title={entry.message}>
+      <span className="block truncate text-left" title={entry.message} data-admin-i18n-skip="">
         {renderLogMessage(entry.message)}
       </span>
     ),
@@ -143,6 +145,7 @@ const logTableColumns: ReadonlyArray<AdminDataTableColumn<AdminLogEntry>> = [
 
 export default function AdminLogs() {
   const [level, setLevel] = useState<AdminLogLevel>("all");
+  const [search, setSearch] = useState("");
   const [detailEntry, setDetailEntry] = useState<AdminLogEntry | null>(null);
   const [entries, setEntries] = useState<AdminLogEntry[]>([]);
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
@@ -157,7 +160,24 @@ export default function AdminLogs() {
     return counts;
   }, [entries]);
 
-  const orderedEntries = useMemo(() => [...entries].reverse(), [entries]);
+  const orderedEntries = useMemo(() => {
+    const keyword = search.trim().toLowerCase();
+    return [...entries]
+      .reverse()
+      .filter((entry) => {
+        if (level !== "all" && entry.level !== level) {
+          return false;
+        }
+        if (keyword) {
+          const message = String(entry.message || "").toLowerCase();
+          const source = String(entry.source || "").toLowerCase();
+          if (!message.includes(keyword) && !source.includes(keyword)) {
+            return false;
+          }
+        }
+        return true;
+      });
+  }, [entries, level, search]);
 
   useEffect(() => {
     let active = true;
@@ -173,7 +193,7 @@ export default function AdminLogs() {
       }
       inFlight = true;
       try {
-        const data = await fetchAdminLogs(level, LOG_LIMIT);
+        const data = await fetchAdminLogs("all", LOG_LIMIT);
         if (!active) {
           return;
         }
@@ -204,17 +224,28 @@ export default function AdminLogs() {
 
     void loadLogs();
     const timer = window.setInterval(() => {
+      if (document.hidden) {
+        return;
+      }
       void loadLogs();
     }, LOG_POLL_INTERVAL_MS);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadLogs();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       active = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [level]);
+  }, []);
 
   const metricItems = (["info", "warning", "error", "debug"] as const).map((item) => ({
     label: levelLabels[item],
     value: levelCounts[item] || 0,
+    tone: levelBadgeTone(item),
   }));
 
   return (
@@ -230,6 +261,24 @@ export default function AdminLogs() {
 `}</style>
       <AdminPageHeader
         title="日志查看"
+        actions={
+          <div className="relative col-span-2 w-full sm:w-[min(320px,40vw)]">
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--label-3)]"
+            />
+            <Input
+              aria-label="搜索日志内容、来源"
+              type="search"
+              className={`${adminInputClass} pl-9`}
+              name="log-search"
+              autoComplete="off"
+              placeholder="搜索日志内容、来源"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </div>
+        }
         description={
           <span className="inline-flex items-center gap-2">
             {syncFailed ? (
@@ -313,7 +362,10 @@ export default function AdminLogs() {
         {detailEntry ? (
           <section>
             <h3 className="text-sm font-medium text-[var(--label-1)]">完整消息</h3>
-            <p className="data-text mt-3 select-text break-words whitespace-pre-wrap text-sm leading-relaxed text-[var(--label-1)]">
+            <p
+              className="data-text mt-3 select-text break-words whitespace-pre-wrap text-sm leading-relaxed text-[var(--label-1)]"
+              data-admin-i18n-skip=""
+            >
               {detailEntry.message}
             </p>
           </section>

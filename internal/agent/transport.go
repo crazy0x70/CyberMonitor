@@ -366,12 +366,13 @@ func (g *grpcControlPlane) FetchConfig(ctx context.Context, nodeID, token string
 		return RemoteConfig{}, err
 	}
 	return RemoteConfig{
-		Alias:           resp.Alias,
-		Group:           resp.Group,
-		AgentToken:      resp.AgentToken,
-		Tests:           resp.Tests,
-		TestIntervalSec: resp.TestIntervalSec,
-		Update:          fromRPCUpdateInstruction(resp.Update),
+		Alias:                resp.Alias,
+		Group:                resp.Group,
+		AgentToken:           resp.AgentToken,
+		Tests:                resp.Tests,
+		TestIntervalSec:      resp.TestIntervalSec,
+		DiskCheckIntervalSec: resp.DiskCheckIntervalSec,
+		Update:               fromRPCUpdateInstruction(resp.Update),
 	}, nil
 }
 

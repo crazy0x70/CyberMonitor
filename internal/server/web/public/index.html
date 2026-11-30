@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta
       name="theme-color"
       media="(prefers-color-scheme: light)"
@@ -180,6 +180,8 @@
         <button id="empty-retry" class="state-retry-btn" type="button" hidden data-i18n="retry">重试</button>
       </div>
 
+      </main>
+
       <footer class="site-footer">
         <div class="footer-left">
           <span id="footer-year">©2025-2025</span>
@@ -189,7 +191,77 @@
           <span data-i18n="poweredBy">Powered by</span> <a href="https://github.com/crazy0x70" target="_blank" rel="noreferrer">Crazy0x70</a>
         </div>
       </footer>
-      </main>
+    </div>
+
+    <div
+      id="disk-details-backdrop"
+      class="disk-modal-backdrop"
+      hidden
+    >
+      <div
+        id="disk-details-dialog"
+        class="disk-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="disk-modal-title"
+        tabindex="-1"
+      >
+        <div class="disk-modal-header">
+          <div class="disk-modal-heading">
+            <div class="disk-modal-node" id="disk-modal-node"></div>
+            <div class="disk-modal-title-row">
+              <h2 class="disk-modal-title" id="disk-modal-title" data-i18n="diskDetailsTitle">硬盘详情</h2>
+              <span class="disk-modal-count" id="disk-modal-count"></span>
+            </div>
+            <div class="disk-modal-meta" id="disk-modal-meta" hidden></div>
+          </div>
+          <button
+            type="button"
+            id="disk-modal-close"
+            class="disk-modal-close"
+            aria-label="关闭"
+            data-i18n-attr="aria-label:closeDialog"
+          >
+            <span aria-hidden="true">&times;</span>
+          </button>
+        </div>
+        <div class="disk-modal-body" id="disk-modal-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="gpu-details-backdrop"
+      class="disk-modal-backdrop"
+      hidden
+    >
+      <div
+        id="gpu-details-dialog"
+        class="disk-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gpu-modal-title"
+        tabindex="-1"
+      >
+        <div class="disk-modal-header">
+          <div class="disk-modal-heading">
+            <div class="disk-modal-node" id="gpu-modal-node"></div>
+            <div class="disk-modal-title-row">
+              <h2 class="disk-modal-title" id="gpu-modal-title" data-i18n="gpuDetailsTitle">显卡详情</h2>
+              <span class="disk-modal-count" id="gpu-modal-count"></span>
+            </div>
+          </div>
+          <button
+            type="button"
+            id="gpu-modal-close"
+            class="disk-modal-close"
+            aria-label="关闭"
+            data-i18n-attr="aria-label:closeDialog"
+          >
+            <span aria-hidden="true">&times;</span>
+          </button>
+        </div>
+        <div class="disk-modal-body" id="gpu-modal-body"></div>
+      </div>
     </div>
 
     <script src="./assets/theme.js"></script>

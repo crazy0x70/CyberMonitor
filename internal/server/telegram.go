@@ -308,12 +308,17 @@ func sendTelegramMessage(ctx context.Context, token string, userID int64, text s
 	if strings.TrimSpace(text) == "" {
 		return errors.New("telegram 消息为空")
 	}
-	payload := map[string]any{
-		"chat_id": userID,
-		"text":    text,
+	chunks := splitTelegramMessage(text, telegramMessageLimit, nil)
+	for _, chunk := range chunks {
+		payload := map[string]any{
+			"chat_id": userID,
+			"text":    chunk,
+		}
+		if _, err := telegramBotAPICall(ctx, nil, token, "sendMessage", payload, "消息"); err != nil {
+			return err
+		}
 	}
-	_, err := telegramBotAPICall(ctx, nil, token, "sendMessage", payload, "消息")
-	return err
+	return nil
 }
 
 func handleTelegramCommand(ctx context.Context, command string, store *Store, userID, chatID int64) string {
@@ -492,6 +497,7 @@ func buildTelegramAllStats(store *Store) string {
 		switch node.Status {
 		case "offline":
 			offline++
+			continue
 		case nodeStatusWaitingRegistration:
 			waiting++
 			continue

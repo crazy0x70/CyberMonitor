@@ -237,10 +237,20 @@ func wrapDataPathError(action, path string, err error) error {
 }
 
 const (
-	defaultAddr            = ":25012"
-	defaultTestIntervalSec = 5
-	defaultPersistInterval = 10 * time.Second
+	defaultAddr                 = ":25012"
+	defaultTestIntervalSec      = 5
+	defaultDiskCheckIntervalSec = 86400
+	defaultPersistInterval      = 10 * time.Second
 )
+
+func normalizeDiskCheckIntervalSec(sec int) int {
+	switch sec {
+	case 604800, 2592000:
+		return sec
+	default:
+		return defaultDiskCheckIntervalSec
+	}
+}
 
 //go:embed web/public/* web/public/assets/* web/dist/admin/* web/dist/admin/assets/*
 var webFS embed.FS
@@ -350,9 +360,11 @@ type NodeProfile struct {
 	Region           string `json:"region,omitempty"`
 	HideFromCR       bool   `json:"hide_from_cr,omitempty"`
 	HideFromAll      bool   `json:"hide_from_all,omitempty"`
-	HideFromDisplay  bool   `json:"hide_from_display,omitempty"`
-	DiskType         string `json:"disk_type,omitempty"`
-	NetSpeedMbps     int    `json:"net_speed_mbps,omitempty"`
+	HideFromDisplay      bool   `json:"hide_from_display,omitempty"`
+	Virtualization       string `json:"virtualization,omitempty"`
+	DiskType             string `json:"disk_type,omitempty"`
+	DiskCheckIntervalSec int    `json:"disk_check_interval_sec,omitempty"`
+	NetSpeedMbps         int    `json:"net_speed_mbps,omitempty"`
 	ExpireAt         int64  `json:"expire_at,omitempty"`
 	AutoRenew        bool   `json:"auto_renew,omitempty"`
 	RenewIntervalSec int64  `json:"renew_interval_sec,omitempty"`
@@ -387,12 +399,13 @@ type TestSelection struct {
 }
 
 type AgentConfig struct {
-	Alias           string                      `json:"alias"`
-	Group           string                      `json:"group"`
-	AgentToken      string                      `json:"agent_token,omitempty"`
-	TestIntervalSec int                         `json:"test_interval_sec"`
-	Tests           []metrics.NetworkTestConfig `json:"tests"`
-	Update          *AgentUpdateInstruction     `json:"update,omitempty"`
+	Alias                string                      `json:"alias"`
+	Group                string                      `json:"group"`
+	AgentToken           string                      `json:"agent_token,omitempty"`
+	TestIntervalSec      int                         `json:"test_interval_sec"`
+	DiskCheckIntervalSec int                         `json:"disk_check_interval_sec,omitempty"`
+	Tests                []metrics.NetworkTestConfig `json:"tests"`
+	Update               *AgentUpdateInstruction     `json:"update,omitempty"`
 }
 
 type NodeView struct {
@@ -409,9 +422,11 @@ type NodeView struct {
 	Region            string            `json:"region,omitempty"`
 	HiddenFromDisplay bool              `json:"hidden_from_display,omitempty"`
 	HiddenFromCR      bool              `json:"hidden_from_cr,omitempty"`
-	HiddenFromAll     bool              `json:"hidden_from_all,omitempty"`
-	DiskType          string            `json:"disk_type,omitempty"`
-	NetSpeedMbps      int               `json:"net_speed_mbps,omitempty"`
+	HiddenFromAll        bool              `json:"hidden_from_all,omitempty"`
+	Virtualization       string            `json:"virtualization,omitempty"`
+	DiskType             string            `json:"disk_type,omitempty"`
+	DiskCheckIntervalSec int               `json:"disk_check_interval_sec,omitempty"`
+	NetSpeedMbps         int               `json:"net_speed_mbps,omitempty"`
 	ExpireAt          int64             `json:"expire_at,omitempty"`
 	AutoRenew         bool              `json:"auto_renew,omitempty"`
 	RenewIntervalSec  int64             `json:"renew_interval_sec,omitempty"`
@@ -450,6 +465,7 @@ func publicNodeView(view NodeView) NodeView {
 	view.TrafficLimitBytes = 0
 	view.TrafficLimitType = ""
 	view.TrafficResetDay = 0
+	view.DiskCheckIntervalSec = 0
 	view.Stats.PublicIPv4 = ""
 	view.Stats.PublicIPv6 = ""
 	view.Stats.DeployMode = ""
@@ -460,6 +476,11 @@ func publicNodeView(view NodeView) NodeView {
 	// 它们只用于管理端判断节点的升级方式与远程升级能力），一并清零。
 	view.Stats.DockerManagedUpdate = false
 	view.Stats.AgentRemoteUpdate = false
+	view.Stats.DiskDetails = sanitizePublicDiskDevices(view.Stats.DiskDetails)
+	if metrics.IsPhysicalHostMarker(view.Virtualization) {
+		view.Virtualization = ""
+		view.Stats.Virtualization = ""
+	}
 	return view
 }
 
@@ -1295,6 +1316,10 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 		profile.TestIntervalSec = defaultTestIntervalSec
 		persist = true
 	}
+	if normalized := normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec); profile.DiskCheckIntervalSec != normalized {
+		profile.DiskCheckIntervalSec = normalized
+		persist = true
+	}
 	if profile.Alias == "" {
 		if storedStats.NodeAlias != "" {
 			profile.Alias = storedStats.NodeAlias
@@ -1393,17 +1418,35 @@ func shouldReplaceNodeStats(current, incoming metrics.NodeStats) bool {
 }
 
 func mergeNodeStatsStaticInfo(current, incoming metrics.NodeStats) metrics.NodeStats {
-	if strings.TrimSpace(current.NodeID) == "" || incoming.StaticInfo {
+	if strings.TrimSpace(current.NodeID) == "" {
+		incoming.DiskDetails = cloneDiskDevices(incoming.DiskDetails)
 		return incoming
 	}
-	incoming.OS = current.OS
-	incoming.Arch = current.Arch
-	incoming.StaticInfo = current.StaticInfo
-	incoming.StaticUpdatedAt = current.StaticUpdatedAt
-	incoming.CPU.Model = current.CPU.Model
-	incoming.CPU.Cores = current.CPU.Cores
-	incoming.DiskType = current.DiskType
-	incoming.GPU = mergeGPUStaticInfo(current.GPU, incoming.GPU, incoming.GPUCollected)
+	if !incoming.StaticInfo {
+		incoming.OS = current.OS
+		incoming.Arch = current.Arch
+		incoming.StaticInfo = current.StaticInfo
+		incoming.StaticUpdatedAt = current.StaticUpdatedAt
+		incoming.CPU.Model = current.CPU.Model
+		incoming.CPU.Cores = current.CPU.Cores
+		if strings.TrimSpace(incoming.Virtualization) == "" {
+			incoming.Virtualization = current.Virtualization
+		}
+		if strings.TrimSpace(incoming.DiskType) == "" {
+			incoming.DiskType = current.DiskType
+		}
+		incoming.GPU = mergeGPUStaticInfo(current.GPU, incoming.GPU, incoming.GPUCollected)
+	}
+	if !incoming.DiskDetailsCollected && (len(current.DiskDetails) > 0 || current.DiskDetailsCollected) {
+		incoming.DiskDetails = cloneDiskDevices(current.DiskDetails)
+		incoming.DiskDetailsCollected = current.DiskDetailsCollected
+		incoming.DiskDetailsUpdatedAt = current.DiskDetailsUpdatedAt
+	} else if incoming.DiskDetailsCollected && len(incoming.DiskDetails) == 0 && len(current.DiskDetails) > 0 {
+		incoming.DiskDetails = cloneDiskDevices(current.DiskDetails)
+		incoming.DiskDetailsUpdatedAt = current.DiskDetailsUpdatedAt
+	} else {
+		incoming.DiskDetails = cloneDiskDevices(incoming.DiskDetails)
+	}
 	return incoming
 }
 
@@ -1412,7 +1455,7 @@ func mergeGPUStaticInfo(current, incoming []metrics.GPUInfo, collected bool) []m
 		if collected {
 			return nil
 		}
-		return slices.Clone(current)
+		return cloneGPUInfos(current)
 	}
 	byID := make(map[string]metrics.GPUInfo, len(current))
 	byIndex := make(map[int]metrics.GPUInfo, len(current))
@@ -1431,7 +1474,7 @@ func mergeGPUStaticInfo(current, incoming []metrics.GPUInfo, collected bool) []m
 		}
 		merged[i] = gpu
 	}
-	return merged
+	return cloneGPUInfos(merged)
 }
 
 func mergeSingleGPUStaticInfo(current, incoming metrics.GPUInfo) metrics.GPUInfo {
@@ -1446,6 +1489,15 @@ func mergeSingleGPUStaticInfo(current, incoming metrics.GPUInfo) metrics.GPUInfo
 	}
 	if incoming.DriverVersion == "" {
 		incoming.DriverVersion = current.DriverVersion
+	}
+	if incoming.DriverDate == "" {
+		incoming.DriverDate = current.DriverDate
+	}
+	if incoming.DirectXVersion == "" {
+		incoming.DirectXVersion = current.DirectXVersion
+	}
+	if incoming.SharedMemoryTotal == 0 && current.SharedMemoryTotal > 0 {
+		incoming.SharedMemoryTotal = current.SharedMemoryTotal
 	}
 	return incoming
 }
@@ -2125,9 +2177,72 @@ func cloneNetworkTestResults(values []metrics.NetworkTestResult) []metrics.Netwo
 	return cloned
 }
 
+func cloneUint64Ptr(raw *uint64) *uint64 {
+	if raw == nil {
+		return nil
+	}
+	value := *raw
+	return &value
+}
+
+func cloneDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
+	if len(src) == 0 {
+		return nil
+	}
+	cloned := make([]metrics.DiskDevice, len(src))
+	for i, device := range src {
+		cloned[i] = device
+		cloned[i].PowerOnHours = cloneUint64Ptr(device.PowerOnHours)
+		cloned[i].ReadBytes = cloneUint64Ptr(device.ReadBytes)
+		cloned[i].WriteBytes = cloneUint64Ptr(device.WriteBytes)
+	}
+	return cloned
+}
+
+func sanitizePublicDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
+	if len(src) == 0 {
+		return nil
+	}
+	sanitized := make([]metrics.DiskDevice, len(src))
+	for i, device := range src {
+		sanitized[i] = metrics.DiskDevice{
+			Name:             device.Name,
+			Model:            device.Model,
+			Type:             device.Type,
+			System:           device.System,
+			Total:            device.Total,
+			Used:             device.Used,
+			Free:             device.Free,
+			UsedPercent:      device.UsedPercent,
+			PowerOnHours:     cloneUint64Ptr(device.PowerOnHours),
+			ReadBytes:        cloneUint64Ptr(device.ReadBytes),
+			WriteBytes:       cloneUint64Ptr(device.WriteBytes),
+			ReadBytesPerSec:  device.ReadBytesPerSec,
+			WriteBytesPerSec: device.WriteBytesPerSec,
+		}
+	}
+	return sanitized
+}
+
+func cloneGPUInfos(gpus []metrics.GPUInfo) []metrics.GPUInfo {
+	if len(gpus) == 0 {
+		return nil
+	}
+	out := make([]metrics.GPUInfo, len(gpus))
+	for i, gpu := range gpus {
+		gpu.Engine3DPercent = cloneFloat64Ptr(gpu.Engine3DPercent)
+		gpu.EngineCopyPercent = cloneFloat64Ptr(gpu.EngineCopyPercent)
+		gpu.EngineVideoEncodePercent = cloneFloat64Ptr(gpu.EngineVideoEncodePercent)
+		gpu.EngineVideoDecodePercent = cloneFloat64Ptr(gpu.EngineVideoDecodePercent)
+		out[i] = gpu
+	}
+	return out
+}
+
 func cloneNodeStats(stats metrics.NodeStats) metrics.NodeStats {
 	stats.Disk = slices.Clone(stats.Disk)
-	stats.GPU = slices.Clone(stats.GPU)
+	stats.DiskDetails = cloneDiskDevices(stats.DiskDetails)
+	stats.GPU = cloneGPUInfos(stats.GPU)
 	stats.NetworkTests = cloneNetworkTestResults(stats.NetworkTests)
 	return stats
 }
@@ -2167,14 +2282,33 @@ func cloneAISettings(settings AISettings) AISettings {
 	return settings
 }
 
+func cloneTestCatalog(items []TestCatalogItem) []TestCatalogItem {
+	if items == nil {
+		return nil
+	}
+	cloned := make([]TestCatalogItem, len(items))
+	for i, item := range items {
+		if item.Scope != nil {
+			scopeCopy := *item.Scope
+			scopeCopy.Nodes = slices.Clone(item.Scope.Nodes)
+			scopeCopy.Groups = slices.Clone(item.Scope.Groups)
+			scopeCopy.Exclude = slices.Clone(item.Scope.Exclude)
+			item.Scope = &scopeCopy
+		}
+		cloned[i] = item
+	}
+	return cloned
+}
+
 func cloneSettings(settings Settings) Settings {
 	settings.AlertTelegramUserIDs = slices.Clone(settings.AlertTelegramUserIDs)
 	settings.AdminAuth = cloneAdminAuthSettings(settings.AdminAuth)
 	settings.AISettings = cloneAISettings(settings.AISettings)
 	settings.Groups = slices.Clone(settings.Groups)
 	settings.GroupTree = cloneGroupNodes(settings.GroupTree)
-	settings.TestCatalog = slices.Clone(settings.TestCatalog)
+	settings.TestCatalog = cloneTestCatalog(settings.TestCatalog)
 	settings.NotifyChannels = cloneNotifyChannels(settings.NotifyChannels)
+	settings.AlertRules = cloneAlertRules(settings.AlertRules)
 	return settings
 }
 
@@ -2559,18 +2693,6 @@ func (s *Store) QueryNodeProbeOverviewStats(ctx context.Context, nodeID string, 
 	return s.historyManager.NetworkStore().QueryOverviewStats(ctx, nodeID, from, to)
 }
 
-// QueryAINodeResources 查询节点的 CPU / 内存 / 网络资源历史（供 AI 快照使用）。
-func (s *Store) QueryAINodeResources(ctx context.Context, nodeID string, from, to time.Time) (*history.ResourceHistoryEntry, error) {
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" {
-		return history.NewEmptyResourceHistoryEntry(), nil
-	}
-	if s == nil || s.historyManager == nil || s.historyManager.ResourceStore() == nil {
-		return history.NewEmptyResourceHistoryEntry(), nil
-	}
-	return s.historyManager.ResourceStore().QueryPublicRange(ctx, nodeID, from, to)
-}
-
 // ReconcileResourceHistoryRetention 把设置中的资源历史保留天数应用到存储；已经
 // 一致时无动作，由巡检每秒调用作兵底。最新设置在存储的串行锁内重读：调用方读到的
 // 值可能在等锁期间就过期了，用旧值覆盖更新的配置会让内存值与磁盘保留期分叉。
@@ -2802,7 +2924,9 @@ func profileOnlyNodeView(nodeID string, profile *NodeProfile) (NodeView, bool) {
 		Tags:                     slices.Clone(tags),
 		Groups:                   slices.Clone(groups),
 		Region:                   profile.Region,
+		Virtualization:           profile.Virtualization,
 		DiskType:                 profile.DiskType,
+		DiskCheckIntervalSec:     normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec),
 		NetSpeedMbps:             profile.NetSpeedMbps,
 		ExpireAt:                 profile.ExpireAt,
 		AutoRenew:                profile.AutoRenew,
@@ -2831,7 +2955,10 @@ func (s *Store) nodeViewLocked(nodeID string, now time.Time) (NodeView, bool) {
 
 	profile := s.profiles[nodeID]
 	if profile == nil {
-		profile = &NodeProfile{TestIntervalSec: defaultTestIntervalSec}
+		profile = &NodeProfile{
+			TestIntervalSec:      defaultTestIntervalSec,
+			DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
+		}
 	}
 	status := resolveNodeStatus(now, node)
 	groups := normalizeGroupSelections(profile.Groups)
@@ -2842,10 +2969,27 @@ func (s *Store) nodeViewLocked(nodeID string, now time.Time) (NodeView, bool) {
 
 	stats.NodeGroup = group
 	if status == nodeStatusOffline {
+		stats.CPU.UsagePercent = 0
+		stats.CPU.Load1 = 0
+		stats.CPU.Load5 = 0
+		stats.CPU.Load15 = 0
 		stats.Network.TxBytesPerSec = 0
 		stats.Network.RxBytesPerSec = 0
 		stats.DiskIO.ReadBytesPerSec = 0
 		stats.DiskIO.WriteBytesPerSec = 0
+		for i := range stats.DiskDetails {
+			stats.DiskDetails[i].ReadBytesPerSec = 0
+			stats.DiskDetails[i].WriteBytesPerSec = 0
+		}
+		for i := range stats.GPU {
+			stats.GPU[i].UtilizationPercent = 0
+			stats.GPU[i].Engine3DPercent = nil
+			stats.GPU[i].EngineCopyPercent = nil
+			stats.GPU[i].EngineVideoEncodePercent = nil
+			stats.GPU[i].EngineVideoDecodePercent = nil
+			stats.GPU[i].TemperatureC = 0
+			stats.GPU[i].PowerW = 0
+		}
 	}
 
 	return NodeView{
@@ -2863,7 +3007,9 @@ func (s *Store) nodeViewLocked(nodeID string, now time.Time) (NodeView, bool) {
 		Tags:                     slices.Clone(tags),
 		Groups:                   slices.Clone(groups),
 		Region:                   profile.Region,
+		Virtualization:           profile.Virtualization,
 		DiskType:                 profile.DiskType,
+		DiskCheckIntervalSec:     normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec),
 		NetSpeedMbps:             profile.NetSpeedMbps,
 		ExpireAt:                 profile.ExpireAt,
 		AutoRenew:                profile.AutoRenew,
@@ -3374,9 +3520,11 @@ type NodeProfileUpdate struct {
 	Group            *string   `json:"group"`
 	Tags             *[]string `json:"tags"`
 	Groups           *[]string `json:"groups"`
-	Region           *string   `json:"region"`
-	DiskType         *string   `json:"disk_type"`
-	NetSpeedMbps     *int      `json:"net_speed_mbps"`
+	Region               *string   `json:"region"`
+	Virtualization       *string   `json:"virtualization"`
+	DiskType             *string   `json:"disk_type"`
+	DiskCheckIntervalSec *int      `json:"disk_check_interval_sec"`
+	NetSpeedMbps         *int      `json:"net_speed_mbps"`
 	ExpireAt         *int64    `json:"expire_at"`
 	AutoRenew        *bool     `json:"auto_renew"`
 	HideFromDisplay  *bool     `json:"hide_from_display"`
@@ -4690,10 +4838,26 @@ func preserveRedactedSensitiveSettings(update *SettingsUpdate, imported Settings
 	// 沿用现有配置，避免导入清掉收件人与密钥。
 	if update.NotifyChannels != nil {
 		preserved := preserveRedactedNotifyChannels(*update.NotifyChannels, existing.NotifyChannels)
+		for i := range preserved {
+			if preserved[i].Enabled {
+				if _, err := newNotifier(preserved[i]); err != nil {
+					preserved[i].Enabled = false
+				}
+			}
+		}
 		update.NotifyChannels = &preserved
 	}
 	if update.AdminAuth != nil {
 		merged := preserveAdminAuthSecrets(*update.AdminAuth, existing.AdminAuth)
+		if merged.GitHub.Enabled && strings.TrimSpace(merged.GitHub.ClientSecret) == "" {
+			merged.GitHub.Enabled = false
+		}
+		if merged.OIDC.Enabled && strings.TrimSpace(merged.OIDC.ClientSecret) == "" {
+			merged.OIDC.Enabled = false
+		}
+		if !merged.PasswordLoginEnabled && !adminAuthProviderConfigured(merged) {
+			merged.PasswordLoginEnabled = true
+		}
 		update.AdminAuth = &merged
 	}
 	if update.AISettings != nil {
@@ -4780,6 +4944,7 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 			profile.Tags = nil
 		}
 		profile.Region = strings.ToUpper(strings.TrimSpace(profile.Region))
+		profile.Virtualization = cleanAgentText(profile.Virtualization, 64)
 		profile.DiskType = strings.TrimSpace(profile.DiskType)
 		if profile.NetSpeedMbps < 0 {
 			profile.NetSpeedMbps = 0
@@ -4793,6 +4958,7 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 		if profile.TestIntervalSec <= 0 {
 			profile.TestIntervalSec = defaultTestIntervalSec
 		}
+		profile.DiskCheckIntervalSec = normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec)
 		profile.TestSelections = s.normalizeSelectionsLocked(slices.Clone(profile.TestSelections))
 		if profile.AlertEnabled == nil {
 			profile.AlertEnabled = boolPointer(true)
@@ -4817,9 +4983,13 @@ func (s *Store) normalizeProfilesForImportLocked(profiles map[string]*NodeProfil
 func (s *Store) ensureProfileLocked(nodeID string) *NodeProfile {
 	profile := s.profiles[nodeID]
 	if profile == nil {
-		profile = &NodeProfile{TestIntervalSec: defaultTestIntervalSec}
+		profile = &NodeProfile{
+			TestIntervalSec:      defaultTestIntervalSec,
+			DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
+		}
 		s.profiles[nodeID] = profile
 	}
+	profile.DiskCheckIntervalSec = normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec)
 	if profile.AlertEnabled == nil {
 		profile.AlertEnabled = boolPointer(true)
 	}
@@ -5034,15 +5204,29 @@ func ensureServerIDsForProfiles(profiles map[string]*NodeProfile, nodes map[stri
 	}
 	for nodeID := range nodes {
 		if profiles[nodeID] == nil {
-			profiles[nodeID] = &NodeProfile{TestIntervalSec: defaultTestIntervalSec}
+			profiles[nodeID] = &NodeProfile{
+				TestIntervalSec:      defaultTestIntervalSec,
+				DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
+			}
 		}
 	}
+	nodeIDs := make([]string, 0, len(profiles))
+	for nodeID := range profiles {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Strings(nodeIDs)
+
 	used := make(map[string]struct{})
-	for nodeID, profile := range profiles {
+	for _, nodeID := range nodeIDs {
+		profile := profiles[nodeID]
 		if profile == nil {
-			profile = &NodeProfile{TestIntervalSec: defaultTestIntervalSec}
+			profile = &NodeProfile{
+				TestIntervalSec:      defaultTestIntervalSec,
+				DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
+			}
 			profiles[nodeID] = profile
 		}
+		profile.DiskCheckIntervalSec = normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec)
 		if profile.AlertEnabled == nil {
 			profile.AlertEnabled = boolPointer(true)
 		}
@@ -5060,8 +5244,8 @@ func ensureServerIDsForProfiles(profiles map[string]*NodeProfile, nodes map[stri
 				}
 				id = generatedID
 			}
-			profile.ServerID = id
 		}
+		profile.ServerID = id
 		used[id] = struct{}{}
 	}
 	return nil
@@ -5116,8 +5300,15 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 	if update.Region != nil {
 		profile.Region, _ = normalizeRegionCode(*update.Region)
 	}
+	if update.Virtualization != nil {
+		profile.Virtualization = cleanAgentText(*update.Virtualization, 64)
+	}
 	if update.DiskType != nil {
 		profile.DiskType = strings.TrimSpace(*update.DiskType)
+	}
+	if update.DiskCheckIntervalSec != nil {
+		profile.DiskCheckIntervalSec = normalizeDiskCheckIntervalSec(*update.DiskCheckIntervalSec)
+		configChanged = true
 	}
 	if update.NetSpeedMbps != nil {
 		value := *update.NetSpeedMbps
@@ -5865,7 +6056,8 @@ func (s *Store) buildAgentConfigAtLocked(nodeID string, now time.Time, remoteUpd
 	profile := s.profiles[nodeID]
 	if profile == nil {
 		return AgentConfig{
-			TestIntervalSec: defaultTestIntervalSec,
+			TestIntervalSec:      defaultTestIntervalSec,
+			DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
 		}
 	}
 	tests := s.resolveTestsLocked(nodeID, profile)
@@ -5879,12 +6071,13 @@ func (s *Store) buildAgentConfigAtLocked(nodeID string, now time.Time, remoteUpd
 		update = cloneAgentUpdateInstruction(profile.AgentUpdate)
 	}
 	return AgentConfig{
-		Alias:           profile.Alias,
-		Group:           group,
-		AgentToken:      strings.TrimSpace(profile.AgentAuthToken),
-		TestIntervalSec: profile.TestIntervalSec,
-		Tests:           slices.Clone(tests),
-		Update:          update,
+		Alias:                profile.Alias,
+		Group:                group,
+		AgentToken:           strings.TrimSpace(profile.AgentAuthToken),
+		TestIntervalSec:      profile.TestIntervalSec,
+		DiskCheckIntervalSec: normalizeDiskCheckIntervalSec(profile.DiskCheckIntervalSec),
+		Tests:                slices.Clone(tests),
+		Update:               update,
 	}
 }
 
@@ -5915,8 +6108,9 @@ func (s *Store) reconcileAgentConfigRefreshLocked(previous map[string]AgentConfi
 	}
 
 	defaultConfig := AgentConfig{
-		TestIntervalSec: defaultTestIntervalSec,
-		Tests:           []metrics.NetworkTestConfig{},
+		TestIntervalSec:      defaultTestIntervalSec,
+		DiskCheckIntervalSec: defaultDiskCheckIntervalSec,
+		Tests:                []metrics.NetworkTestConfig{},
 	}
 	for nodeID, profile := range s.profiles {
 		nodeID = strings.TrimSpace(nodeID)
@@ -5943,6 +6137,7 @@ func agentConfigsEqual(a, b AgentConfig) bool {
 		a.Group == b.Group &&
 		a.AgentToken == b.AgentToken &&
 		a.TestIntervalSec == b.TestIntervalSec &&
+		a.DiskCheckIntervalSec == b.DiskCheckIntervalSec &&
 		slices.Equal(a.Tests, b.Tests) &&
 		agentUpdateInstructionsEqual(a.Update, b.Update)
 }

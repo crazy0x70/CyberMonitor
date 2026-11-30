@@ -43,7 +43,7 @@ let turnstileScriptPromise: Promise<void> | null = null;
 const DEFAULT_LOGIN_SITE_ICON =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5dff'/%3E%3Cpath d='M18 40L28 24l8 10 10-14' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
-// 与 App.tsx 的 normalizePublicIconURL 同语义的本地校验（该函数未导出，本页不能改 App.tsx）
+// 与 App.tsx 的 normalizePublicIconURL 同语义的本地校验
 function normalizeLoginSiteIcon(value: string | undefined | null) {
   const raw = String(value || "").trim();
   if (!raw || raw.startsWith("//") || raw.includes("\\") || /[\u0000-\u001F\u007F]/.test(raw)) {
@@ -51,7 +51,7 @@ function normalizeLoginSiteIcon(value: string | undefined | null) {
   }
   try {
     const parsed = new URL(raw, window.location.href);
-    return parsed.protocol === "http:" || parsed.protocol === "https" ? raw : "";
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
   } catch {
     return "";
   }
@@ -103,6 +103,7 @@ export interface LoginProps {
   errorType?: "none" | "invalid" | "expired" | "locked";
   homeSubtitle?: string;
   homeTitle?: string;
+  siteIcon?: string;
   oauthProviders?: OAuthLoginProvider[];
   passwordLoginEnabled?: boolean;
 
@@ -120,6 +121,7 @@ export default function Login({
   errorType = "none",
   homeSubtitle = "主机监控",
   homeTitle = "CyberMonitor",
+  siteIcon: siteIconProp,
   oauthProviders = [],
   passwordLoginEnabled = true,
   loginConfigLoaded = true,
@@ -239,13 +241,14 @@ export default function Login({
     };
   }, [errorMessage, errorType]);
 
-  const siteIcon = useMemo(
-    () =>
-      typeof window === "undefined"
-        ? ""
-        : normalizeLoginSiteIcon(window.__CM_ADMIN_BOOT__?.settings?.site_icon),
-    [],
-  );
+  const siteIcon = useMemo(() => {
+    if (siteIconProp !== undefined) {
+      return normalizeLoginSiteIcon(siteIconProp);
+    }
+    return typeof window === "undefined"
+      ? ""
+      : normalizeLoginSiteIcon(window.__CM_ADMIN_BOOT__?.settings?.site_icon);
+  }, [siteIconProp]);
 
   // A-20 第 4 条：入场动画类（.cm-login-card-enter，见 index.css）在入场结束后移除，
   // 之后失败抖动切换 .cm-login-card-shake 时不会把 animation-name 变回入场动画重放

@@ -27,12 +27,13 @@ type UpdateInstruction struct {
 }
 
 type ConfigResponse struct {
-	Alias           string
-	Group           string
-	AgentToken      string
-	Tests           []metrics.NetworkTestConfig
-	TestIntervalSec int
-	Update          *UpdateInstruction
+	Alias                string
+	Group                string
+	AgentToken           string
+	Tests                []metrics.NetworkTestConfig
+	TestIntervalSec      int
+	DiskCheckIntervalSec int
+	Update               *UpdateInstruction
 }
 
 type ReportStatsRequest struct {

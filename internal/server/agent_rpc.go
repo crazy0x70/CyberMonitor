@@ -136,6 +136,8 @@ func normalizeStatsPayload(payload metrics.NodeStats) (metrics.NodeStats, *agent
 	payload.Hostname = cleanAgentText(payload.Hostname, 253)
 	payload.OS = cleanAgentText(payload.OS, 128)
 	payload.Arch = cleanAgentText(payload.Arch, 64)
+	payload.Virtualization = cleanAgentText(payload.Virtualization, 64)
+	payload.DiskType = cleanAgentText(payload.DiskType, 64)
 	payload.AgentVersion = cleanAgentText(payload.AgentVersion, 64)
 	payload.DeployMode = cleanAgentText(payload.DeployMode, 32)
 	payload.PublicIPv4 = cleanAgentText(payload.PublicIPv4, 64)
@@ -150,6 +152,15 @@ func normalizeStatsPayload(payload metrics.NodeStats) (metrics.NodeStats, *agent
 		payload.Disk[i].Mountpoint = cleanAgentText(payload.Disk[i].Mountpoint, 128)
 		payload.Disk[i].Fstype = cleanAgentText(payload.Disk[i].Fstype, 64)
 	}
+	if len(payload.DiskDetails) > maxDisksPerNode {
+		log.Printf("节点 %s 上报硬盘详情条目过多，已截断: %d -> %d", nodeID, len(payload.DiskDetails), maxDisksPerNode)
+		payload.DiskDetails = payload.DiskDetails[:maxDisksPerNode]
+	}
+	for i := range payload.DiskDetails {
+		payload.DiskDetails[i].Name = cleanAgentText(payload.DiskDetails[i].Name, 64)
+		payload.DiskDetails[i].Model = cleanAgentText(payload.DiskDetails[i].Model, 160)
+		payload.DiskDetails[i].Type = cleanAgentText(payload.DiskDetails[i].Type, 32)
+	}
 	if len(payload.GPU) > maxGPUsPerNode {
 		log.Printf("节点 %s 上报 GPU 条目过多，已截断: %d -> %d", nodeID, len(payload.GPU), maxGPUsPerNode)
 		payload.GPU = payload.GPU[:maxGPUsPerNode]
@@ -159,6 +170,8 @@ func normalizeStatsPayload(payload metrics.NodeStats) (metrics.NodeStats, *agent
 		payload.GPU[i].Name = cleanAgentText(payload.GPU[i].Name, 256)
 		payload.GPU[i].Vendor = cleanAgentText(payload.GPU[i].Vendor, 128)
 		payload.GPU[i].DriverVersion = cleanAgentText(payload.GPU[i].DriverVersion, 64)
+		payload.GPU[i].DriverDate = cleanAgentText(payload.GPU[i].DriverDate, 32)
+		payload.GPU[i].DirectXVersion = cleanAgentText(payload.GPU[i].DirectXVersion, 64)
 	}
 	if payload.NodeName == "" {
 		payload.NodeName = nodeID
@@ -460,12 +473,13 @@ func (s *agentRPCServer) GetConfig(ctx context.Context, req *agentrpc.ConfigRequ
 		return nil, grpcStatusFromAPIError(apiErr)
 	}
 	return &agentrpc.ConfigResponse{
-		Alias:           config.Alias,
-		Group:           config.Group,
-		AgentToken:      config.AgentToken,
-		Tests:           config.Tests,
-		TestIntervalSec: config.TestIntervalSec,
-		Update:          toRPCUpdateInstruction(config.Update),
+		Alias:                config.Alias,
+		Group:                config.Group,
+		AgentToken:           config.AgentToken,
+		Tests:                config.Tests,
+		TestIntervalSec:      config.TestIntervalSec,
+		DiskCheckIntervalSec: config.DiskCheckIntervalSec,
+		Update:               toRPCUpdateInstruction(config.Update),
 	}, nil
 }
 

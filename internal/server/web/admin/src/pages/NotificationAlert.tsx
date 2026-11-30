@@ -99,7 +99,6 @@ import {
   type NotifyChannelType,
 } from "@/lib/notify-channels";
 import type {
-  AlertTestPayload,
   ChannelTestResult,
   NodeView,
   NotifyChannel,
@@ -549,9 +548,6 @@ export interface NotificationAlertProps {
   onDirtyChange?: (dirty: boolean) => void;
   saving?: boolean;
   onSave: (payload: SettingsUpdate) => Promise<SettingsView>;
-  // 旧 webhook/telegram 请求体的测试通道（App 传入，保留接口签名兼容）；F5 渠道
-  // 测试已改走草稿请求体（testNotifyChannelDraft），本页不再调用。
-  onTest?: (payload: AlertTestPayload) => Promise<void>;
   // 校验定位：目标字段不在当前分区时，先请求 App 切换到目标分区再聚焦。
   onRequestSectionChange?: (section: string) => void;
   // 上报存在校验错误的分区（侧栏子项红点）；传空数组表示全部清除。
@@ -1283,6 +1279,13 @@ export default function NotificationAlert({
                   key: "status",
                   label: "状态",
                   render: (rule) => {
+                    if (rule.enabled === false) {
+                      return (
+                        <span className={cn(adminStatusBadgeClass("neutral"), "whitespace-nowrap")}>
+                          已停用
+                        </span>
+                      );
+                    }
                     // F4：状态来自 SettingsView.alert_rule_status（运行时聚合，只读）。
                     const firing = settings?.alert_rule_status?.[rule.id]?.firing || 0;
                     return firing > 0 ? (
@@ -1398,7 +1401,7 @@ export default function NotificationAlert({
                 return (
                   <div
                     key={channel.id}
-                    className={cn(adminGroupedCardRowClass, "flex items-center gap-2")}
+                    className={cn(adminGroupedCardRowClass, "flex flex-wrap items-center gap-2 sm:flex-nowrap")}
                   >
                     <div
                       role="button"
@@ -1410,7 +1413,7 @@ export default function NotificationAlert({
                           openChannelDrawerFromRow(channel);
                         }
                       }}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-md py-1 pr-1 pl-1 outline-none hover:bg-[rgba(0,0,0,0.025)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] dark:hover:bg-[rgba(255,255,255,0.05)]"
+                      className="flex min-w-0 flex-1 basis-[180px] cursor-pointer items-center gap-3 rounded-md py-1 pr-1 pl-1 outline-none hover:bg-[rgba(0,0,0,0.025)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] sm:basis-auto dark:hover:bg-[rgba(255,255,255,0.05)]"
                     >
                       <ChannelTypeIcon type={channel.type} className="size-8" />
                       <span className="min-w-0 flex-1">

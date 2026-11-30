@@ -82,6 +82,7 @@ func Run(ctx context.Context, cfg Config) error {
 		select {
 		case <-ctx.Done():
 			waitForGoroutines(&runner.probeWG, 5*time.Second)
+			waitForGoroutines(&runner.diskWG, 5*time.Second)
 			waitForGoroutines(&runner.updateWG, agentShutdownWait)
 			return ctx.Err()
 		case <-ticker.C:

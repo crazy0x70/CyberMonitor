@@ -29,7 +29,6 @@ import {
 import { Plus, Radio, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
-import { fetchNodes, fetchSettings } from "@/lib/admin-api";
 import { flattenGroupTree, resolveNodeId, resolveNodeName } from "@/lib/admin-format";
 import { RuleMultiSelect } from "@/components/alert-rule-drawer";
 import {
@@ -71,8 +70,8 @@ const MAX_TCP_PORT = 65535;
 type ProbeType = "icmp" | "tcp";
 
 // O-01：探测目标的下发范围模式（存储形态为 AlertScope——none ⇔ 无 scope，
-// groups / nodes 均映射为 mode=include）。
-type ProbeScopeMode = "none" | "all" | "groups" | "nodes";
+// include 同时支持 nodes 与 groups）。
+type ProbeScopeMode = "none" | "all" | "include";
 
 type ProbeFormState = {
   id?: string;
@@ -132,20 +131,20 @@ function normalizeProbeScope(scope?: AlertScope): AlertScope | undefined {
   return next;
 }
 
-// O-01：从存储形态推导抽屉的模式（groups 非空优先显示「指定分组」）。
+// O-01：从存储形态推导抽屉的模式。
 function probeScopeModeOf(scope?: AlertScope): ProbeScopeMode {
   const mode = String(scope?.mode || "").trim();
   if (mode === "all") {
     return "all";
   }
   if (mode === "include") {
-    return cleanScopeList(scope?.groups).length > 0 ? "groups" : "nodes";
+    return "include";
   }
   return "none";
 }
 
-// O-01：抽屉草稿 → 存储形态。none → undefined（不下发）；exclude 在 all 与
-// include 两种模式下都原样携带（D-05 语义，避免重存丢失）。
+// O-01：抽屉草稿 → 存储形态。none → undefined（不下发）；include 同时保留
+// nodes 与 groups；exclude 在 all 与 include 两种模式下都原样携带（D-05 语义）。
 function buildProbeScope(mode: ProbeScopeMode, nodes: string[], groups: string[], exclude: string[]): AlertScope | undefined {
   if (mode === "none") {
     return undefined;
@@ -157,10 +156,10 @@ function buildProbeScope(mode: ProbeScopeMode, nodes: string[], groups: string[]
   const next: AlertScope = { mode: "include" };
   const cleanedNodes = cleanScopeList(nodes);
   const cleanedGroups = cleanScopeList(groups);
-  if (mode === "groups" && cleanedGroups.length > 0) {
+  if (cleanedGroups.length > 0) {
     next.groups = cleanedGroups;
   }
-  if (mode === "nodes" && cleanedNodes.length > 0) {
+  if (cleanedNodes.length > 0) {
     next.nodes = cleanedNodes;
   }
   const cleanedExclude = cleanScopeList(exclude);
@@ -173,8 +172,8 @@ function buildProbeScope(mode: ProbeScopeMode, nodes: string[], groups: string[]
 type ProbeDraft = { uid: string; item: TestCatalogItem };
 
 export interface ProbeSettingsProps {
-  // App 实时维护的节点列表：列表「下发」列据此区分「N 个节点（手动）」与「未下发」
-  // （节点抽屉手动选择存在 NodeView.test_selections）。
+  // App 实时维护的节点与分组树：用于列表「下发」列与抽屉「下发范围」选择器。
+  groupTree: GroupNode[];
   nodes: NodeView[];
   testCatalog: TestCatalogItem[];
   onDirtyChange?: (dirty: boolean) => void;
@@ -390,11 +389,11 @@ function validateProbeForm(formState: ProbeFormState): ProbeValidationResult {
     };
   }
 
-  // O-01：指定分组 / 指定节点时至少选择一项（与规则抽屉「指定范围时至少选择
-  // 一个节点或分组。」同语义）。
+  // O-01：指定范围时至少选择一个节点或分组（与规则抽屉同语义）。
   if (
-    (formState.scopeMode === "groups" && cleanScopeList(formState.scopeGroups).length === 0) ||
-    (formState.scopeMode === "nodes" && cleanScopeList(formState.scopeNodes).length === 0)
+    formState.scopeMode === "include" &&
+    cleanScopeList(formState.scopeGroups).length === 0 &&
+    cleanScopeList(formState.scopeNodes).length === 0
   ) {
     return { field: "scope", error: "指定范围时至少选择一个节点或分组。" };
   }
@@ -455,9 +454,8 @@ function formatProbeInterval(item: TestCatalogItem) {
   return resolveProbeType(item) === "tcp" ? `${DEFAULT_TCP_INTERVAL} 秒` : "持续";
 }
 
-// O-01：「下发」列文案——全部节点 → 「全部节点」；分组 / 节点 → 「N 个分组」/
-// 「N 个节点」（groups 非空优先，与抽屉模式推导一致）。没有下发范围时返回 null，
-// 由列表区分「节点手动选择」与「未下发」。
+// O-01：「下发」列文案——全部节点 → 「全部节点」；指定范围时同时展示分组与节点计数。
+// 没有下发范围时返回 null，由列表区分「节点手动选择」与「未下发」。
 function formatProbeDelivery(item: TestCatalogItem): string | null {
   const scope = item.scope;
   const mode = String(scope?.mode || "").trim();
@@ -465,13 +463,17 @@ function formatProbeDelivery(item: TestCatalogItem): string | null {
     return "全部节点";
   }
   if (mode === "include") {
+    const parts: string[] = [];
     const groups = cleanScopeList(scope?.groups);
     if (groups.length > 0) {
-      return `${groups.length} 个分组`;
+      parts.push(`${groups.length} 个分组`);
     }
     const nodes = cleanScopeList(scope?.nodes);
     if (nodes.length > 0) {
-      return `${nodes.length} 个节点`;
+      parts.push(`${nodes.length} 个节点`);
+    }
+    if (parts.length > 0) {
+      return parts.join(" · ");
     }
   }
   return null;
@@ -571,6 +573,7 @@ function buildProbeTableColumns(
 }
 
 export default function ProbeSettings({
+  groupTree,
   nodes,
   testCatalog,
   onDirtyChange,
@@ -661,62 +664,28 @@ export default function ProbeSettings({
     setIsDrawerOpen(true);
   };
 
-  // O-01：「下发范围」的节点 / 分组数据。页面未从 App 接收 nodes / groupTree
-  //（App.tsx 不在本阶段白名单），抽屉打开时经现有 admin API 自取一份最新值；
-  // 拉取失败不阻塞其他字段编辑（多选器显示空态，重开抽屉重试）。
-  const [scopeData, setScopeData] = useState<{ nodes: NodeView[]; groupTree: GroupNode[] } | null>(null);
-  const [scopeDataLoading, setScopeDataLoading] = useState(false);
-  // 加载失败不能伪装成“暂无节点/分组”：保留上一次成功数据，并在抽屉内给出
-  // 明确的失败提示与重试入口。reloadKey 用于重试同一抽屉。
-  const [scopeError, setScopeError] = useState(false);
-  const [scopeReloadKey, setScopeReloadKey] = useState(0);
-  useEffect(() => {
-    if (!isDrawerOpen) {
-      return;
-    }
-    let cancelled = false;
-    setScopeDataLoading(true);
-    setScopeError(false);
-    void (async () => {
-      try {
-        const [nodesSnapshot, settingsView] = await Promise.all([fetchNodes(), fetchSettings()]);
-        if (!cancelled) {
-          setScopeData({
-            nodes: nodesSnapshot?.nodes || [],
-            groupTree: settingsView?.group_tree || [],
-          });
-          setScopeError(false);
-        }
-      } catch {
-        if (!cancelled) {
-          // 保留已有选项（可能是上一次打开时的数据），仅标记可能不完整。
-          setScopeError(true);
-        }
-      } finally {
-        if (!cancelled) {
-          setScopeDataLoading(false);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isDrawerOpen, scopeReloadKey]);
-
-  const scopeNodeOptions = (scopeData?.nodes || [])
-    .map((node) => {
-      const id = resolveNodeId(node);
-      return { value: id, label: resolveNodeName(node) || id };
-    })
-    .filter((option) => option.value);
-  const scopeGroupOptions = flattenGroupTree(scopeData?.groupTree || []).flatMap((entry) => [
-    { value: entry.group, label: entry.group },
-    ...entry.tags.map((tag) => ({
-      value: `${entry.group}:${tag}`,
-      label: `${entry.group} / ${tag}`,
-      indent: true,
-    })),
-  ]);
+  const scopeNodeOptions = useMemo(
+    () =>
+      nodes
+        .map((node) => {
+          const id = resolveNodeId(node);
+          return { value: id, label: resolveNodeName(node) || id };
+        })
+        .filter((option) => option.value),
+    [nodes],
+  );
+  const scopeGroupOptions = useMemo(
+    () =>
+      flattenGroupTree(groupTree || []).flatMap((entry) => [
+        { value: entry.group, label: entry.group },
+        ...entry.tags.map((tag) => ({
+          value: `${entry.group}:${tag}`,
+          label: `${entry.group} / ${tag}`,
+          indent: true,
+        })),
+      ]),
+    [groupTree],
+  );
 
   const updateScopeListField = (field: "scopeNodes" | "scopeGroups" | "scopeExclude", value: string, checked: boolean) => {
     if (isBusy) {
@@ -786,7 +755,6 @@ export default function ProbeSettings({
       );
     });
     closeDrawer();
-    toast.success(editingUid === null ? "探测目标已添加" : "探测目标已更新");
   };
 
   const handleDelete = (uid: string) => {
@@ -801,7 +769,6 @@ export default function ProbeSettings({
     }
     setDrafts((current) => current.filter((draft) => draft.uid !== uid));
     clearPendingDelete();
-    toast.success("探测目标已移除");
   };
 
   const runAction = useAsyncAction();
@@ -1002,11 +969,11 @@ export default function ProbeSettings({
               </Button>
               <Button
                 type="button"
-                className={cn(adminPrimaryButtonClass, "min-w-[110px] px-4")}
+                className={cn(adminPrimaryButtonClass, "min-w-[84px] px-4")}
                 onClick={handleDrawerSave}
                 disabled={isBusy}
               >
-                {editingUid === null ? "新增探测目标" : "保存探测目标"}
+                完成
               </Button>
             </div>
           </div>
@@ -1175,7 +1142,7 @@ export default function ProbeSettings({
                     return;
                   }
                   const mode: ProbeScopeMode =
-                    next === "all" || next === "groups" || next === "nodes" ? next : "none";
+                    next === "all" || next === "include" ? next : "none";
                   setFormState((current) => ({ ...current, scopeMode: mode }));
                   setFormError((current) => (current?.field === "scope" ? null : current));
                 }}
@@ -1191,47 +1158,21 @@ export default function ProbeSettings({
                   <SelectValue>
                     {formState.scopeMode === "all"
                       ? "全部节点"
-                      : formState.scopeMode === "groups"
-                        ? "指定分组"
-                        : formState.scopeMode === "nodes"
-                          ? "指定节点"
-                          : "不下发"}
+                      : formState.scopeMode === "include"
+                        ? "指定范围"
+                        : "不下发"}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent className={adminSelectContentClass}>
                   <SelectItem value="none">不下发</SelectItem>
                   <SelectItem value="all">全部节点</SelectItem>
-                  <SelectItem value="groups">指定分组</SelectItem>
-                  <SelectItem value="nodes">指定节点</SelectItem>
+                  <SelectItem value="include">指定范围</SelectItem>
                 </SelectContent>
               </Select>
               {formState.scopeMode === "none" ? (
                 <p className={adminHelpTextClass}>
                   不下发时该目标不会在任何节点运行；如需在单个节点上使用，可在节点抽屉中手动选择。
                 </p>
-              ) : null}
-              {scopeDataLoading ? (
-                <p className={adminHelpTextClass}>正在加载数据…</p>
-              ) : null}
-              {scopeError && formState.scopeMode !== "none" ? (
-                <div
-                  role="status"
-                  className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[var(--r-sm)] bg-[var(--warn-tint)] px-3 py-2 text-[13px] text-[var(--label-2)]"
-                >
-                  <span className="min-w-0 flex-1">
-                    节点与分组数据加载失败，当前选项可能不完整。
-                  </span>
-                  <Button
-                    aria-label="重试加载下发范围"
-                    className="h-8 shrink-0 px-2.5 text-xs"
-                    size="sm"
-                    title="重试加载下发范围"
-                    variant="outline"
-                    onClick={() => setScopeReloadKey((current) => current + 1)}
-                  >
-                    重试
-                  </Button>
-                </div>
               ) : null}
               {formError?.field === "scope" ? (
                 <p id="probe-scope-error" className={adminFieldErrorClass} aria-live="polite">
@@ -1240,41 +1181,41 @@ export default function ProbeSettings({
               ) : null}
             </div>
           </AdminKVField>
-          {formState.scopeMode === "groups" ? (
-            <AdminKVField label="指定分组" htmlFor="probe-scope-groups">
-              <RuleMultiSelect
-                id="probe-scope-groups"
-                summary={`已选 ${formState.scopeGroups.length} 项`}
-                emptyText={scopeGroupOptions.length === 0 ? (scopeError && !scopeData ? "加载失败" : "暂无分组") : "未选择"}
-                options={scopeGroupOptions}
-                selected={formState.scopeGroups}
-                disabled={isBusy || scopeDataLoading}
-                onToggle={(value, checked) => updateScopeListField("scopeGroups", value, checked)}
-              />
-            </AdminKVField>
+          {formState.scopeMode === "include" ? (
+            <>
+              <AdminKVField label="指定分组" htmlFor="probe-scope-groups">
+                <RuleMultiSelect
+                  id="probe-scope-groups"
+                  summary={`已选 ${formState.scopeGroups.length} 项`}
+                  emptyText={scopeGroupOptions.length === 0 ? "暂无分组" : "未选择"}
+                  options={scopeGroupOptions}
+                  selected={formState.scopeGroups}
+                  disabled={isBusy}
+                  onToggle={(value, checked) => updateScopeListField("scopeGroups", value, checked)}
+                />
+              </AdminKVField>
+              <AdminKVField label="指定节点" htmlFor="probe-scope-nodes">
+                <RuleMultiSelect
+                  id="probe-scope-nodes"
+                  summary={`已选 ${formState.scopeNodes.length} 个节点`}
+                  emptyText={scopeNodeOptions.length === 0 ? "暂无节点" : "未选择"}
+                  options={scopeNodeOptions}
+                  selected={formState.scopeNodes}
+                  disabled={isBusy}
+                  onToggle={(value, checked) => updateScopeListField("scopeNodes", value, checked)}
+                />
+              </AdminKVField>
+            </>
           ) : null}
-          {formState.scopeMode === "nodes" ? (
-            <AdminKVField label="指定节点" htmlFor="probe-scope-nodes">
-              <RuleMultiSelect
-                id="probe-scope-nodes"
-                summary={`已选 ${formState.scopeNodes.length} 个节点`}
-                emptyText={scopeNodeOptions.length === 0 ? (scopeError && !scopeData ? "加载失败" : "暂无节点") : "未选择"}
-                options={scopeNodeOptions}
-                selected={formState.scopeNodes}
-                disabled={isBusy || scopeDataLoading}
-                onToggle={(value, checked) => updateScopeListField("scopeNodes", value, checked)}
-              />
-            </AdminKVField>
-          ) : null}
-          {formState.scopeMode === "all" ? (
+          {formState.scopeMode === "all" || formState.scopeMode === "include" ? (
             <AdminKVField label="排除节点" htmlFor="probe-scope-exclude">
               <RuleMultiSelect
                 id="probe-scope-exclude"
                 summary={`已选 ${formState.scopeExclude.length} 个节点`}
-                emptyText={scopeNodeOptions.length === 0 ? (scopeError && !scopeData ? "加载失败" : "暂无节点") : "未选择"}
+                emptyText={scopeNodeOptions.length === 0 ? "暂无节点" : "未选择"}
                 options={scopeNodeOptions}
                 selected={formState.scopeExclude}
-                disabled={isBusy || scopeDataLoading}
+                disabled={isBusy}
                 onToggle={(value, checked) => updateScopeListField("scopeExclude", value, checked)}
               />
             </AdminKVField>

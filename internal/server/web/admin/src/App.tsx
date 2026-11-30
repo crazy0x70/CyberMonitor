@@ -31,6 +31,13 @@ import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
 import { Button } from "@/components/ui/button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   AdminSkeletonDashboard,
   AdminSkeletonList,
   AdminSkeletonSettings,
@@ -65,12 +72,10 @@ import {
   setStoredAdminToken,
   triggerAgentUpdate,
   triggerSystemUpdate,
-  testAlertChannels,
   testAIProvider,
 } from "@/lib/admin-api";
 import type { AdminSocketStatus } from "@/lib/admin-api";
 import type {
-  AlertTestPayload,
   AIProviderConfig,
   AdminBootPayload,
   ConfigImportResponse,
@@ -362,115 +367,96 @@ function SectionLoader({
 }
 
 function AdminDropdownSwitcher<T extends string>({
+  align = "end",
   className = "",
   icon: Icon,
   ariaLabel,
+  side = "bottom",
   triggerTitle,
   options,
   activeValue,
   optionLabel,
   onSelect,
 }: {
+  align?: "start" | "end";
   className?: string;
   icon: LucideIcon;
   ariaLabel: string;
+  side?: "top" | "bottom";
   triggerTitle: string;
   options: ReadonlyArray<{ value: T; label: string }>;
   activeValue: T;
   optionLabel: (label: string) => string;
   onSelect: (value: T) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const handlePointerDown = (event: PointerEvent) => {
-      if (menuRef.current?.contains(event.target as Node)) {
-        return;
-      }
-      setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
-
   return (
-    <div ref={menuRef} className="relative">
-      <Button
-        aria-expanded={open}
-        aria-haspopup="menu"
-        aria-label={ariaLabel}
-        className={`${adminThemeToggleButtonClass} ${className}`}
-        size="icon"
-        title={triggerTitle}
-        variant="outline"
-        onClick={() => setOpen((current) => !current)}
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            aria-label={ariaLabel}
+            className={`${adminThemeToggleButtonClass} ${className}`}
+            size="icon"
+            title={triggerTitle}
+            variant="outline"
+          >
+            <Icon className="h-4 w-4" />
+          </Button>
+        }
+      />
+      <DropdownMenuContent
+        align={align}
+        className="w-auto min-w-[9rem]"
+        side={side}
+        sideOffset={8}
       >
-        <Icon className="h-4 w-4" />
-      </Button>
-      {open ? (
-        <div
-          role="menu"
-          // A-13 第 1 条：与 dropdown-menu.tsx 同款玻璃菜单 —— --mat-popover-bg + --blur-thick
-          // + --hairline 边 + 上沿内高光 + --shadow-3，圆角 14px（P-02 第 3 条规格）
-          className="absolute right-0 top-full z-[90] mt-2 max-h-[min(320px,calc(100vh-5rem))] min-w-[9rem] overflow-y-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--mat-popover-bg)] p-1 text-popover-foreground shadow-[inset_0_1px_0_var(--glass-edge),var(--shadow-3)] [-webkit-backdrop-filter:var(--blur-thick)] [backdrop-filter:var(--blur-thick)]"
+        <DropdownMenuRadioGroup
+          value={activeValue}
+          onValueChange={(value) => {
+            onSelect(value as T);
+          }}
         >
           {options.map((item) => (
-            <button
+            <DropdownMenuRadioItem
               key={item.value}
-              aria-checked={item.value === activeValue}
-              className="group flex min-h-9 w-full cursor-pointer items-center justify-between rounded-md px-2 py-2 text-left text-sm font-semibold outline-none hover:bg-accent hover:text-white focus-visible:bg-accent focus-visible:text-white"
-              role="menuitemradio"
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onSelect(item.value);
-              }}
+              className="min-h-9 cursor-pointer px-2 py-2 pr-8 font-semibold"
+              value={item.value}
             >
-              <span>{optionLabel(item.label)}</span>
-              {item.value === activeValue ? (
-                <span aria-hidden="true" className="h-1.5 w-1.5 flex-none rounded-full bg-[var(--primary)] group-hover:bg-white group-focus-visible:bg-white" />
-              ) : null}
-            </button>
+              {optionLabel(item.label)}
+            </DropdownMenuRadioItem>
           ))}
-        </div>
-      ) : null}
-    </div>
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
 function AdminLocaleSwitcher({
+  align,
   className = "",
   locale,
   onLocaleChange,
+  side,
   t,
 }: {
+  align?: "start" | "end";
   className?: string;
   locale: AdminLocale;
   onLocaleChange: (value: AdminLocale) => void;
+  side?: "top" | "bottom";
   t: (text: string) => string;
 }) {
   return (
     <AdminDropdownSwitcher
       activeValue={locale}
+      align={align}
       ariaLabel={t("界面语言")}
       className={className}
       icon={Languages}
       onSelect={onLocaleChange}
       optionLabel={(label) => label}
       options={ADMIN_LOCALE_OPTIONS}
+      side={side}
       triggerTitle={t("界面语言")}
     />
   );
@@ -478,16 +464,20 @@ function AdminLocaleSwitcher({
 
 function AdminThemeSwitcher({
   activeThemeOption,
+  align,
   className = "",
   isDark,
   onThemeModeChange,
+  side,
   t,
   themeMode,
 }: {
   activeThemeOption: { value: ThemeMode; label: string };
+  align?: "start" | "end";
   className?: string;
   isDark: boolean;
   onThemeModeChange: (value: ThemeMode) => void;
+  side?: "top" | "bottom";
   t: (text: string) => string;
   themeMode: ThemeMode;
 }) {
@@ -497,12 +487,14 @@ function AdminThemeSwitcher({
   return (
     <AdminDropdownSwitcher
       activeValue={themeMode}
+      align={align}
       ariaLabel={t("主题模式")}
       className={className}
       icon={ThemeIcon}
       onSelect={onThemeModeChange}
       optionLabel={t}
       options={ADMIN_THEME_OPTIONS}
+      side={side}
       triggerTitle={t(activeThemeOption.label)}
     />
   );
@@ -770,8 +762,7 @@ function NavContent({
           <span className="tracking-tight">{t("退出登录")}</span>
         </Button>
         {footerControls ? (
-          // 侧栏底部的下拉菜单向上展开并左对齐，避免固定侧栏下缘被视口裁切、右锚定左溢出视口
-          <div className="flex shrink-0 items-center gap-2 [&_[role=menu]]:bottom-full [&_[role=menu]]:left-0 [&_[role=menu]]:mb-2 [&_[role=menu]]:mt-0 [&_[role=menu]]:right-auto [&_[role=menu]]:top-auto">
+          <div className="flex shrink-0 items-center gap-2">
             {footerControls}
           </div>
         ) : null}
@@ -896,15 +887,15 @@ export default function App() {
       return;
     }
 
-    let timer = 0;
+    let rafId = 0;
     const scheduleTranslations = () => {
-      if (timer) {
+      if (rafId) {
         return;
       }
-      timer = window.setTimeout(() => {
-        timer = 0;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
         translateAdminDOM(root, locale);
-      }, 150);
+      });
     };
 
     const observer = new MutationObserver(scheduleTranslations);
@@ -918,8 +909,8 @@ export default function App() {
 
     return () => {
       observer.disconnect();
-      if (timer) {
-        clearTimeout(timer);
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
       }
     };
   }, [locale]);
@@ -1696,9 +1687,6 @@ export default function App() {
               onDirtyChange={setHasUnsavedPageChanges}
               onRequestSectionChange={handleAlertSectionRequest}
               onSave={(payload) => updateSettings("alerts", payload)}
-              onTest={(payload: AlertTestPayload) =>
-                testAlertChannels(payload).then(() => undefined)
-              }
               onValidationErrorSectionsChange={handleAlertValidationErrorSections}
               saving={savingPage === "alerts"}
               section={currentSection}
@@ -1735,6 +1723,7 @@ export default function App() {
         return (
           <Suspense fallback={<SectionLoader label={t("正在加载探测设置…")} />}>
             <ProbeSettingsPage
+              groupTree={settings?.group_tree || []}
               nodes={nodes}
               onDirtyChange={setHasUnsavedPageChanges}
               onSave={(testCatalog) => updateSettings("probes", { test_catalog: testCatalog })}
@@ -1815,6 +1804,7 @@ export default function App() {
           errorType={loginState.errorType}
           homeSubtitle={publicSettings?.home_subtitle || "主机监控"}
           homeTitle={publicSettings?.home_title || "CyberMonitor"}
+          siteIcon={siteIcon}
           onLogin={handleLogin}
           onOAuthLogin={handleOAuthLogin}
           oauthProviders={loginConfig?.oauth_providers || []}
@@ -1867,7 +1857,9 @@ export default function App() {
           footerControls={
             <>
               <AdminLocaleSwitcher
+                align="start"
                 locale={locale}
+                side="top"
                 t={t}
                 onLocaleChange={(nextLocale) => {
                   void handleAdminLocaleChange(nextLocale);
@@ -1875,7 +1867,9 @@ export default function App() {
               />
               <AdminThemeSwitcher
                 activeThemeOption={activeThemeOption}
+                align="start"
                 isDark={isDark}
+                side="top"
                 t={t}
                 themeMode={themeMode}
                 onThemeModeChange={handleThemeModeChange}
@@ -1966,7 +1960,7 @@ export default function App() {
 
       <main
         id="admin-main-content"
-        className="relative flex h-screen min-w-0 flex-1 flex-col overflow-hidden pt-[53px] md:pl-[276px] md:pt-0"
+        className="relative flex h-screen supports-[height:100dvh]:h-dvh min-w-0 flex-1 flex-col overflow-hidden pt-[53px] md:pl-[276px] md:pt-0"
       >
         {/* 实时连接断开横幅：只在已登录且 socket 非主动关闭时出现；重连成功后自动消失。
             静态、无渐变/发光/动效，--warn-tint 底 + 底部 hairline。 */}

@@ -25,6 +25,9 @@ services:
       CM_DISABLE_UPDATE: "1"
       # 访问 Docker socket 需要显式 opt-in；挂载 docker.sock 并确认风险后再改为 "1"。
       CM_ENABLE_DOCKER_UPDATE: "0"
+      # 如需在容器内读取硬盘 SMART（通电时间、累计读写），需以 root 运行（配合下面的 user / /dev / cap_add）：
+      # CM_RUNTIME_USER: "root"
+    # user: "0:0"
     volumes:
       # 持久化默认节点身份与专属 Agent Token，避免容器重建后重复注册。
       - ./agent-state:/state
@@ -32,11 +35,18 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /etc:/host/etc:ro
+      # 可选：如希望在 Docker 容器内读取硬盘 SMART 信息（如通电时间、累计读写），请同时启用：
+      # user: "0:0"、CM_RUNTIME_USER: "root"、下方 /dev:/dev:ro 以及 cap_add 中的 SYS_RAWIO（NVMe 还需 SYS_ADMIN）：
+      # - /dev:/dev:ro
       # 如遇到 ping 权限异常，优先检查镜像内 /bin/ping capability；确认需要后再显式添加 NET_RAW。
       # 后台远程更新需要访问 Docker socket；启用前确认风险，并同时设置：
       # CM_DISABLE_UPDATE: "0"
       # CM_ENABLE_DOCKER_UPDATE: "1"
       # - /var/run/docker.sock:/var/run/docker.sock
+    # 如需在容器内读取 SMART 信息，配合上面的 user: "0:0"、CM_RUNTIME_USER: "root" 与 /dev:/dev:ro 取消注释：
+    # cap_add:
+    #   - SYS_RAWIO
+    #   - SYS_ADMIN # NVMe SMART 采集所需
     # 如果当前节点到 CDN IPv6 路由异常，可临时固定到可用 IPv4：
     # extra_hosts:
     #   - "monitor.example.com:203.0.113.10"

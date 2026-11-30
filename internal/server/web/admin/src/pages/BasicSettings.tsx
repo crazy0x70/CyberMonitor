@@ -754,6 +754,22 @@ export default function BasicSettings({
               />
             </AdminGroupedSwitchRow>
           </AdminGroupedCard>
+          {!adminAuthDraftValue.passwordLoginEnabled &&
+          !adminAuthDraftValue.githubEnabled &&
+          !adminAuthDraftValue.oidcEnabled ? (
+            <div
+              role="status"
+              className="flex items-start gap-3 rounded-[var(--r-md)] bg-[var(--warn-tint)] px-4 py-3 text-[13px] leading-relaxed text-[var(--warn-text)]"
+            >
+              <span
+                aria-hidden="true"
+                className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--warn)] text-xs font-semibold leading-none text-white"
+              >
+                !
+              </span>
+              <span>已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，保存后将无法登录管理后台。</span>
+            </div>
+          ) : null}
 
           <AdminSectionPanel label="GitHub OAuth" title="GitHub OAuth">
             <AdminGroupedCard>
@@ -1052,7 +1068,7 @@ export default function BasicSettings({
                 value={turnstileSecretKey}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("turnstileSecretKey")}
-                placeholder="0x4AAAAA…"
+                placeholder={settings?.turnstile_site_key ? "已配置（留空保持不变）" : "0x4AAAAA…"}
               />
             </AdminGroupedFieldRow>
           </AdminGroupedCard>
@@ -1387,13 +1403,18 @@ export default function BasicSettings({
             <AdminGroupedCard>
               {[
                 { label: "启动时间", value: formatRuntimeStartedAt(systemStatus?.started_at) },
-                { label: "运行时长", value: formatUptimeZh(systemStatus?.uptime_sec) },
+                {
+                  label: "运行时长",
+                  value: systemStatus ? formatUptimeZh(systemStatus.uptime_sec) : "--",
+                },
                 {
                   label: "数据目录占用",
-                  value: formatBinaryBytes(
-                    (systemStatus?.data_dir?.state_bytes || 0) +
-                      (systemStatus?.data_dir?.tsdb_bytes || 0),
-                  ),
+                  value: systemStatus
+                    ? formatBinaryBytes(
+                        (systemStatus.data_dir?.state_bytes || 0) +
+                          (systemStatus.data_dir?.tsdb_bytes || 0),
+                      )
+                    : "--",
                 },
               ].map((row) => (
                 <AdminGroupedFieldRow key={row.label} label={row.label}>

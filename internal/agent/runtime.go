@@ -24,7 +24,7 @@ type agentRunner struct {
 	collector           *metrics.Collector
 	runtimeCfg          *runtimeConfig
 	testCache           map[string]cachedTest
-	lastTestConfigSig   string
+	staticAcked         bool
 	probeMu             sync.Mutex
 	probeRunning        bool
 	probeLastConfigSig  string
@@ -33,6 +33,15 @@ type agentRunner struct {
 	probeDirty          bool
 	probeSeq            uint64
 	probeWG             sync.WaitGroup
+	diskDetailsMu       sync.Mutex
+	diskDetailsRunning  bool
+	diskDetailsDirty    bool
+	diskDetailsSeq      uint64
+	diskDetailsSnapshot []metrics.DiskDevice
+	diskDetailsUpdatedAt int64
+	diskDetailsLastAt   time.Time
+	diskWG              sync.WaitGroup
+	collectDiskDetails  func(context.Context) ([]metrics.DiskDevice, string)
 	agentToken          string
 	agentTokenDurable   bool
 	nextRegisterAttempt time.Time
@@ -175,10 +184,15 @@ var remoteUpdateNow = time.Now
 
 func newAgentRunner(cfg Config, transport agentControlPlane, collector *metrics.Collector) *agentRunner {
 	secureControlPlane := remoteUpdateControlPlaneSecure(cfg.ServerURL)
+	var collectDisks func(context.Context) ([]metrics.DiskDevice, string)
+	if collector != nil {
+		collectDisks = collector.CollectDiskDetails
+	}
 	return &agentRunner{
 		cfg:                 cfg,
 		transport:           transport,
 		collector:           collector,
+		collectDiskDetails:  collectDisks,
 		runtimeCfg:          newRuntimeConfig(cfg),
 		testCache:           make(map[string]cachedTest),
 		agentToken:          strings.TrimSpace(cfg.AgentToken),
@@ -229,6 +243,7 @@ func callWithTokenRefresh[T any](
 	if !isUnauthorizedStatusError(err) || !r.registerAgentToken(ctx, "Agent Token 失效后重新注册") {
 		return result, err
 	}
+	r.staticAcked = false
 	return call(ctx)
 }
 
@@ -342,6 +357,9 @@ func (r *agentRunner) reportUpdateWithToken(
 }
 
 func (r *agentRunner) collectAndReport(ctx context.Context) {
+	if !r.staticAcked {
+		r.collector.ForceStaticRefresh()
+	}
 	sample := r.collector.Collect()
 	if sample.NodeID == "" {
 		sample.NodeID = sample.Hostname
@@ -373,12 +391,27 @@ func (r *agentRunner) collectAndReport(ctx context.Context) {
 		sample.NetworkTests = probeSnapshot
 	}
 
+	// 异步触发物理硬盘与 SMART 采集，按周期或首次启动运行，不阻塞 1s 心跳。
+	r.triggerDiskDetailsSweepIfNeeded(ctx, r.runtimeCfg.DiskCheckInterval())
+	diskSnapshot, diskUpdatedAt, diskSeq, hasDiskUpdate := r.peekPendingDiskDetails()
+	if hasDiskUpdate {
+		sample.DiskDetailsCollected = true
+		sample.DiskDetails = diskSnapshot
+		sample.DiskDetailsUpdatedAt = diskUpdatedAt
+	}
+
 	if err := r.reportStats(ctx, sample); err != nil {
 		r.logControlPlaneError("上报失败", err.Error(), err)
 		return
 	}
+	if sample.StaticInfo {
+		r.staticAcked = true
+	}
 	if hasProbeUpdate {
 		r.ackPendingProbeResults(probeSeq)
+	}
+	if hasDiskUpdate {
+		r.ackPendingDiskDetails(diskSeq)
 	}
 	r.logControlPlaneError("上报失败", "", nil)
 }
@@ -455,6 +488,93 @@ func (r *agentRunner) ackPendingProbeResults(seq uint64) {
 		r.probeDirty = false
 	}
 	r.probeMu.Unlock()
+}
+
+func (r *agentRunner) triggerDiskDetailsSweepIfNeeded(ctx context.Context, interval time.Duration) {
+	if r.collectDiskDetails == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Duration(DefaultDiskCheckIntervalSec) * time.Second
+	}
+	now := time.Now()
+
+	r.diskDetailsMu.Lock()
+	if r.diskDetailsRunning {
+		r.diskDetailsMu.Unlock()
+		return
+	}
+	if !r.diskDetailsLastAt.IsZero() && now.Before(r.diskDetailsLastAt.Add(interval)) {
+		r.diskDetailsMu.Unlock()
+		return
+	}
+	r.diskDetailsRunning = true
+	r.diskWG.Add(1)
+	r.diskDetailsMu.Unlock()
+
+	go func() {
+		defer r.diskWG.Done()
+		var devices []metrics.DiskDevice
+		runRecovered("硬盘详情采集", func() {
+			devices, _ = r.collectDiskDetails(ctx)
+		})
+		finishedAt := time.Now()
+		r.diskDetailsMu.Lock()
+		r.diskDetailsRunning = false
+		if ctx == nil || ctx.Err() == nil {
+			if len(devices) == 0 {
+				// 采集为空时不覆盖已有非空快照，并缩短至 60s 后重试，避免锁定 1-30 天。
+				r.diskDetailsLastAt = finishedAt.Add(-interval + 60*time.Second)
+			} else {
+				r.diskDetailsLastAt = finishedAt
+				r.diskDetailsSnapshot = cloneDiskDevices(devices)
+				r.diskDetailsUpdatedAt = finishedAt.Unix()
+				r.diskDetailsDirty = true
+				r.diskDetailsSeq++
+			}
+		}
+		r.diskDetailsMu.Unlock()
+	}()
+}
+
+func (r *agentRunner) peekPendingDiskDetails() ([]metrics.DiskDevice, int64, uint64, bool) {
+	r.diskDetailsMu.Lock()
+	defer r.diskDetailsMu.Unlock()
+	if !r.diskDetailsDirty {
+		return nil, 0, 0, false
+	}
+	return cloneDiskDevices(r.diskDetailsSnapshot), r.diskDetailsUpdatedAt, r.diskDetailsSeq, true
+}
+
+func (r *agentRunner) ackPendingDiskDetails(seq uint64) {
+	r.diskDetailsMu.Lock()
+	if r.diskDetailsSeq == seq {
+		r.diskDetailsDirty = false
+	}
+	r.diskDetailsMu.Unlock()
+}
+
+func cloneDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
+	if src == nil {
+		return nil
+	}
+	copied := make([]metrics.DiskDevice, len(src))
+	for i, item := range src {
+		if item.PowerOnHours != nil {
+			v := *item.PowerOnHours
+			item.PowerOnHours = &v
+		}
+		if item.ReadBytes != nil {
+			v := *item.ReadBytes
+			item.ReadBytes = &v
+		}
+		if item.WriteBytes != nil {
+			v := *item.WriteBytes
+			item.WriteBytes = &v
+		}
+		copied[i] = item
+	}
+	return copied
 }
 
 func (r *agentRunner) reportStats(ctx context.Context, sample metrics.NodeStats) error {

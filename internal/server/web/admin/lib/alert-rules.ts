@@ -259,6 +259,12 @@ export function validateRuleDraft(rule: AlertRuleDraft): Record<string, string> 
   if (spec?.kind === "threshold" && parseAlertThresholdInput(rule.threshold) === null) {
     errors.threshold = "请输入有效的阈值。";
   }
+  if (rule.metric === "traffic_quota") {
+    const parsedThreshold = parseAlertThresholdInput(rule.threshold);
+    if (parsedThreshold === null || parsedThreshold <= 0) {
+      errors.threshold = "请输入大于 0 的阈值。";
+    }
+  }
   if (spec?.needsProbe && !rule.probeName.trim()) {
     errors.probe = "请选择探测目标。";
   }

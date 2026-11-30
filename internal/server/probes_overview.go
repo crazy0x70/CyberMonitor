@@ -194,78 +194,114 @@ type probeTargetIdentity struct {
 	Name string
 }
 
-// probeEntrySamples 是从一个 TestHistoryEntry 提取的样本统计（M-01 抽取，
-// 目标聚合与节点聚合共用，保证取样口径一致）。
+const maxMergedOverviewLatencies = 8192
+
+type latencyReservoir struct {
+	samples []float64
+	seen    int
+	state   uint64
+}
+
+func (r *latencyReservoir) nextRand() uint64 {
+	x := r.state
+	if x == 0 {
+		x = 0x9e3779b97f4a7c15
+	}
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	r.state = x
+	return x
+}
+
+func (r *latencyReservoir) addAll(values []float64) {
+	for _, value := range values {
+		r.seen++
+		if len(r.samples) < maxMergedOverviewLatencies {
+			r.samples = append(r.samples, value)
+			continue
+		}
+		idx := int(r.nextRand() % uint64(r.seen))
+		if idx < maxMergedOverviewLatencies {
+			r.samples[idx] = value
+		}
+	}
+}
+
+// probeEntrySamples 是从单条探测原始统计提取的样本统计（目标聚合与节点聚合共用）。
 type probeEntrySamples struct {
-	samples   int
-	okSamples int
-	latencies []float64
-	lossSum   float64
-	lossCount int
+	samples      int
+	okSamples    int
+	latencies    []float64
+	latencySum   float64
+	latencyCount int
+	lossSum      float64
+	lossCount    int
 }
 
-// collectProbeEntrySamples 从单个探测历史序列提取样本统计：先经
-// normalizeHistoryEntry 对齐序列数组（与原先经 summarizeAINetworkTrend 的
-// 归一化一致），Times 为空的序列返回 ok=false、由调用方跳过；随后统计样本
-// 总数、有延迟值的成功样本、延迟样本与非空丢包样本（丢包均值 =
-// lossSum / lossCount）。
-func collectProbeEntrySamples(entry *TestHistoryEntry) (probeEntrySamples, bool) {
-	normalizeHistoryEntry(entry)
-	if len(entry.Times) == 0 {
-		return probeEntrySamples{}, false
-	}
-	samples := probeEntrySamples{samples: len(entry.Times)}
-	for idx := range entry.Times {
-		if latency := entry.Latency[idx]; latency != nil {
-			samples.okSamples++
-			samples.latencies = append(samples.latencies, *latency)
-		}
-		if loss := entry.Loss[idx]; loss != nil {
-			samples.lossSum += *loss
-			samples.lossCount++
-		}
-	}
-	return samples, true
-}
-
-// collectProbeOverviewSamples 从原始未降采样统计提取样本数、可用数、延迟切片与丢包合计。
+// collectProbeOverviewSamples 从原始未降采样统计提取样本数、可用数、延迟合计/水库样本与丢包合计。
 func collectProbeOverviewSamples(stats *history.NetworkOverviewStats) (probeEntrySamples, bool) {
 	if stats == nil {
 		return probeEntrySamples{}, false
 	}
+	latencyCount := stats.LatencyCount
+	latencySum := stats.LatencySum
+	if latencyCount == 0 && len(stats.Latencies) > 0 {
+		latencyCount = len(stats.Latencies)
+		for _, v := range stats.Latencies {
+			latencySum += v
+		}
+	}
 	totalSamples := stats.AvailSamples
 	okSamples := stats.AvailOK
 	if totalSamples == 0 {
-		totalSamples = max(stats.LossCount, len(stats.Latencies))
-		okSamples = len(stats.Latencies)
+		totalSamples = max(stats.LossCount, latencyCount)
+		okSamples = latencyCount
 	}
 	if totalSamples == 0 {
 		return probeEntrySamples{}, false
 	}
 	return probeEntrySamples{
-		samples:   totalSamples,
-		okSamples: okSamples,
-		latencies: stats.Latencies,
-		lossSum:   stats.LossSum,
-		lossCount: stats.LossCount,
+		samples:      totalSamples,
+		okSamples:    okSamples,
+		latencies:    stats.Latencies,
+		latencySum:   latencySum,
+		latencyCount: latencyCount,
+		lossSum:      stats.LossSum,
+		lossCount:    stats.LossCount,
 	}, true
 }
 
 // aggregateProbeTargetOverviewStats 按目标聚合原始探测统计（无 24h 降采样失真）。
 func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.NetworkOverviewStats) []ProbeTargetOverview {
 	type targetAccumulator struct {
-		identity  probeTargetIdentity
-		nodes     map[string]struct{}
-		samples   int
-		okSamples int
-		latencies []float64
-		lossSum   float64
-		lossCount int
+		identity     probeTargetIdentity
+		nodes        map[string]struct{}
+		samples      int
+		okSamples    int
+		latencies    latencyReservoir
+		latencySum   float64
+		latencyCount int
+		lossSum      float64
+		lossCount    int
 	}
 
+	nodeIDs := make([]string, 0, len(nodeStats))
+	for nodeID := range nodeStats {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Strings(nodeIDs)
+
 	targets := make(map[string]*targetAccumulator)
-	for nodeID, series := range nodeStats {
-		for key, entry := range series {
+	for _, nodeID := range nodeIDs {
+		series := nodeStats[nodeID]
+		seriesKeys := make([]string, 0, len(series))
+		for key := range series {
+			seriesKeys = append(seriesKeys, key)
+		}
+		sort.Strings(seriesKeys)
+		for _, key := range seriesKeys {
+			entry := series[key]
 			if key == "" || entry == nil {
 				continue
 			}
@@ -294,7 +330,9 @@ func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.
 			acc.nodes[nodeID] = struct{}{}
 			acc.samples += samples.samples
 			acc.okSamples += samples.okSamples
-			acc.latencies = append(acc.latencies, samples.latencies...)
+			acc.latencies.addAll(samples.latencies)
+			acc.latencySum += samples.latencySum
+			acc.latencyCount += samples.latencyCount
 			acc.lossSum += samples.lossSum
 			acc.lossCount += samples.lossCount
 		}
@@ -320,10 +358,12 @@ func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.
 		if acc.samples > 0 {
 			overview.AvailabilityPct = float64(acc.okSamples) / float64(acc.samples) * 100
 		}
-		if len(acc.latencies) > 0 {
-			avgLatency := averageFloatValues(acc.latencies)
+		if acc.latencyCount > 0 {
+			avgLatency := acc.latencySum / float64(acc.latencyCount)
 			overview.AvgLatencyMs = &avgLatency
-			p95Latency := percentileFloatValues(acc.latencies, 0.95)
+		}
+		if len(acc.latencies.samples) > 0 {
+			p95Latency := percentileFloatValues(acc.latencies.samples, 0.95)
 			overview.P95LatencyMs = &p95Latency
 		}
 		if acc.lossCount > 0 {
@@ -353,11 +393,28 @@ func aggregateProbeNodeOverviewStats(
 		catalogIndex[key] = struct{}{}
 	}
 
-	overviews := make([]ProbeNodeOverview, 0, len(nodeStats))
-	for nodeID, series := range nodeStats {
-		acc := probeEntrySamples{}
-		targets := 0
-		for key, entry := range series {
+	nodeIDs := make([]string, 0, len(nodeStats))
+	for nodeID := range nodeStats {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Strings(nodeIDs)
+
+	overviews := make([]ProbeNodeOverview, 0, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		series := nodeStats[nodeID]
+		seriesKeys := make([]string, 0, len(series))
+		for key := range series {
+			seriesKeys = append(seriesKeys, key)
+		}
+		sort.Strings(seriesKeys)
+
+		var (
+			acc       probeEntrySamples
+			reservoir latencyReservoir
+			targets   int
+		)
+		for _, key := range seriesKeys {
+			entry := series[key]
 			if key == "" || entry == nil {
 				continue
 			}
@@ -379,7 +436,9 @@ func aggregateProbeNodeOverviewStats(
 			targets++
 			acc.samples += samples.samples
 			acc.okSamples += samples.okSamples
-			acc.latencies = append(acc.latencies, samples.latencies...)
+			reservoir.addAll(samples.latencies)
+			acc.latencySum += samples.latencySum
+			acc.latencyCount += samples.latencyCount
 			acc.lossSum += samples.lossSum
 			acc.lossCount += samples.lossCount
 		}
@@ -391,99 +450,12 @@ func aggregateProbeNodeOverviewStats(
 		if acc.samples > 0 {
 			overview.AvailabilityPct = float64(acc.okSamples) / float64(acc.samples) * 100
 		}
-		if len(acc.latencies) > 0 {
-			avgLatency := averageFloatValues(acc.latencies)
+		if acc.latencyCount > 0 {
+			avgLatency := acc.latencySum / float64(acc.latencyCount)
 			overview.AvgLatencyMs = &avgLatency
-			p95Latency := percentileFloatValues(acc.latencies, 0.95)
-			overview.P95LatencyMs = &p95Latency
 		}
-		if acc.lossCount > 0 {
-			avgLoss := acc.lossSum / float64(acc.lossCount)
-			overview.AvgLossPct = &avgLoss
-		}
-		overviews = append(overviews, overview)
-	}
-	sort.Slice(overviews, func(i, j int) bool { return overviews[i].NodeID < overviews[j].NodeID })
-	return overviews
-}
-
-// aggregateProbeTargetOverviews 把「节点 → 序列键 → 历史」聚合成按目标分组的
-// 统计列表（纯函数，便于用 fixture 验证）。
-func aggregateProbeTargetOverviews(nodeHistories map[string]map[string]*TestHistoryEntry) []ProbeTargetOverview {
-	type targetAccumulator struct {
-		identity  probeTargetIdentity
-		nodes     map[string]struct{}
-		samples   int
-		okSamples int
-		latencies []float64
-		lossSum   float64
-		lossCount int
-	}
-
-	targets := make(map[string]*targetAccumulator)
-	for nodeID, series := range nodeHistories {
-		for key, entry := range series {
-			if key == "" || entry == nil {
-				continue
-			}
-			parsed, err := history.ParseNetworkSeriesKey(key)
-			if err != nil {
-				log.Printf("probes overview 跳过非法序列键 %q: %v", key, err)
-				continue
-			}
-			identity := probeTargetIdentity{
-				Type: parsed.Type,
-				Host: parsed.Host,
-				Port: parsed.Port,
-				Name: parsed.Name,
-			}
-			// M-01：从一个序列提取样本的代码抽成 collectProbeEntrySamples
-			// （对齐数组 + 空序列跳过 + 样本统计），与节点聚合共用同一口径。
-			samples, ok := collectProbeEntrySamples(entry)
-			if !ok {
-				continue
-			}
-			acc := targets[key]
-			if acc == nil {
-				acc = &targetAccumulator{
-					identity: identity,
-					nodes:    make(map[string]struct{}),
-				}
-				targets[key] = acc
-			}
-			acc.nodes[nodeID] = struct{}{}
-			acc.samples += samples.samples
-			acc.okSamples += samples.okSamples
-			acc.latencies = append(acc.latencies, samples.latencies...)
-			acc.lossSum += samples.lossSum
-			acc.lossCount += samples.lossCount
-		}
-	}
-
-	keys := make([]string, 0, len(targets))
-	for key := range targets {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	overviews := make([]ProbeTargetOverview, 0, len(keys))
-	for _, key := range keys {
-		acc := targets[key]
-		overview := ProbeTargetOverview{
-			Name:    acc.identity.Name,
-			Type:    acc.identity.Type,
-			Host:    acc.identity.Host,
-			Port:    acc.identity.Port,
-			Nodes:   len(acc.nodes),
-			Samples: acc.samples,
-		}
-		if acc.samples > 0 {
-			overview.AvailabilityPct = float64(acc.okSamples) / float64(acc.samples) * 100
-		}
-		if len(acc.latencies) > 0 {
-			avgLatency := averageFloatValues(acc.latencies)
-			overview.AvgLatencyMs = &avgLatency
-			p95Latency := percentileFloatValues(acc.latencies, 0.95)
+		if len(reservoir.samples) > 0 {
+			p95Latency := percentileFloatValues(reservoir.samples, 0.95)
 			overview.P95LatencyMs = &p95Latency
 		}
 		if acc.lossCount > 0 {
@@ -493,101 +465,6 @@ func aggregateProbeTargetOverviews(nodeHistories map[string]map[string]*TestHist
 		overviews = append(overviews, overview)
 	}
 	return overviews
-}
-
-// aggregateProbeNodeOverviews 把「节点 → 序列键 → 历史」聚合成按节点分组的
-// 统计列表（M-01 / D-05，纯函数，便于用 fixture 验证）。取样口径与
-// aggregateProbeTargetOverviews 完全一致，只是分组键从「目标」换成「节点」：
-// Samples / 成功样本 / 延迟样本 / 丢包样本共用 collectProbeEntrySamples。
-// 查询成功但没有任何（有效）序列的节点也输出一行零值；查询失败的节点由
-// handler 不写入 nodeHistories，此处不感知。结果按 NodeID 升序排序。
-//
-// 3a（目录过滤）：只统计 probeCatalogKey（type + 小写 host + port，与
-// applyProbeCatalogDisplayNames 同一匹配规则）能在当前目录中找到的序列，
-// Targets 也只计这些序列——已从目录删除的历史目标不再把节点可用率拉低。
-// 目录为空时所有节点 Targets = 0、Samples = 0。
-func aggregateProbeNodeOverviews(
-	nodeHistories map[string]map[string]*TestHistoryEntry,
-	catalog []TestCatalogItem,
-) []ProbeNodeOverview {
-	catalogIndex := make(map[probeCatalogKey]struct{}, len(catalog))
-	for _, item := range catalog {
-		key := probeCatalogKey{
-			Type: strings.ToLower(strings.TrimSpace(item.Type)),
-			Host: strings.ToLower(strings.TrimSpace(item.Host)),
-			Port: item.Port,
-		}
-		if key.Host == "" {
-			continue
-		}
-		catalogIndex[key] = struct{}{}
-	}
-
-	overviews := make([]ProbeNodeOverview, 0, len(nodeHistories))
-	for nodeID, series := range nodeHistories {
-		acc := probeEntrySamples{}
-		targets := 0
-		for key, entry := range series {
-			if key == "" || entry == nil {
-				continue
-			}
-			parsed, err := history.ParseNetworkSeriesKey(key)
-			if err != nil {
-				// 非法键由 target 聚合对同一 nodeHistories 打同一条日志，这里静默跳过。
-				continue
-			}
-			// 3a：只统计当前探测目录中仍存在的目标。
-			if _, ok := catalogIndex[probeCatalogKey{
-				Type: strings.ToLower(strings.TrimSpace(parsed.Type)),
-				Host: strings.ToLower(strings.TrimSpace(parsed.Host)),
-				Port: parsed.Port,
-			}]; !ok {
-				continue
-			}
-			samples, ok := collectProbeEntrySamples(entry)
-			if !ok {
-				continue
-			}
-			targets++
-			acc.samples += samples.samples
-			acc.okSamples += samples.okSamples
-			acc.latencies = append(acc.latencies, samples.latencies...)
-			acc.lossSum += samples.lossSum
-			acc.lossCount += samples.lossCount
-		}
-		overview := ProbeNodeOverview{
-			NodeID:  nodeID,
-			Targets: targets,
-			Samples: acc.samples,
-		}
-		if acc.samples > 0 {
-			overview.AvailabilityPct = float64(acc.okSamples) / float64(acc.samples) * 100
-		}
-		if len(acc.latencies) > 0 {
-			avgLatency := averageFloatValues(acc.latencies)
-			overview.AvgLatencyMs = &avgLatency
-			p95Latency := percentileFloatValues(acc.latencies, 0.95)
-			overview.P95LatencyMs = &p95Latency
-		}
-		if acc.lossCount > 0 {
-			avgLoss := acc.lossSum / float64(acc.lossCount)
-			overview.AvgLossPct = &avgLoss
-		}
-		overviews = append(overviews, overview)
-	}
-	sort.Slice(overviews, func(i, j int) bool { return overviews[i].NodeID < overviews[j].NodeID })
-	return overviews
-}
-
-func averageFloatValues(values []float64) float64 {
-	if len(values) == 0 {
-		return 0
-	}
-	total := 0.0
-	for _, value := range values {
-		total += value
-	}
-	return total / float64(len(values))
 }
 
 // percentileFloatValues 用最近邻秩（nearest-rank）法计算分位数：升序排序后取

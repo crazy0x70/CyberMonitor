@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"cyber_monitor/internal/cmdutil"
 	"cyber_monitor/internal/metrics"
 	"cyber_monitor/internal/netguard"
 )
@@ -41,7 +42,7 @@ var (
 	pingChineseCountRegex   = regexp.MustCompile(`(?is)已发送\s*=\s*(\d+).*已接收\s*=\s*(\d+)`)
 	pingWindowsAverageRegex = regexp.MustCompile(`Average\s*=\s*(\d+(?:\.\d+)?)\s*ms`)
 	pingUnixAverageRegex    = regexp.MustCompile(`=\s*(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)`)
-	pingGenericMSRegex      = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*ms`)
+	pingReplyTimeRegex      = regexp.MustCompile(`(?i)\btime[=<]\s*(\d+(?:\.\d+)?)\s*ms\b`)
 	pingCountRegexes        = []*regexp.Regexp{pingTxRxRegex, pingWindowsCountRegex, pingChineseCountRegex}
 )
 
@@ -309,6 +310,9 @@ var pingHost = func(ctx context.Context, host string) (*float64, float64, string
 	if err != nil && status == "ok" {
 		status = "error"
 	}
+	if loss >= 100 || status != "ok" {
+		latency = nil
+	}
 
 	return latency, loss, status, parseErr
 }
@@ -505,20 +509,26 @@ func isValidDNSLabel(label string) bool {
 
 func newPingCommand(ctx context.Context, pingPath string, host string) *exec.Cmd {
 	count := strconv.Itoa(pingSampleCount)
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		return exec.CommandContext(ctx, pingPath, "-n", count, "-w", "2000", host)
+		cmd = exec.CommandContext(ctx, pingPath, "-n", count, "-w", "2000", host)
 	case "darwin":
-		return exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2000", host)
+		cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2000", host)
 	default:
-		return exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2", host)
+		cmd = exec.CommandContext(ctx, pingPath, "-c", count, "-W", "2", host)
 	}
+	cmdutil.HideWindow(cmd)
+	return cmd
 }
 
 func parsePingOutput(output string) (*float64, float64, string, string) {
 	packetLoss, lossParsed := parsePacketLoss(output)
 	latency := parsePingLatency(output)
 	status, loss := resolvePingStatus(output, packetLoss, lossParsed, latency)
+	if loss >= 100 || status != "ok" {
+		latency = nil
+	}
 	return latency, loss, status, ""
 }
 
@@ -587,7 +597,7 @@ func parsePingLatency(output string) *float64 {
 	if latency := parseLatencyFromPattern(output, pingUnixAverageRegex, 2); latency != nil {
 		return latency
 	}
-	matches := pingGenericMSRegex.FindAllStringSubmatch(output, -1)
+	matches := pingReplyTimeRegex.FindAllStringSubmatch(output, -1)
 	if len(matches) == 0 {
 		return nil
 	}

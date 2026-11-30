@@ -7,40 +7,48 @@ export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: path.resolve(__dirname, '../dist/admin'),
+    outDir: path.resolve(import.meta.dirname, '../dist/admin'),
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          const normalized = id.split(path.sep).join('/');
-
-          if (normalized.includes('/src/pages/')) {
-            const pageName = path.basename(normalized, path.extname(normalized)).toLowerCase();
-            return `page-${pageName}`;
-          }
-
-          if (normalized.includes('node_modules')) {
-            if (normalized.includes('lucide-react')) {
-              return 'vendor-icons';
-            }
-            if (
-              normalized.includes('@dnd-kit/') ||
-              normalized.includes('@base-ui/react') ||
-              normalized.includes('sonner')
-            ) {
-              return 'vendor-ui';
-            }
-            return 'vendor';
-          }
-
-          return undefined;
+        codeSplitting: {
+          groups: [
+            {
+              debugName: 'admin-pages',
+              name(id) {
+                const normalized = id.split(path.sep).join('/');
+                if (!normalized.includes('/src/pages/')) {
+                  return null;
+                }
+                const pageName = path.basename(normalized, path.extname(normalized)).toLowerCase();
+                return `page-${pageName}`;
+              },
+              test: /[\\/]src[\\/]pages[\\/]/,
+              priority: 30,
+            },
+            {
+              name: 'vendor-icons',
+              test: /node_modules[\\/]lucide-react/,
+              priority: 25,
+            },
+            {
+              name: 'vendor-ui',
+              test: /node_modules[\\/](?:@dnd-kit[\\/]|@base-ui[\\/]react|sonner)/,
+              priority: 20,
+            },
+            {
+              name: 'vendor',
+              test: /node_modules/,
+              priority: 10,
+            },
+          ],
         },
       },
     },
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, '.'),
+      '@': path.resolve(import.meta.dirname, '.'),
     },
   },
   server: {

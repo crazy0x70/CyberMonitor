@@ -18,13 +18,29 @@ import (
 	"cyber_monitor/internal/metrics"
 )
 
+const (
+	DefaultDiskCheckIntervalSec = 86400
+	WeeklyDiskCheckIntervalSec  = 604800
+	MonthlyDiskCheckIntervalSec = 2592000
+)
+
+func normalizeDiskCheckIntervalSec(sec int) int {
+	switch sec {
+	case DefaultDiskCheckIntervalSec, WeeklyDiskCheckIntervalSec, MonthlyDiskCheckIntervalSec:
+		return sec
+	default:
+		return DefaultDiskCheckIntervalSec
+	}
+}
+
 type RemoteConfig struct {
-	Alias           string                      `json:"alias"`
-	Group           string                      `json:"group"`
-	AgentToken      string                      `json:"agent_token,omitempty"`
-	Tests           []metrics.NetworkTestConfig `json:"tests"`
-	TestIntervalSec int                         `json:"test_interval_sec"`
-	Update          *RemoteUpdateInstruction    `json:"update,omitempty"`
+	Alias                string                      `json:"alias"`
+	Group                string                      `json:"group"`
+	AgentToken           string                      `json:"agent_token,omitempty"`
+	Tests                []metrics.NetworkTestConfig `json:"tests"`
+	TestIntervalSec      int                         `json:"test_interval_sec"`
+	DiskCheckIntervalSec int                         `json:"disk_check_interval_sec,omitempty"`
+	Update               *RemoteUpdateInstruction    `json:"update,omitempty"`
 }
 
 type RemoteUpdateInstruction struct {
@@ -69,6 +85,7 @@ type runtimeConfig struct {
 	tests                   []metrics.NetworkTestConfig
 	localTests              []metrics.NetworkTestConfig
 	interval                time.Duration
+	diskCheckInterval       time.Duration
 	allowPrivateRemoteTests bool
 }
 
@@ -84,6 +101,7 @@ func newRuntimeConfig(cfg Config) *runtimeConfig {
 		tests:                   slices.Clone(localTests),
 		localTests:              localTests,
 		interval:                interval,
+		diskCheckInterval:       time.Duration(DefaultDiskCheckIntervalSec) * time.Second,
 		allowPrivateRemoteTests: cfg.AllowPrivateRemoteTests,
 	}
 }
@@ -101,6 +119,7 @@ func (r *runtimeConfig) Update(remote RemoteConfig) {
 	if remote.TestIntervalSec > 0 {
 		r.interval = time.Duration(remote.TestIntervalSec) * time.Second
 	}
+	r.diskCheckInterval = time.Duration(normalizeDiskCheckIntervalSec(remote.DiskCheckIntervalSec)) * time.Second
 	// The remote config is authoritative for every successful fetch. An empty
 	// remote test set (nil or zero-length; the wire cannot distinguish them)
 	// means the administrator cleared this node's tests, so fall back to the
@@ -120,6 +139,16 @@ func (r *runtimeConfig) Snapshot() (string, string, []metrics.NetworkTestConfig,
 	copyTests := make([]metrics.NetworkTestConfig, len(r.tests))
 	copy(copyTests, r.tests)
 	return r.alias, r.group, copyTests, r.interval
+}
+
+func (r *runtimeConfig) DiskCheckInterval() time.Duration {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.diskCheckInterval <= 0 {
+		return time.Duration(DefaultDiskCheckIntervalSec) * time.Second
+	}
+	return r.diskCheckInterval
 }
 
 func markRemoteNetworkTests(tests []metrics.NetworkTestConfig, forcePublicOnly bool) []metrics.NetworkTestConfig {

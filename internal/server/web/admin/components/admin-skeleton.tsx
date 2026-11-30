@@ -33,6 +33,9 @@ const ADMIN_SKELETON_STYLE = `
   background-repeat: no-repeat;
   animation: admin-skeleton-sweep 1.2s linear infinite;
 }
+.dark .cm-admin-skeleton-block {
+  background-image: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+}
 @media (prefers-reduced-motion: reduce) {
   .cm-admin-skeleton-block {
     animation: none;

@@ -1,3 +1,4 @@
+const appRoot = document.querySelector(".app");
 const list = document.getElementById("list");
 const empty = document.getElementById("empty");
 const groupTabs = document.getElementById("group-tabs");
@@ -43,20 +44,16 @@ const PUBLIC_I18N = {
     emptyOnlineGroupBody: "当前分组的服务器均离线。",
     poweredBy: "Powered by",
     all: "ALL",
-    traffic: "流量",
-    bandwidth: "带宽",
     unconfigured: "未配置",
     memory: "内存",
     disk: "硬盘",
     network: "网络",
     status: "状态",
-    uptime: "运行时间",
-    remaining: "剩余时间",
     arch: "系统架构",
     region: "地区",
     os: "系统信息",
+    virtualization: "虚拟化",
     gpu: "GPU",
-    gpuDriver: "驱动",
     load: "负载",
     uploadTotal: "累计上传",
     downloadTotal: "累计下载",
@@ -66,23 +63,10 @@ const PUBLIC_I18N = {
     detailGroupStatus: "运行",
     detailGroupHardware: "硬件",
     detailGroupNetwork: "网络",
-    hostname: "主机名",
-    publicIP: "公网 IP",
-    cpuUsage: "CPU 使用率",
-    uploadRate: "上传速率",
-    downloadRate: "下载速率",
-    bootTime: "开机时间",
-    agentVersion: "Agent 版本",
-    deployMode: "部署模式",
-    deployModeBinary: "二进制",
-    deployModeDocker: "Docker",
-    process: "进程",
-    connection: "连接",
     clip: "削峰",
     clipToggle: "切换削峰",
     online: "在线",
     offline: "离线",
-    processCount: "当前进程数",
     runningPrefix: "已运行",
     updatedPrefix: "更新",
     networkLoading: "正在加载网络连通性数据",
@@ -95,7 +79,6 @@ const PUBLIC_I18N = {
     loss: "丢包",
     lossRate: "丢包率",
     cores: "核",
-    unknown: "未知",
     unnamed: "未命名",
     unset: "未设置",
     renewing: "续费中",
@@ -105,7 +88,6 @@ const PUBLIC_I18N = {
     minutes: "分钟",
     remainingPrefix: "剩余",
     unnamedNode: "未命名节点",
-    totalSuffix: "总计",
     networkCardFocus: "点击仅显示该探测曲线",
     networkCardReset: "点击恢复全部曲线",
     displayPreferences: "展示偏好",
@@ -119,6 +101,37 @@ const PUBLIC_I18N = {
     emptySearchTitle: "没有匹配的节点",
     emptySearchBody: "尝试调整搜索关键词或切换筛选条件。",
     retry: "重试",
+    diskDetailsTitle: "硬盘详情",
+    diskDetailsOpenHint: "查看硬盘详情",
+    diskCount: (n) => `${n} 块硬盘`,
+    diskSampledPrefix: "采集于",
+    diskSystemBadge: "系统盘",
+    diskCapacity: "容量",
+    diskPowerOnHours: "通电时间",
+    diskPowerOnFormat: (hours) =>
+      hours >= 24 ? `${hours} 小时（约 ${Math.floor(hours / 24)} 天）` : `${hours} 小时`,
+    diskTotalIO: "累计读写",
+    diskRateIO: "读写速率",
+    diskReadPrefix: "读",
+    diskWritePrefix: "写",
+    gpuDetailsTitle: "显卡详情",
+    gpuDetailsOpenHint: "查看显卡详情",
+    gpuCount: (n) => `${n} 张显卡`,
+    gpuUtilization: "利用率",
+    gpuDedicatedMem: "专用 GPU 内存",
+    gpuSharedMem: "共享 GPU 内存",
+    gpuTotalMem: "GPU 内存",
+    gpuUnifiedMem: "已用内存",
+    gpuTemperature: "GPU 温度",
+    gpuPower: "实时功耗",
+    gpuDriverVersion: "驱动程序版本",
+    gpuDriverDate: "驱动程序日期",
+    gpuDirectX: "DirectX 版本",
+    gpuEngine3D: "3D",
+    gpuEngineCopy: "Copy",
+    gpuEngineEncode: "Video Encode",
+    gpuEngineDecode: "Video Decode",
+    closeDialog: "关闭",
   },
   "en-US": {
     brandSubtitle: "Host monitoring",
@@ -144,20 +157,16 @@ const PUBLIC_I18N = {
     emptyOnlineGroupBody: "All servers in this group are offline.",
     poweredBy: "Powered by",
     all: "ALL",
-    traffic: "Traffic",
-    bandwidth: "Bandwidth",
     unconfigured: "Unconfigured",
     memory: "Memory",
     disk: "Disk",
     network: "Network",
     status: "Status",
-    uptime: "Uptime",
-    remaining: "Remaining",
     arch: "Architecture",
     region: "Region",
     os: "System",
+    virtualization: "Virtualization",
     gpu: "GPU",
-    gpuDriver: "Driver",
     load: "Load",
     uploadTotal: "Total upload",
     downloadTotal: "Total download",
@@ -166,23 +175,10 @@ const PUBLIC_I18N = {
     detailGroupStatus: "Runtime",
     detailGroupHardware: "Hardware",
     detailGroupNetwork: "Network",
-    hostname: "Hostname",
-    publicIP: "Public IP",
-    cpuUsage: "CPU usage",
-    uploadRate: "Upload speed",
-    downloadRate: "Download speed",
-    bootTime: "Boot time",
-    agentVersion: "Agent version",
-    deployMode: "Deploy mode",
-    deployModeBinary: "Binary",
-    deployModeDocker: "Docker",
-    process: "Processes",
-    connection: "Connections",
     clip: "Clip spikes",
     clipToggle: "Toggle spike clipping",
     online: "Online",
     offline: "Offline",
-    processCount: "Current process count",
     runningPrefix: "Running",
     updatedPrefix: "Updated",
     networkLoading: "Loading network connectivity data",
@@ -195,7 +191,6 @@ const PUBLIC_I18N = {
     loss: "Loss",
     lossRate: "Packet loss",
     cores: "cores",
-    unknown: "Unknown",
     unnamed: "Unnamed",
     unset: "Unset",
     renewing: "Renewing",
@@ -205,7 +200,6 @@ const PUBLIC_I18N = {
     minutes: "m",
     remainingPrefix: "Remaining",
     unnamedNode: "Unnamed node",
-    totalSuffix: "total",
     networkCardFocus: "Click to show only this probe",
     networkCardReset: "Click to show all curves",
     displayPreferences: "Display preferences",
@@ -219,6 +213,37 @@ const PUBLIC_I18N = {
     emptySearchTitle: "No matching nodes",
     emptySearchBody: "Try another search keyword or adjust active filters.",
     retry: "Retry",
+    diskDetailsTitle: "Disk details",
+    diskDetailsOpenHint: "View disk details",
+    diskCount: (n) => `${n} ${n === 1 ? "disk" : "disks"}`,
+    diskSampledPrefix: "Sampled",
+    diskSystemBadge: "System",
+    diskCapacity: "Capacity",
+    diskPowerOnHours: "Power-on time",
+    diskPowerOnFormat: (hours) =>
+      hours >= 24 ? `${hours} h (${Math.floor(hours / 24)} d)` : `${hours} h`,
+    diskTotalIO: "Total R/W",
+    diskRateIO: "R/W rate",
+    diskReadPrefix: "Read",
+    diskWritePrefix: "Write",
+    gpuDetailsTitle: "GPU details",
+    gpuDetailsOpenHint: "View GPU details",
+    gpuCount: (n) => `${n} ${n === 1 ? "GPU" : "GPUs"}`,
+    gpuUtilization: "Utilization",
+    gpuDedicatedMem: "Dedicated GPU memory",
+    gpuSharedMem: "Shared GPU memory",
+    gpuTotalMem: "GPU memory",
+    gpuUnifiedMem: "In-use memory",
+    gpuTemperature: "GPU temperature",
+    gpuPower: "Power draw",
+    gpuDriverVersion: "Driver version",
+    gpuDriverDate: "Driver date",
+    gpuDirectX: "DirectX version",
+    gpuEngine3D: "3D",
+    gpuEngineCopy: "Copy",
+    gpuEngineEncode: "Video Encode",
+    gpuEngineDecode: "Video Decode",
+    closeDialog: "Close",
   },
 };
 const timeFormatterCache = new Map();
@@ -461,6 +486,8 @@ function setPublicLocale(locale, options = {}) {
     applyStaticTranslations();
     applyPublicIdentitySettings(currentPublicSettings);
     resetRenderedLocaleState();
+    diskModalController.invalidate();
+    gpuModalController.invalidate();
     scheduleRender();
   }
   return publicLocale;
@@ -520,14 +547,6 @@ function setText(el, value) {
   const next = String(value);
   if (el && el.textContent !== next) {
     el.textContent = next;
-  }
-}
-
-// 值未变时不写 DOM，避免替换文本节点导致选区丢失与无谓重排
-function setHTML(el, markup) {
-  if (el && el.__cmMarkup !== markup) {
-    el.__cmMarkup = markup;
-    el.replaceChildren(parseMarkup(markup));
   }
 }
 
@@ -843,6 +862,9 @@ function hasFreshSnapshotData() {
 }
 
 async function fetchPublicSnapshotFallback() {
+  if (document.hidden) {
+    return;
+  }
   if (hasFreshSnapshotData()) {
     return;
   }
@@ -955,15 +977,39 @@ function nodeSignature(node) {
   const mem = s.memory || {};
   const tests = Array.isArray(s.network_tests) ? s.network_tests : [];
   const lastTestAt = tests.length ? Number(tests[tests.length - 1]?.checked_at || 0) : 0;
+  const disks = Array.isArray(s.disk) ? s.disk : [];
+  const diskAgg = aggregateDisk(disks);
+  const diskDetails = Array.isArray(s.disk_details) ? s.disk_details : [];
+  let diskSig = `${disks.length}:${diskAgg.used}:${diskAgg.total}:${node.disk_type || ""}:${s.disk_type || ""}:${s.disk_details_updated_at || 0}:${diskDetails.length}`;
+  for (let i = 0; i < diskDetails.length; i += 1) {
+    const d = diskDetails[i];
+    if (!d) continue;
+    diskSig += `;${d.name || ""}:${d.model || ""}:${d.type || ""}:${d.system ? 1 : 0}:${d.total || 0}:${d.used || 0}:${d.free || 0}:${Math.round((d.used_percent || 0) * 10)}:${d.power_on_hours ?? ""}:${d.read_bytes ?? ""}:${d.write_bytes ?? ""}:${Math.round(d.read_bytes_per_sec || 0)}:${Math.round(d.write_bytes_per_sec || 0)}`;
+  }
+  const gpus = Array.isArray(s.gpu) ? s.gpu : [];
+  let gpuSig = String(gpus.length);
+  for (let i = 0; i < gpus.length; i += 1) {
+    const g = gpus[i];
+    if (!g) continue;
+    gpuSig += `;${g.name || ""}:${g.vendor || ""}:${g.driver_version || ""}:${g.driver_date || ""}:${g.directx_version || ""}:${Math.round((g.utilization_percent || 0) * 10)}:${g.engine_3d_percent ?? ""}:${g.engine_copy_percent ?? ""}:${g.engine_video_encode_percent ?? ""}:${g.engine_video_decode_percent ?? ""}:${g.memory_used || 0}:${g.memory_total || 0}:${g.shared_memory_used || 0}:${g.shared_memory_total || 0}:${Math.round((g.temperature_c || 0) * 10)}:${Math.round((g.power_w || 0) * 10)}`;
+  }
   return [
     node.last_seen || 0,
     node.status || "",
     node.alias || "",
     node.region || "",
+    node.virtualization || "",
+    s.virtualization || "",
+    gpuSig,
     node.expire_at || 0,
+    node.auto_renew ? 1 : 0,
+    node.renew_interval_sec || 0,
+    node.net_speed_mbps || 0,
+    s.net_speed_mbps || 0,
     node.hidden_from_all ? 1 : 0,
     node.hidden_from_cr ? 1 : 0,
     Array.isArray(node.groups) ? node.groups.join(",") : node.group || "",
+    Array.isArray(node.tags) ? node.tags.join(",") : "",
     s.timestamp || 0,
     s.uptime_sec || 0,
     Math.round((cpu.usage_percent || 0) * 10),
@@ -974,6 +1020,7 @@ function nodeSignature(node) {
     Math.round(net.rx_bytes_per_sec || 0),
     tests.length,
     lastTestAt,
+    diskSig,
   ].join("|");
 }
 
@@ -1219,7 +1266,6 @@ function applyUptimeFields(fields, node, uptimeText) {
     fields.summaryUptimeNum,
     offline ? formatOfflineDuration(node) : uptimeText
   );
-  setDetailText(fields.detailUptime, offline ? "--" : uptimeText);
 }
 
 function syncRealtimeStatus(nodes) {
@@ -1251,11 +1297,17 @@ function refreshRealtimeStatus() {
       changed = true;
       return;
     }
+    const card = state.nodes.get(id);
+    if (!card?._fields || !card.isConnected) return;
+    if (node.expire_at) {
+      setText(
+        card._fields.summaryTests,
+        formatRemainingSummary(node.expire_at || 0, node.auto_renew, node.renew_interval_sec || 0)
+      );
+    }
     // 已渲染且持续离线：就地刷新「离线 <离线时长>」，不必每秒整卡重渲染。
     // 离线↔在线切换仍走 scheduleRender，回到在线时恢复「已运行」。
     if (next !== "offline") return;
-    const card = state.nodes.get(id);
-    if (!card?._fields || !card.isConnected) return;
     applyUptimeFields(
       card._fields,
       node,
@@ -1325,10 +1377,18 @@ function handleNodeDelta(payload) {
 }
 
 function filterNodesBySearch(nodes, query) {
-  const q = String(query || "").trim().toLowerCase();
-  if (!q) return nodes;
+  const tokens = String(query || "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return nodes;
   return nodes.filter((node) => {
     const stats = node?.stats || {};
+    const diskDetails = Array.isArray(stats.disk_details) ? stats.disk_details : [];
+    const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
+    const selections = extractGroupSelections(node);
+    const regionCode = node?.region;
     const haystack = [
       resolveDisplayName(node, stats),
       node?.alias,
@@ -1336,14 +1396,22 @@ function filterNodesBySearch(nodes, query) {
       stats.hostname,
       stats.os,
       stats.arch,
-      node?.region,
-      formatRegion(node?.region),
+      stats.cpu?.model,
+      formatVirtualization(node, stats),
+      formatDiskType(node, stats),
+      ...diskDetails.flatMap((d) => [d?.name, d?.model, d?.type]),
+      ...(gpus.length > 0 ? ["gpu", ...gpus.flatMap((g) => [g?.name, g?.vendor])] : []),
+      regionCode,
+      formatRegion(regionCode),
+      regionDisplayName(regionCode, "zh-CN"),
+      regionDisplayName(regionCode, "en-US"),
       ...(Array.isArray(node?.groups) ? node.groups : []),
+      ...selections.flatMap((item) => [item?.group, item?.tag]),
     ]
       .filter(Boolean)
       .join(" ")
       .toLowerCase();
-    return haystack.includes(q);
+    return tokens.every((tok) => haystack.includes(tok));
   });
 }
 
@@ -1366,6 +1434,8 @@ function render() {
   } else {
     renderTagSections(visibleNodes, state.selectedGroup);
   }
+  syncDiskDetailsModal();
+  syncGPUDetailsModal();
 }
 
 function updateEmptyState(visibleCount, totalCount, statusCount = totalCount) {
@@ -1396,10 +1466,10 @@ function updateEmptyState(visibleCount, totalCount, statusCount = totalCount) {
       bodyKey = "emptyLoadingBody";
     }
   } else if (state.lastNodes.length > 0) {
-    if (hasSearch && statusCount > 0) {
+    if (hasSearch) {
       titleKey = "emptySearchTitle";
       bodyKey = "emptySearchBody";
-    } else if (inGroup && totalCount === 0) {
+    } else if (totalCount === 0) {
       titleKey = "emptyGroupTitle";
       bodyKey = "emptyGroupBody";
     } else if (state.statusFilter === "offline") {
@@ -1482,6 +1552,7 @@ function applyPublicSettings(settings) {
     currentPublicSettings.site_icon || "",
     currentPublicSettings.home_title || "",
     currentPublicSettings.home_subtitle || "",
+    currentPublicSettings.locale || "",
     publicLocale,
     currentPublicSettings.site_background_image || "",
     currentPublicSettings.region_group_enabled !== false ? "1" : "0",
@@ -2250,8 +2321,14 @@ window.addEventListener("popstate", () => {
   applyViewState(readViewStateFromURL());
 });
 
-// P-03（第 4 轮）：窗口尺寸变化时重算分组栏溢出态
-window.addEventListener("resize", updateGroupTabsOverflow);
+// P-03（第 4 轮）：窗口尺寸变化时重算分组栏溢出态与弹窗滚动可聚焦态
+window.addEventListener("resize", () => {
+  updateGroupTabsOverflow();
+  const activeModal = getActiveDetailModal();
+  if (activeModal) {
+    syncModalBodyScrollable(activeModal.getRefs()?.bodyEl);
+  }
+});
 if (groupTabs) {
   groupTabs.addEventListener("scroll", updateGroupTabsOverflow, { passive: true });
 }
@@ -2282,6 +2359,76 @@ if (emptyRetryBtn) {
   });
 }
 document.addEventListener("keydown", (event) => {
+  const activeModal = getActiveDetailModal();
+  if (activeModal) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      activeModal.close();
+      return;
+    }
+    const modalRefs = activeModal.getRefs();
+    if (event.key === "Tab" && modalRefs?.dialog) {
+      event.preventDefault();
+      const focusables = [modalRefs.closeBtn, modalRefs.bodyEl].filter(
+        (el) => el && !el.hidden && !el.disabled && el.tabIndex >= 0
+      );
+      if (focusables.length === 0) {
+        modalRefs.dialog.focus({ preventScroll: true });
+        return;
+      }
+      const idx = focusables.indexOf(document.activeElement);
+      const nextIdx = event.shiftKey
+        ? idx <= 0
+          ? focusables.length - 1
+          : idx - 1
+        : idx < 0 || idx >= focusables.length - 1
+          ? 0
+          : idx + 1;
+      focusables[nextIdx].focus({ preventScroll: true });
+      return;
+    }
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      modalRefs?.dialog &&
+      modalRefs?.bodyEl &&
+      (document.activeElement === modalRefs.dialog ||
+        modalRefs.dialog.contains(document.activeElement))
+    ) {
+      const bodyEl = modalRefs.bodyEl;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        bodyEl.scrollBy({ top: 48, behavior: "auto" });
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        bodyEl.scrollBy({ top: -48, behavior: "auto" });
+      } else if (event.key === "PageDown") {
+        event.preventDefault();
+        bodyEl.scrollBy({
+          top: Math.max(80, Math.round(bodyEl.clientHeight * 0.85)),
+          behavior: "auto",
+        });
+      } else if (event.key === "PageUp") {
+        event.preventDefault();
+        bodyEl.scrollBy({
+          top: -Math.max(80, Math.round(bodyEl.clientHeight * 0.85)),
+          behavior: "auto",
+        });
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        bodyEl.scrollBy({ top: -bodyEl.scrollTop, behavior: "auto" });
+      } else if (event.key === "End") {
+        event.preventDefault();
+        bodyEl.scrollBy({
+          top: bodyEl.scrollHeight - bodyEl.clientHeight - bodyEl.scrollTop,
+          behavior: "auto",
+        });
+      }
+    }
+    return;
+  }
   if (
     event.key !== "/" ||
     event.metaKey ||
@@ -2487,7 +2634,7 @@ function renderGroupTabs(groups) {
     ...groups,
   ];
   const signature = allGroups.join("\n");
-  if (!allGroups.includes(state.selectedGroup)) {
+  if (state.hasReceivedSnapshot && !allGroups.includes(state.selectedGroup)) {
     applyViewState(
       { selectedGroup: DEFAULT_GROUP },
       { history: "replace", render: false }
@@ -2952,8 +3099,6 @@ function detailInfoRowsHTML() {
       titleKey: "detailGroupStatus",
       rows: [
         ["status", "detail-status"],
-        ["uptime", "detail-uptime", "num"],
-        ["remaining", "detail-remaining", "num"],
         ["firstReport", "detail-first", "num"],
         ["lastReport", "detail-last", "num"],
       ],
@@ -2963,10 +3108,11 @@ function detailInfoRowsHTML() {
       rows: [
         ["arch", "detail-arch"],
         ["os", "detail-os"],
+        ["virtualization", "detail-virt"],
         ["CPU", "detail-cpu", "raw"],
         // 负载属于主机硬件指标，紧跟 CPU；原先放在网络分组下（只调顺序，data-field 不变）。
         ["load", "detail-load", "num"],
-        ["gpu", "detail-gpu"],
+        ["gpu", "detail-gpu", "num"],
         ["memory", "detail-mem", "num"],
         ["disk", "detail-disk", "num"],
       ],
@@ -2981,10 +3127,15 @@ function detailInfoRowsHTML() {
     },
   ];
 
-  const rowHTML = ([labelKey, field, flag]) =>
-    `<div class="info-row"><span>${flag === "raw" ? labelKey : t(labelKey)}</span><strong data-field="${field}"${
+  const rowHTML = ([labelKey, field, flag]) => {
+    const chevron =
+      field === "detail-disk" || field === "detail-gpu"
+        ? '<svg class="info-row-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"></path></svg>'
+        : "";
+    return `<div class="info-row"><span>${flag === "raw" ? labelKey : t(labelKey)}${chevron}</span><strong data-field="${field}"${
       flag === "num" ? ' class="num"' : ""
     }>--</strong></div>`;
+  };
 
   return groups
     .map(
@@ -3083,6 +3234,11 @@ function createCard() {
   fields.lastSeenNum = fields.lastSeen?.querySelector(".num") || null;
   fields.summaryUptimeLabel = fields.summaryUptime?.querySelector(".uptime-label") || null;
   fields.summaryUptimeNum = fields.summaryUptime?.querySelector(".num") || null;
+  fields.detailDiskRow = fields.detailDisk?.closest(".info-row") || null;
+  fields.detailGPURow = fields.detailGPU?.closest(".info-row") || null;
+
+  bindInteractiveDetailRow(fields.detailDiskRow, () => card._nodeId, openDiskDetailsModal);
+  bindInteractiveDetailRow(fields.detailGPURow, () => card._nodeId, openGPUDetailsModal);
 
   fields.rangeButtons = new Map();
   RANGE_OPTIONS.forEach((item) => {
@@ -3271,12 +3427,14 @@ function updateCard(card, node, nodeId) {
   // 名称在卡片内单行截断，完整内容通过 title 保留
   fields.name.title = nameText;
 
-  // GPU 摘要单独成行展示（内容与原先拼接在系统/架构之后的文本一致），避免与系统信息挤在同一行被截断
+  const statusValue = resolveNodeStatus(node);
+  const isOffline = statusValue === "offline";
+  // GPU 摘要仅展示占用信息（型号与驱动版本通过点击详情查看）
   const metaText = [stats.os || "--", stats.arch || "--"].join(" · ");
-  const gpuMetaText = formatGPUSummaryMeta(stats.gpu);
+  const gpuMetaText = formatGPUSummaryMeta(stats.gpu, isOffline);
   setText(fields.meta, metaText);
   fields.meta.title = metaText;
-  // P-06 第 3 条：「GPU」前缀拆成小徽标，型号与占用率接在其后（纯展示拆分）
+  // P-06 第 3 条：「GPU」前缀拆成小徽标，占用率与显存接在其后（纯展示拆分）
   const gpuLabel = t("gpu");
   if (gpuMetaText.startsWith(gpuLabel)) {
     setText(fields.gpuMetaBadge, gpuLabel);
@@ -3293,8 +3451,7 @@ function updateCard(card, node, nodeId) {
   fields.gpuMeta.title = gpuMetaText;
   fields.gpuMeta.hidden = !gpuMetaText;
 
-  const statusValue = resolveNodeStatus(node);
-  card.classList.toggle("is-offline", statusValue === "offline");
+  card.classList.toggle("is-offline", isOffline);
   card.dataset.status = statusValue;
 
   const cpuPercent = clamp(cpu.usage_percent || 0);
@@ -3318,7 +3475,7 @@ function updateCard(card, node, nodeId) {
       ? node.net_speed_mbps
       : stats.net_speed_mbps;
   const hasNetSpeed = Number.isFinite(netSpeed) && netSpeed > 0;
-  const netPercent = hasNetSpeed ? calcNetPercent(net, netSpeed) : 0;
+  const netPercent = hasNetSpeed && !isOffline ? calcNetPercent(net, netSpeed) : 0;
   setText(fields.netSummary, hasNetSpeed ? `${netPercent.toFixed(0)}%` : "");
   setBarPercent(fields.netMini, hasNetSpeed ? netPercent : 0);
   setMetricLevel(fields.netMini, hasNetSpeed ? netPercent : 0);
@@ -3328,9 +3485,11 @@ function updateCard(card, node, nodeId) {
   setText(fields.diskMeta, formatDiskMeta(node, stats, diskAgg));
   // 每个方向内部用不换行空格连接，窄卡换行只发生在「·」处，不把数值与单位拆开
   const nowrap = (text) => text.replace(/ /g, "\u00a0");
+  const txRate = isOffline ? 0 : net.tx_bytes_per_sec;
+  const rxRate = isOffline ? 0 : net.rx_bytes_per_sec;
   setText(
     fields.netMeta,
-    `${nowrap(`↑ ${formatRate(net.tx_bytes_per_sec)}`)} · ${nowrap(`↓ ${formatRate(net.rx_bytes_per_sec)}`)}`
+    `${nowrap(`↑ ${formatRate(txRate)}`)} · ${nowrap(`↓ ${formatRate(rxRate)}`)}`
   );
 
   card._nodeId = nodeId;
@@ -3386,8 +3545,20 @@ function updateCardDetailFields(card, node) {
   setDetailText(fields.detailStatus, status);
   setDetailText(fields.detailArch, stats.arch || "--");
   setDetailText(fields.detailOS, stats.os || "--");
+  const virtLabel = formatVirtualization(node, stats);
+  setDetailText(fields.detailVirt, virtLabel || "--");
+  setDetailRowHidden(fields.detailVirt, !virtLabel);
   setDetailText(fields.detailCPU, formatCPUModel(cpu));
-  setDetailText(fields.detailGPU, formatGPUDetails(stats.gpu));
+  const hasGPU = hasGPUDetails(stats);
+  setDetailText(fields.detailGPU, hasGPU ? formatGPUOccupancy(stats.gpu, statusValue === "offline") : "--");
+  setDetailRowHidden(fields.detailGPU, !hasGPU);
+  syncDetailRowInteractivity(
+    fields.detailGPURow,
+    fields.detailGPU,
+    hasGPU,
+    t("gpu"),
+    t("gpuDetailsOpenHint")
+  );
   setDetailText(fields.detailLoad, formatLoad(cpu));
   setDetailText(fields.detailMem, `${formatBytes(mem.used)} / ${formatBytes(mem.total)}`);
   const diskTypeLabel = formatDiskType(node, stats);
@@ -3397,20 +3568,1034 @@ function updateCardDetailFields(card, node) {
       diskTypeLabel ? ` ${diskTypeLabel}` : ""
     }`
   );
+  syncDetailRowInteractivity(
+    fields.detailDiskRow,
+    fields.detailDisk,
+    hasDiskDetails(stats),
+    t("disk"),
+    t("diskDetailsOpenHint")
+  );
   setDetailText(fields.detailRegion, formatRegion(node.region));
   setDetailRowHidden(fields.detailRegion, !String(node.region || "").trim());
-  const remainingText = formatRemaining(
-    node.expire_at || 0,
-    node.auto_renew,
-    node.renew_interval_sec || 0
-  );
-  setDetailText(fields.detailRemaining, remainingText);
-  setDetailRowHidden(fields.detailRemaining, remainingText === t("unset"));
-  fields.detailRemaining.classList.toggle("num", /^[0-9]/.test(remainingText));
   setDetailText(fields.detailUpload, formatBytes(net.bytes_sent));
   setDetailText(fields.detailDownload, formatBytes(net.bytes_recv));
   setDetailText(fields.detailFirst, formatTimeFull(node.first_seen || 0));
   setDetailText(fields.detailLast, formatTimeFull(node.last_seen || 0));
+}
+
+const MODAL_CLOSE_MS = 320;
+let diskModalElements = null;
+let gpuModalElements = null;
+
+function hasDiskDetails(stats) {
+  return Array.isArray(stats?.disk_details) && stats.disk_details.length >= 1;
+}
+
+function hasGPUDetails(stats) {
+  return Array.isArray(stats?.gpu) && stats.gpu.length >= 1;
+}
+
+function bindInteractiveDetailRow(row, getNodeId, openModal) {
+  if (!row) return;
+  const trigger = (event, fromKeyboard = false) => {
+    if (!row.classList.contains("is-interactive")) {
+      return;
+    }
+    event.stopPropagation();
+    const nodeId = getNodeId();
+    if (nodeId) {
+      openModal(nodeId, row, { fromKeyboard });
+    }
+  };
+  row.addEventListener("click", (event) => {
+    trigger(event, false);
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") {
+      return;
+    }
+    if (!row.classList.contains("is-interactive")) {
+      return;
+    }
+    event.preventDefault();
+    trigger(event, true);
+  });
+}
+
+function syncDetailRowInteractivity(row, valueEl, interactive, labelText, hintText) {
+  if (!row) return;
+  row.classList.toggle("is-interactive", interactive);
+  if (interactive) {
+    const renderedValue = String(valueEl?.textContent || "").trim();
+    const ariaLabel = renderedValue
+      ? `${labelText}: ${renderedValue} (${hintText})`
+      : `${labelText} (${hintText})`;
+    row.setAttribute("role", "button");
+    row.setAttribute("tabindex", "0");
+    row.setAttribute("aria-haspopup", "dialog");
+    row.setAttribute("aria-label", ariaLabel);
+    if (row.title !== hintText) {
+      row.title = hintText;
+    }
+    if (valueEl) {
+      valueEl.removeAttribute("title");
+    }
+  } else {
+    row.removeAttribute("role");
+    row.removeAttribute("tabindex");
+    row.removeAttribute("aria-haspopup");
+    row.removeAttribute("aria-label");
+    row.removeAttribute("title");
+  }
+}
+
+function setAppInert(isInert) {
+  if (!appRoot) return;
+  appRoot.inert = Boolean(isInert);
+}
+
+function syncModalBodyScrollable(bodyEl) {
+  if (!bodyEl) return;
+  bodyEl.tabIndex = bodyEl.scrollHeight > bodyEl.clientHeight ? 0 : -1;
+}
+
+function applyUsageTrack(trackEl, fillEl, pct, isOffline) {
+  setBarPercent(fillEl, pct);
+  trackEl.classList.toggle("is-offline", isOffline);
+  if (!isOffline && pct >= 85) {
+    trackEl.dataset.level = "hot";
+  } else if (!isOffline && pct >= 60) {
+    trackEl.dataset.level = "warn";
+  } else {
+    delete trackEl.dataset.level;
+  }
+}
+
+function createDetailModalController(config) {
+  let nodeId = "";
+  let lastTrigger = null;
+  let signature = "";
+  let closeTimer = null;
+
+  const clearCloseTimer = () => {
+    if (closeTimer) {
+      window.clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  };
+
+  const getRefs = () => config.getElements();
+
+  const open = (targetNodeId, triggerEl, options = {}) => {
+    const normalized = String(targetNodeId || "").trim();
+    if (!normalized) return;
+    const node = state.nodeByDisplayId.get(normalized);
+    if (!node || !config.hasData(node.stats)) {
+      return;
+    }
+    window.CyberMonitorPublic?.closeMenus?.();
+    const other = config.getOther?.();
+    if (other && other.isOpen()) {
+      other.close({ restoreFocus: false });
+    }
+    const refs = config.ensureElements();
+    clearCloseTimer();
+
+    nodeId = normalized;
+    lastTrigger = triggerEl || document.activeElement || null;
+    signature = config.buildSignature(node);
+
+    config.render(node);
+    refs.bodyEl.scrollTop = 0;
+    refs.backdrop.hidden = false;
+    document.body.classList.add("disk-modal-open");
+    setAppInert(true);
+
+    if (MOTION_ALLOWED.matches) {
+      void refs.backdrop.offsetWidth;
+    }
+    syncModalBodyScrollable(refs.bodyEl);
+    refs.backdrop.classList.add("is-open");
+
+    const focusTarget = options.fromKeyboard ? refs.closeBtn : refs.dialog;
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      focusTarget.focus({ preventScroll: true });
+    }
+  };
+
+  const close = (options = {}) => {
+    const refs = getRefs();
+    if (!nodeId && (!refs || refs.backdrop.hidden)) {
+      return;
+    }
+    const triggerToRestore = lastTrigger;
+    const closedNodeId = nodeId;
+    nodeId = "";
+    signature = "";
+    lastTrigger = null;
+
+    const other = config.getOther?.();
+    if (!other || !other.isOpen()) {
+      document.body.classList.remove("disk-modal-open");
+      setAppInert(false);
+    }
+    clearCloseTimer();
+
+    if (refs?.backdrop) {
+      refs.backdrop.classList.remove("is-open");
+      if (!MOTION_ALLOWED.matches) {
+        refs.backdrop.hidden = true;
+      } else {
+        closeTimer = window.setTimeout(() => {
+          closeTimer = null;
+          if (!nodeId && refs.backdrop) {
+            refs.backdrop.hidden = true;
+          }
+        }, MODAL_CLOSE_MS);
+      }
+    }
+
+    if (options.restoreFocus !== false) {
+      if (triggerToRestore && triggerToRestore.isConnected && typeof triggerToRestore.focus === "function") {
+        triggerToRestore.focus({ preventScroll: true });
+      } else if (closedNodeId) {
+        const card = state.nodes.get(closedNodeId);
+        const fallbackRow = card?._fields?.[config.fallbackRowField];
+        if (card?.open && fallbackRow?.isConnected && fallbackRow.classList.contains("is-interactive")) {
+          fallbackRow.focus({ preventScroll: true });
+        }
+      }
+    }
+  };
+
+  const sync = () => {
+    if (!nodeId) return;
+    const node = state.nodeByDisplayId.get(nodeId);
+    if (!node || !config.hasData(node.stats)) {
+      close({ restoreFocus: false });
+      return;
+    }
+    const nextSignature = config.buildSignature(node);
+    if (nextSignature === signature) {
+      return;
+    }
+    signature = nextSignature;
+    config.render(node);
+    const refs = getRefs();
+    if (refs?.bodyEl) {
+      syncModalBodyScrollable(refs.bodyEl);
+    }
+  };
+
+  const invalidate = () => {
+    signature = "";
+  };
+
+  const isOpen = () => Boolean(nodeId);
+
+  return { open, close, sync, invalidate, isOpen, getRefs };
+}
+
+function getActiveDetailModal() {
+  if (gpuModalController.isOpen()) return gpuModalController;
+  if (diskModalController.isOpen()) return diskModalController;
+  return null;
+}
+
+function ensureDiskModalElements() {
+  if (diskModalElements && diskModalElements.backdrop?.isConnected) {
+    return diskModalElements;
+  }
+  let backdrop = document.getElementById("disk-details-backdrop");
+  if (!backdrop) {
+    const frag = parseMarkup(`
+      <div id="disk-details-backdrop" class="disk-modal-backdrop" hidden>
+        <div id="disk-details-dialog" class="disk-modal" role="dialog" aria-modal="true" aria-labelledby="disk-modal-title" tabindex="-1">
+          <div class="disk-modal-header">
+            <div class="disk-modal-heading">
+              <div class="disk-modal-node" id="disk-modal-node"></div>
+              <div class="disk-modal-title-row">
+                <h2 class="disk-modal-title" id="disk-modal-title">${t("diskDetailsTitle")}</h2>
+                <span class="disk-modal-count" id="disk-modal-count"></span>
+              </div>
+              <div class="disk-modal-meta" id="disk-modal-meta" hidden></div>
+            </div>
+            <button type="button" id="disk-modal-close" class="disk-modal-close" aria-label="${t("closeDialog")}">
+              <span aria-hidden="true">&times;</span>
+            </button>
+          </div>
+          <div class="disk-modal-body" id="disk-modal-body"></div>
+        </div>
+      </div>
+    `);
+    document.body.appendChild(frag);
+    backdrop = document.getElementById("disk-details-backdrop");
+  }
+  const dialog = backdrop.querySelector("#disk-details-dialog");
+  const nodeEl = backdrop.querySelector("#disk-modal-node");
+  const titleEl = backdrop.querySelector("#disk-modal-title");
+  const countEl = backdrop.querySelector("#disk-modal-count");
+  const metaEl = backdrop.querySelector("#disk-modal-meta");
+  const closeBtn = backdrop.querySelector("#disk-modal-close");
+  const bodyEl = backdrop.querySelector("#disk-modal-body");
+
+  let metaPrefixEl = metaEl.querySelector(".disk-modal-meta-prefix");
+  let metaTimeEl = metaEl.querySelector(".num");
+  if (!metaPrefixEl || !metaTimeEl) {
+    metaPrefixEl = document.createElement("span");
+    metaPrefixEl.className = "disk-modal-meta-prefix";
+    metaTimeEl = document.createElement("span");
+    metaTimeEl.className = "num";
+    metaEl.replaceChildren(metaPrefixEl, metaTimeEl);
+  }
+
+  if (!backdrop._diskModalBound) {
+    backdrop._diskModalBound = true;
+    closeBtn.addEventListener("click", () => {
+      closeDiskDetailsModal();
+    });
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) {
+        closeDiskDetailsModal();
+      }
+    });
+  }
+
+  diskModalElements = {
+    backdrop,
+    dialog,
+    nodeEl,
+    titleEl,
+    countEl,
+    metaEl,
+    metaPrefixEl,
+    metaTimeEl,
+    closeBtn,
+    bodyEl,
+  };
+  return diskModalElements;
+}
+
+function createDiskItemElement() {
+  const item = document.createElement("section");
+  item.className = "disk-item";
+
+  const head = document.createElement("div");
+  head.className = "disk-item-head";
+
+  const identity = document.createElement("div");
+  identity.className = "disk-item-identity";
+
+  const nameEl = document.createElement("div");
+  nameEl.className = "disk-item-name";
+
+  const modelEl = document.createElement("div");
+  modelEl.className = "disk-item-model";
+
+  identity.append(nameEl, modelEl);
+
+  const badgesEl = document.createElement("div");
+  badgesEl.className = "disk-item-badges";
+
+  const typeBadgeEl = document.createElement("span");
+  typeBadgeEl.className = "disk-badge disk-badge-type";
+
+  const systemBadgeEl = document.createElement("span");
+  systemBadgeEl.className = "disk-badge disk-badge-system";
+
+  badgesEl.append(typeBadgeEl, systemBadgeEl);
+  head.append(identity, badgesEl);
+
+  const capSection = document.createElement("div");
+  capSection.className = "disk-item-capacity";
+
+  const capRow = document.createElement("div");
+  capRow.className = "disk-item-capacity-row";
+
+  const capLabelEl = document.createElement("span");
+  capLabelEl.className = "disk-metric-label";
+
+  const capValueEl = document.createElement("span");
+  capValueEl.className = "disk-item-capacity-value";
+
+  capRow.append(capLabelEl, capValueEl);
+
+  const trackEl = document.createElement("div");
+  trackEl.className = "disk-usage-track";
+
+  const fillEl = document.createElement("div");
+  fillEl.className = "disk-usage-fill";
+
+  trackEl.appendChild(fillEl);
+  capSection.append(capRow, trackEl);
+
+  const metrics = document.createElement("div");
+  metrics.className = "disk-item-metrics";
+
+  const powerMetric = document.createElement("div");
+  powerMetric.className = "disk-metric";
+  const powerLabelEl = document.createElement("span");
+  powerLabelEl.className = "disk-metric-label";
+  const powerValueEl = document.createElement("span");
+  powerValueEl.className = "disk-metric-value";
+  powerMetric.append(powerLabelEl, powerValueEl);
+
+  const totalIOMetric = document.createElement("div");
+  totalIOMetric.className = "disk-metric";
+  const totalIOLabelEl = document.createElement("span");
+  totalIOLabelEl.className = "disk-metric-label";
+  const totalIOValueEl = document.createElement("span");
+  totalIOValueEl.className = "disk-metric-value";
+  totalIOMetric.append(totalIOLabelEl, totalIOValueEl);
+
+  const rateRowEl = document.createElement("div");
+  rateRowEl.className = "disk-metric disk-metric-wide";
+  const rateLabelEl = document.createElement("span");
+  rateLabelEl.className = "disk-metric-label";
+  const rateValueEl = document.createElement("span");
+  rateValueEl.className = "disk-metric-value";
+  rateRowEl.append(rateLabelEl, rateValueEl);
+
+  metrics.append(powerMetric, totalIOMetric, rateRowEl);
+  item.append(head, capSection, metrics);
+
+  item._refs = {
+    nameEl,
+    modelEl,
+    badgesEl,
+    typeBadgeEl,
+    systemBadgeEl,
+    capLabelEl,
+    capValueEl,
+    trackEl,
+    fillEl,
+    metricsEl: metrics,
+    powerLabelEl,
+    powerValueEl,
+    totalIOLabelEl,
+    totalIOValueEl,
+    rateRowEl,
+    rateLabelEl,
+    rateValueEl,
+  };
+  return item;
+}
+
+function patchDiskItemElement(itemEl, disk, isOffline) {
+  const refs = itemEl?._refs;
+  if (!refs) return;
+
+  // 1) 盘名 + 型号（仅公开安全字段，绝不渲染序列号）
+  const name = String(disk?.name || "").trim() || "—";
+  const model = String(disk?.model || "").trim();
+  setText(refs.nameEl, name);
+  refs.modelEl.hidden = !model;
+  setText(refs.modelEl, model);
+  if (model) {
+    refs.modelEl.title = model;
+  } else {
+    refs.modelEl.removeAttribute("title");
+  }
+
+  // 2) 类型 pill + 系统盘 badge
+  const type = String(disk?.type || "").trim();
+  const isSystem = disk?.system === true;
+  refs.typeBadgeEl.hidden = !type;
+  setText(refs.typeBadgeEl, type);
+  refs.systemBadgeEl.hidden = !isSystem;
+  setText(refs.systemBadgeEl, t("diskSystemBadge"));
+  refs.badgesEl.hidden = !type && !isSystem;
+
+  // 3) 容量 + 5px 使用率条
+  setText(refs.capLabelEl, t("diskCapacity"));
+  const total = Number(disk?.total);
+  const hasTotal = Number.isFinite(total) && total > 0;
+  const used = Number(disk?.used);
+  const hasUsed = Number.isFinite(used) && used > 0;
+  const free = Number(disk?.free);
+  const hasFree = Number.isFinite(free) && free > 0;
+  const rawPercent = Number(disk?.used_percent);
+  const hasPercent = Number.isFinite(rawPercent) && rawPercent > 0;
+
+  if (hasUsed || hasPercent || (hasTotal && hasFree)) {
+    const pct = hasPercent
+      ? clamp(rawPercent)
+      : hasTotal && hasUsed
+        ? clamp((used / total) * 100)
+        : 0;
+    setText(
+      refs.capValueEl,
+      `${formatBytes(hasUsed ? used : 0)} / ${formatBytes(hasTotal ? total : 0)} (${Math.round(pct)}%)`
+    );
+    refs.capValueEl.classList.remove("empty-value");
+    refs.trackEl.hidden = false;
+    applyUsageTrack(refs.trackEl, refs.fillEl, pct, isOffline);
+  } else if (hasTotal) {
+    setText(refs.capValueEl, formatBytes(total));
+    refs.capValueEl.classList.remove("empty-value");
+    refs.trackEl.hidden = true;
+  } else {
+    setText(refs.capValueEl, "—");
+    refs.capValueEl.classList.add("empty-value");
+    refs.trackEl.hidden = true;
+  }
+
+  // 4) 通电时间
+  setText(refs.powerLabelEl, t("diskPowerOnHours"));
+  const rawHours = disk?.power_on_hours;
+  const hasHours =
+    typeof rawHours === "number" && Number.isFinite(rawHours) && rawHours >= 0;
+  if (hasHours) {
+    setText(refs.powerValueEl, t("diskPowerOnFormat", Math.floor(rawHours)));
+    refs.powerValueEl.classList.remove("empty-value");
+  } else {
+    setText(refs.powerValueEl, "—");
+    refs.powerValueEl.classList.add("empty-value");
+  }
+
+  // 5) 累计读写
+  setText(refs.totalIOLabelEl, t("diskTotalIO"));
+  const hasRead =
+    typeof disk?.read_bytes === "number" &&
+    Number.isFinite(disk.read_bytes) &&
+    disk.read_bytes >= 0;
+  const hasWrite =
+    typeof disk?.write_bytes === "number" &&
+    Number.isFinite(disk.write_bytes) &&
+    disk.write_bytes >= 0;
+  if (hasRead || hasWrite) {
+    setText(
+      refs.totalIOValueEl,
+      `${t("diskReadPrefix")} ${formatBytes(hasRead ? disk.read_bytes : 0)} · ${t("diskWritePrefix")} ${formatBytes(hasWrite ? disk.write_bytes : 0)}`
+    );
+    refs.totalIOValueEl.classList.remove("empty-value");
+  } else {
+    setText(refs.totalIOValueEl, "—");
+    refs.totalIOValueEl.classList.add("empty-value");
+  }
+
+  // 6) 读写速率（仅在线且速率 > 0 时显示）
+  const readRate =
+    typeof disk?.read_bytes_per_sec === "number" &&
+    Number.isFinite(disk.read_bytes_per_sec) &&
+    disk.read_bytes_per_sec > 0
+      ? disk.read_bytes_per_sec
+      : 0;
+  const writeRate =
+    typeof disk?.write_bytes_per_sec === "number" &&
+    Number.isFinite(disk.write_bytes_per_sec) &&
+    disk.write_bytes_per_sec > 0
+      ? disk.write_bytes_per_sec
+      : 0;
+  const showRate = !isOffline && (readRate > 0 || writeRate > 0);
+  refs.rateRowEl.hidden = !showRate;
+  if (showRate) {
+    setText(refs.rateLabelEl, t("diskRateIO"));
+    setText(
+      refs.rateValueEl,
+      `${t("diskReadPrefix")} ${formatRate(readRate)} · ${t("diskWritePrefix")} ${formatRate(writeRate)}`
+    );
+  }
+  refs.metricsEl.hidden = !(hasHours || hasRead || hasWrite || showRate);
+}
+
+function buildDiskModalSignature(node) {
+  const stats = node?.stats || {};
+  const disks = Array.isArray(stats.disk_details) ? stats.disk_details : [];
+  const parts = [
+    publicLocale,
+    node?.region || "",
+    resolveDisplayName(node, stats),
+    resolveNodeStatus(node),
+    Number(stats.disk_details_updated_at || 0),
+    disks.length,
+  ];
+  for (let i = 0; i < disks.length; i += 1) {
+    const d = disks[i] || {};
+    parts.push(
+      `${d.name || ""}|${d.model || ""}|${d.type || ""}|${d.system === true ? 1 : 0}|${d.total ?? ""}|${d.used ?? ""}|${d.free ?? ""}|${d.used_percent ?? ""}|${d.power_on_hours ?? ""}|${d.read_bytes ?? ""}|${d.write_bytes ?? ""}|${d.read_bytes_per_sec ?? ""}|${d.write_bytes_per_sec ?? ""}`
+    );
+  }
+  return parts.join("||");
+}
+
+function renderDiskDetailsModal(node) {
+  const refs = ensureDiskModalElements();
+  const stats = node?.stats || {};
+  const disks = Array.isArray(stats.disk_details) ? stats.disk_details : [];
+  const isOffline = resolveNodeStatus(node) === "offline";
+  const displayName = resolveDisplayName(node, stats);
+  const nameText = `${flagEmoji(node?.region)}${displayName}`.trim();
+
+  setText(refs.nodeEl, nameText);
+  setText(refs.titleEl, t("diskDetailsTitle"));
+  setText(refs.countEl, t("diskCount", disks.length));
+  refs.closeBtn.setAttribute("aria-label", t("closeDialog"));
+
+  const updatedAt = Number(stats.disk_details_updated_at || 0);
+  if (Number.isFinite(updatedAt) && updatedAt > 0) {
+    refs.metaEl.hidden = false;
+    setText(refs.metaPrefixEl, `${t("diskSampledPrefix")} `);
+    setText(refs.metaTimeEl, formatTimeFull(updatedAt));
+  } else {
+    refs.metaEl.hidden = true;
+  }
+
+  while (refs.bodyEl.children.length > disks.length) {
+    refs.bodyEl.lastElementChild.remove();
+  }
+  while (refs.bodyEl.children.length < disks.length) {
+    refs.bodyEl.appendChild(createDiskItemElement());
+  }
+  for (let i = 0; i < disks.length; i += 1) {
+    patchDiskItemElement(refs.bodyEl.children[i], disks[i], isOffline);
+  }
+}
+
+function ensureGPUModalElements() {
+  if (gpuModalElements && gpuModalElements.backdrop?.isConnected) {
+    return gpuModalElements;
+  }
+  let backdrop = document.getElementById("gpu-details-backdrop");
+  if (!backdrop) {
+    const frag = parseMarkup(`
+      <div id="gpu-details-backdrop" class="disk-modal-backdrop" hidden>
+        <div id="gpu-details-dialog" class="disk-modal" role="dialog" aria-modal="true" aria-labelledby="gpu-modal-title" tabindex="-1">
+          <div class="disk-modal-header">
+            <div class="disk-modal-heading">
+              <div class="disk-modal-node" id="gpu-modal-node"></div>
+              <div class="disk-modal-title-row">
+                <h2 class="disk-modal-title" id="gpu-modal-title">${t("gpuDetailsTitle")}</h2>
+                <span class="disk-modal-count" id="gpu-modal-count"></span>
+              </div>
+            </div>
+            <button type="button" id="gpu-modal-close" class="disk-modal-close" aria-label="${t("closeDialog")}">
+              <span aria-hidden="true">&times;</span>
+            </button>
+          </div>
+          <div class="disk-modal-body" id="gpu-modal-body"></div>
+        </div>
+      </div>
+    `);
+    document.body.appendChild(frag);
+    backdrop = document.getElementById("gpu-details-backdrop");
+  }
+  const dialog = backdrop.querySelector("#gpu-details-dialog");
+  const nodeEl = backdrop.querySelector("#gpu-modal-node");
+  const titleEl = backdrop.querySelector("#gpu-modal-title");
+  const countEl = backdrop.querySelector("#gpu-modal-count");
+  const closeBtn = backdrop.querySelector("#gpu-modal-close");
+  const bodyEl = backdrop.querySelector("#gpu-modal-body");
+
+  if (!backdrop._gpuModalBound) {
+    backdrop._gpuModalBound = true;
+    closeBtn.addEventListener("click", () => {
+      closeGPUDetailsModal();
+    });
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) {
+        closeGPUDetailsModal();
+      }
+    });
+  }
+
+  gpuModalElements = {
+    backdrop,
+    dialog,
+    nodeEl,
+    titleEl,
+    countEl,
+    closeBtn,
+    bodyEl,
+  };
+  return gpuModalElements;
+}
+
+function createGPUBarBlock() {
+  const section = document.createElement("div");
+  section.className = "disk-item-capacity";
+
+  const row = document.createElement("div");
+  row.className = "disk-item-capacity-row";
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "disk-metric-label";
+
+  const valueEl = document.createElement("span");
+  valueEl.className = "disk-item-capacity-value";
+
+  row.append(labelEl, valueEl);
+
+  const trackEl = document.createElement("div");
+  trackEl.className = "disk-usage-track";
+
+  const fillEl = document.createElement("div");
+  fillEl.className = "disk-usage-fill";
+
+  trackEl.appendChild(fillEl);
+  section.append(row, trackEl);
+  return { section, labelEl, valueEl, trackEl, fillEl };
+}
+
+function createGPUMetricCell() {
+  const cell = document.createElement("div");
+  cell.className = "disk-metric";
+  const labelEl = document.createElement("span");
+  labelEl.className = "disk-metric-label";
+  const valueEl = document.createElement("span");
+  valueEl.className = "disk-metric-value";
+  cell.append(labelEl, valueEl);
+  return { cell, labelEl, valueEl };
+}
+
+function createGPUItemElement() {
+  const item = document.createElement("section");
+  item.className = "disk-item";
+
+  const head = document.createElement("div");
+  head.className = "disk-item-head";
+
+  const identity = document.createElement("div");
+  identity.className = "disk-item-identity";
+
+  const nameEl = document.createElement("div");
+  nameEl.className = "disk-item-name gpu-item-name";
+
+  identity.append(nameEl);
+
+  const badgesEl = document.createElement("div");
+  badgesEl.className = "disk-item-badges";
+
+  const vendorBadgeEl = document.createElement("span");
+  vendorBadgeEl.className = "disk-badge disk-badge-type";
+
+  const indexBadgeEl = document.createElement("span");
+  indexBadgeEl.className = "disk-badge disk-badge-system";
+
+  badgesEl.append(vendorBadgeEl, indexBadgeEl);
+  head.append(identity, badgesEl);
+
+  const utilBlock = createGPUBarBlock();
+  const enginesGrid = document.createElement("div");
+  enginesGrid.className = "gpu-engines-grid";
+
+  const dedMemBlock = createGPUBarBlock();
+  const sharedMemBlock = createGPUBarBlock();
+
+  const metrics = document.createElement("div");
+  metrics.className = "disk-item-metrics";
+
+  const tempCell = createGPUMetricCell();
+  const powerCell = createGPUMetricCell();
+  const totalMemCell = createGPUMetricCell();
+  const driverVerCell = createGPUMetricCell();
+  const driverDateCell = createGPUMetricCell();
+  const directXCell = createGPUMetricCell();
+
+  metrics.append(
+    tempCell.cell,
+    powerCell.cell,
+    totalMemCell.cell,
+    driverVerCell.cell,
+    driverDateCell.cell,
+    directXCell.cell
+  );
+
+  item.append(
+    head,
+    utilBlock.section,
+    enginesGrid,
+    dedMemBlock.section,
+    sharedMemBlock.section,
+    metrics
+  );
+
+  item._refs = {
+    nameEl,
+    badgesEl,
+    vendorBadgeEl,
+    indexBadgeEl,
+    utilBlock,
+    enginesGrid,
+    dedMemBlock,
+    sharedMemBlock,
+    metricsEl: metrics,
+    tempCell,
+    powerCell,
+    totalMemCell,
+    driverVerCell,
+    driverDateCell,
+    directXCell,
+  };
+  return item;
+}
+
+function patchGPUItemElement(itemEl, gpu, gpuIndex, totalCount, isOffline) {
+  const refs = itemEl?._refs;
+  if (!refs) return;
+
+  // 1) 显卡型号 + 厂商 / 序号 badge（不展示物理 PCI 位置）
+  const fallbackName = `GPU ${Number.isFinite(gpu?.index) ? gpu.index : gpuIndex}`;
+  const name = String(gpu?.name || "").trim() || fallbackName;
+  const vendor = String(gpu?.vendor || "").trim();
+  setText(refs.nameEl, name);
+  refs.nameEl.title = name;
+
+  refs.vendorBadgeEl.hidden = !vendor;
+  setText(refs.vendorBadgeEl, vendor);
+  const showIndexBadge = totalCount > 1;
+  refs.indexBadgeEl.hidden = !showIndexBadge;
+  setText(refs.indexBadgeEl, `GPU ${Number.isFinite(gpu?.index) ? gpu.index : gpuIndex}`);
+  refs.badgesEl.hidden = !vendor && !showIndexBadge;
+
+  // 2) 利用率 + 5px 使用率条
+  setText(refs.utilBlock.labelEl, t("gpuUtilization"));
+  const rawUtil = Number(gpu?.utilization_percent);
+  const hasUtil = !isOffline && Number.isFinite(rawUtil);
+  if (hasUtil) {
+    const pct = clamp(rawUtil);
+    setText(refs.utilBlock.valueEl, `${Math.round(pct)}%`);
+    refs.utilBlock.valueEl.classList.remove("empty-value");
+    refs.utilBlock.trackEl.hidden = false;
+    applyUsageTrack(refs.utilBlock.trackEl, refs.utilBlock.fillEl, pct, false);
+  } else {
+    setText(refs.utilBlock.valueEl, "—");
+    refs.utilBlock.valueEl.classList.add("empty-value");
+    refs.utilBlock.trackEl.hidden = false;
+    applyUsageTrack(refs.utilBlock.trackEl, refs.utilBlock.fillEl, 0, true);
+  }
+
+  // 3) 引擎细分（3D / Copy / Video Encode / Video Decode，仅在线且有上报时就地更新）
+  const engineEntries = [];
+  if (!isOffline) {
+    const engineMap = [
+      ["gpuEngine3D", gpu?.engine_3d_percent],
+      ["gpuEngineCopy", gpu?.engine_copy_percent],
+      ["gpuEngineEncode", gpu?.engine_video_encode_percent],
+      ["gpuEngineDecode", gpu?.engine_video_decode_percent],
+    ];
+    for (let i = 0; i < engineMap.length; i += 1) {
+      const [key, val] = engineMap[i];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        engineEntries.push([t(key), `${Math.round(clamp(val))}%`]);
+      }
+    }
+  }
+  refs.enginesGrid.hidden = engineEntries.length === 0;
+  while (refs.enginesGrid.children.length > engineEntries.length) {
+    refs.enginesGrid.lastElementChild.remove();
+  }
+  while (refs.enginesGrid.children.length < engineEntries.length) {
+    const pill = document.createElement("div");
+    pill.className = "gpu-engine-pill";
+    const lbl = document.createElement("span");
+    lbl.className = "gpu-engine-label";
+    const val = document.createElement("span");
+    val.className = "gpu-engine-value";
+    pill.append(lbl, val);
+    pill._refs = { lbl, val };
+    refs.enginesGrid.appendChild(pill);
+  }
+  for (let i = 0; i < engineEntries.length; i += 1) {
+    const pill = refs.enginesGrid.children[i];
+    setText(pill._refs.lbl, engineEntries[i][0]);
+    setText(pill._refs.val, engineEntries[i][1]);
+  }
+
+  // 4) 专用 GPU 内存（或在线时的 Apple 统一内存已用量）
+  const memTotal = Number(gpu?.memory_total || 0);
+  const memUsed = Number(gpu?.memory_used || 0);
+  const hasDedTotal = Number.isFinite(memTotal) && memTotal > 0;
+  const hasDedUsed = Number.isFinite(memUsed) && memUsed > 0;
+  if (hasDedTotal) {
+    const pct = clamp((memUsed / memTotal) * 100);
+    setText(refs.dedMemBlock.labelEl, t("gpuDedicatedMem"));
+    setText(
+      refs.dedMemBlock.valueEl,
+      `${formatBytes(hasDedUsed ? memUsed : 0)} / ${formatBytes(memTotal)} (${Math.round(pct)}%)`
+    );
+    refs.dedMemBlock.valueEl.classList.remove("empty-value");
+    refs.dedMemBlock.section.hidden = false;
+    refs.dedMemBlock.trackEl.hidden = false;
+    applyUsageTrack(refs.dedMemBlock.trackEl, refs.dedMemBlock.fillEl, pct, isOffline);
+  } else if (!isOffline && hasDedUsed) {
+    setText(refs.dedMemBlock.labelEl, t("gpuUnifiedMem"));
+    setText(refs.dedMemBlock.valueEl, formatBytes(memUsed));
+    refs.dedMemBlock.valueEl.classList.remove("empty-value");
+    refs.dedMemBlock.section.hidden = false;
+    refs.dedMemBlock.trackEl.hidden = true;
+  } else {
+    refs.dedMemBlock.section.hidden = true;
+  }
+
+  // 5) 共享 GPU 内存（Windows WDDM / Linux AMD GTT，有总量时显示）
+  const sharedTotal = Number(gpu?.shared_memory_total || 0);
+  const sharedUsed = Number(gpu?.shared_memory_used || 0);
+  const hasSharedTotal = Number.isFinite(sharedTotal) && sharedTotal > 0;
+  if (hasSharedTotal) {
+    const sUsed = Number.isFinite(sharedUsed) && sharedUsed > 0 ? sharedUsed : 0;
+    const pct = clamp((sUsed / sharedTotal) * 100);
+    setText(refs.sharedMemBlock.labelEl, t("gpuSharedMem"));
+    setText(
+      refs.sharedMemBlock.valueEl,
+      `${formatBytes(sUsed)} / ${formatBytes(sharedTotal)} (${Math.round(pct)}%)`
+    );
+    refs.sharedMemBlock.valueEl.classList.remove("empty-value");
+    refs.sharedMemBlock.section.hidden = false;
+    refs.sharedMemBlock.trackEl.hidden = false;
+    applyUsageTrack(refs.sharedMemBlock.trackEl, refs.sharedMemBlock.fillEl, pct, isOffline);
+  } else {
+    refs.sharedMemBlock.section.hidden = true;
+  }
+
+  // 6) 详情指标网格（温度 / 功耗 / 总 GPU 内存 / 驱动版本 / 驱动日期 / DirectX）
+  const tempC = Number(gpu?.temperature_c || 0);
+  const showTemp = !isOffline && Number.isFinite(tempC) && tempC > 0;
+  refs.tempCell.cell.hidden = !showTemp;
+  if (showTemp) {
+    setText(refs.tempCell.labelEl, t("gpuTemperature"));
+    setText(refs.tempCell.valueEl, `${Math.round(tempC)} °C`);
+    refs.tempCell.valueEl.classList.remove("empty-value");
+  }
+
+  const powerW = Number(gpu?.power_w || 0);
+  const showPower = !isOffline && Number.isFinite(powerW) && powerW > 0;
+  refs.powerCell.cell.hidden = !showPower;
+  if (showPower) {
+    setText(refs.powerCell.labelEl, t("gpuPower"));
+    setText(refs.powerCell.valueEl, `${Math.round(powerW)} W`);
+    refs.powerCell.valueEl.classList.remove("empty-value");
+  }
+
+  const showTotalMem = hasDedTotal && hasSharedTotal;
+  refs.totalMemCell.cell.hidden = !showTotalMem;
+  if (showTotalMem) {
+    const combinedUsed = (hasDedUsed ? memUsed : 0) + (Number.isFinite(sharedUsed) && sharedUsed > 0 ? sharedUsed : 0);
+    setText(refs.totalMemCell.labelEl, t("gpuTotalMem"));
+    setText(refs.totalMemCell.valueEl, `${formatBytes(combinedUsed)} / ${formatBytes(memTotal + sharedTotal)}`);
+    refs.totalMemCell.valueEl.classList.remove("empty-value");
+  }
+
+  const driverVer = String(gpu?.driver_version || "").trim();
+  const showDriverVer = Boolean(driverVer);
+  refs.driverVerCell.cell.hidden = !showDriverVer;
+  if (showDriverVer) {
+    setText(refs.driverVerCell.labelEl, t("gpuDriverVersion"));
+    setText(refs.driverVerCell.valueEl, driverVer);
+    refs.driverVerCell.valueEl.classList.remove("empty-value");
+  }
+
+  const driverDate = String(gpu?.driver_date || "").trim();
+  refs.driverDateCell.cell.hidden = !driverDate;
+  if (driverDate) {
+    setText(refs.driverDateCell.labelEl, t("gpuDriverDate"));
+    setText(refs.driverDateCell.valueEl, driverDate);
+    refs.driverDateCell.valueEl.classList.remove("empty-value");
+  }
+
+  const directX = String(gpu?.directx_version || "").trim();
+  refs.directXCell.cell.hidden = !directX;
+  if (directX) {
+    setText(refs.directXCell.labelEl, t("gpuDirectX"));
+    setText(refs.directXCell.valueEl, directX);
+    refs.directXCell.valueEl.classList.remove("empty-value");
+  }
+
+  refs.metricsEl.hidden = !(
+    showTemp ||
+    showPower ||
+    showTotalMem ||
+    showDriverVer ||
+    Boolean(driverDate) ||
+    Boolean(directX)
+  );
+}
+
+function buildGPUModalSignature(node) {
+  const stats = node?.stats || {};
+  const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
+  const parts = [
+    publicLocale,
+    node?.region || "",
+    resolveDisplayName(node, stats),
+    resolveNodeStatus(node),
+    gpus.length,
+  ];
+  for (let i = 0; i < gpus.length; i += 1) {
+    const g = gpus[i] || {};
+    parts.push(
+      `${g.index ?? i}|${g.name || ""}|${g.vendor || ""}|${g.driver_version || ""}|${g.driver_date || ""}|${g.directx_version || ""}|${g.utilization_percent ?? ""}|${g.engine_3d_percent ?? ""}|${g.engine_copy_percent ?? ""}|${g.engine_video_encode_percent ?? ""}|${g.engine_video_decode_percent ?? ""}|${g.memory_used ?? ""}|${g.memory_total ?? ""}|${g.shared_memory_used ?? ""}|${g.shared_memory_total ?? ""}|${g.temperature_c ?? ""}|${g.power_w ?? ""}`
+    );
+  }
+  return parts.join("||");
+}
+
+function renderGPUDetailsModal(node) {
+  const refs = ensureGPUModalElements();
+  const stats = node?.stats || {};
+  const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
+  const isOffline = resolveNodeStatus(node) === "offline";
+  const displayName = resolveDisplayName(node, stats);
+  const nameText = `${flagEmoji(node?.region)}${displayName}`.trim();
+
+  setText(refs.nodeEl, nameText);
+  setText(refs.titleEl, t("gpuDetailsTitle"));
+  setText(refs.countEl, t("gpuCount", gpus.length));
+  refs.closeBtn.setAttribute("aria-label", t("closeDialog"));
+
+  while (refs.bodyEl.children.length > gpus.length) {
+    refs.bodyEl.lastElementChild.remove();
+  }
+  while (refs.bodyEl.children.length < gpus.length) {
+    refs.bodyEl.appendChild(createGPUItemElement());
+  }
+  for (let i = 0; i < gpus.length; i += 1) {
+    patchGPUItemElement(refs.bodyEl.children[i], gpus[i], i, gpus.length, isOffline);
+  }
+}
+
+const diskModalController = createDetailModalController({
+  hasData: hasDiskDetails,
+  getElements: () => diskModalElements,
+  ensureElements: ensureDiskModalElements,
+  buildSignature: buildDiskModalSignature,
+  render: renderDiskDetailsModal,
+  fallbackRowField: "detailDiskRow",
+  getOther: () => gpuModalController,
+});
+
+const gpuModalController = createDetailModalController({
+  hasData: hasGPUDetails,
+  getElements: () => gpuModalElements,
+  ensureElements: ensureGPUModalElements,
+  buildSignature: buildGPUModalSignature,
+  render: renderGPUDetailsModal,
+  fallbackRowField: "detailGPURow",
+  getOther: () => diskModalController,
+});
+
+function openDiskDetailsModal(nodeId, triggerEl, options = {}) {
+  diskModalController.open(nodeId, triggerEl, options);
+}
+
+function closeDiskDetailsModal(options = {}) {
+  diskModalController.close(options);
+}
+
+function syncDiskDetailsModal() {
+  diskModalController.sync();
+}
+
+function openGPUDetailsModal(nodeId, triggerEl, options = {}) {
+  gpuModalController.open(nodeId, triggerEl, options);
+}
+
+function closeGPUDetailsModal(options = {}) {
+  gpuModalController.close(options);
+}
+
+function syncGPUDetailsModal() {
+  gpuModalController.sync();
 }
 
 function renderCardDetails(card, node, nodeId) {
@@ -3478,6 +4663,8 @@ function resetNetworkChartInteractions(fields) {
   if (fields.testCrosshair) {
     fields.testCrosshair.classList.remove("visible");
     fields.testCrosshair.style.transform = "";
+    fields.testCrosshair.style.top = "";
+    fields.testCrosshair.style.height = "";
   }
 }
 
@@ -3608,6 +4795,42 @@ function buildCardHistorySignature(node, nodeId) {
   ].join("|");
 }
 
+function createNetworkCardElement(fields) {
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = "network-card";
+
+  const cardName = document.createElement("div");
+  cardName.className = "network-card-name";
+
+  const cardDot = document.createElement("span");
+  cardDot.className = "network-card-dot";
+  cardName.appendChild(cardDot);
+
+  const cardLabel = document.createElement("span");
+  cardLabel.className = "network-card-label";
+  cardName.appendChild(cardLabel);
+
+  const cardStats = document.createElement("div");
+  cardStats.className = "network-card-stats";
+
+  const latency = document.createElement("span");
+  latency.className = "network-card-latency";
+  cardStats.appendChild(latency);
+
+  const loss = document.createElement("div");
+  loss.className = "network-card-loss";
+
+  card.append(cardName, cardStats, loss);
+  card.addEventListener("click", () => {
+    if (card._nodeId && card.dataset.testKey) {
+      toggleTestFocus(fields, card._nodeId, card.dataset.testKey);
+    }
+  });
+  card._refs = { cardDot, cardLabel, latency, loss };
+  return card;
+}
+
 function renderNetworkSection(fields, nodeId) {
   const context = resolveNetworkRenderContext(nodeId);
   const { activeRange, renderHistoryMap, latestHistoryAt } = context;
@@ -3626,7 +4849,6 @@ function renderNetworkSection(fields, nodeId) {
   const clipEnabled = Boolean(state.testClip.get(nodeId));
   renderRangeTabs(fields, activeRange);
   renderClipToggle(fields, nodeId, clipEnabled);
-  fields.testCards.innerHTML = "";
 
   const seriesList = [];
   const seriesRawValues = [];
@@ -3668,6 +4890,16 @@ function renderNetworkSection(fields, nodeId) {
   );
   const timeSeries = renderGrid.times;
 
+  const existingCards = new Map();
+  Array.from(fields.testCards.children).forEach((child) => {
+    if (child.dataset?.testKey && child._refs) {
+      existingCards.set(child.dataset.testKey, child);
+    } else {
+      child.remove();
+    }
+  });
+  const activeCards = [];
+
   testEntries.forEach((entry) => {
     const sampled = resampleHistoryForGrid(entry.filtered, renderGrid);
     const interpolationBaseGap = Math.max(
@@ -3694,54 +4926,47 @@ function renderNetworkSection(fields, nodeId) {
       labels.push(entry.label);
     }
 
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = "network-card";
+    let card = existingCards.get(entry.key);
+    if (card) {
+      existingCards.delete(entry.key);
+    } else {
+      card = createNetworkCardElement(fields);
+    }
+    card._nodeId = nodeId;
     card.dataset.testKey = entry.key;
-    if (!entry.focused) {
-      card.classList.add("muted");
-    }
-    if (entry.selected) {
-      card.classList.add("selected");
-    }
+    card.classList.toggle("muted", !entry.focused);
+    card.classList.toggle("selected", entry.selected);
     card.setAttribute("aria-pressed", entry.selected ? "true" : "false");
-    card.title = entry.selected
+    const nextTitle = entry.selected
       ? t("networkCardReset")
       : t("networkCardFocus");
+    if (card.title !== nextTitle) {
+      card.title = nextTitle;
+    }
+    if (card._refs.cardDot.style.background !== entry.color) {
+      card._refs.cardDot.style.background = entry.color;
+    }
+    setText(card._refs.cardLabel, entry.label);
 
-    const cardName = document.createElement("div");
-    cardName.className = "network-card-name";
-
-    const cardDot = document.createElement("span");
-    cardDot.className = "network-card-dot";
-    cardDot.style.background = entry.color;
-    cardName.appendChild(cardDot);
-
-    const cardLabel = document.createElement("span");
-    cardLabel.className = "network-card-label";
-    cardLabel.textContent = entry.label;
-    cardName.appendChild(cardLabel);
-
-    const cardStats = document.createElement("div");
-    cardStats.className = "network-card-stats";
     const snapshot = summarizeTestSnapshot(entry.test, entry.filtered, entry.history);
-    const latency = document.createElement("span");
-    latency.className = `network-card-latency ${snapshot.latencyTone}`;
-    latency.textContent = snapshot.latency;
-    cardStats.appendChild(latency);
+    const nextLatencyClass = `network-card-latency ${snapshot.latencyTone}`;
+    if (card._refs.latency.className !== nextLatencyClass) {
+      card._refs.latency.className = nextLatencyClass;
+    }
+    setText(card._refs.latency, snapshot.latency);
+    setText(card._refs.loss, snapshot.loss);
 
-    const loss = document.createElement("div");
-    loss.className = "network-card-loss";
-    loss.textContent = snapshot.loss;
-
-    card.appendChild(cardName);
-    card.appendChild(cardStats);
-    card.appendChild(loss);
-    card.addEventListener("click", () => {
-      toggleTestFocus(fields, nodeId, entry.key);
-    });
-    fields.testCards.appendChild(card);
+    activeCards.push(card);
   });
+
+  existingCards.forEach((staleCard) => staleCard.remove());
+  for (let i = 0; i < activeCards.length; i += 1) {
+    const target = activeCards[i];
+    const currentAtIndex = fields.testCards.children[i];
+    if (currentAtIndex !== target) {
+      fields.testCards.insertBefore(target, currentAtIndex || null);
+    }
+  }
 
   const rawChartWidth = fields.testChart ? Math.round(fields.testChart.clientWidth) : 0;
   const chart = buildLatencyChart(
@@ -3756,21 +4981,12 @@ function renderNetworkSection(fields, nodeId) {
 }
 
 function toggleTestFocus(fields, nodeId, key) {
-  const restoreKey = document.activeElement?.closest?.(".network-card")?.dataset?.testKey || "";
   if (state.selectedTests.get(nodeId) === key) {
     state.selectedTests.delete(nodeId);
   } else {
     state.selectedTests.set(nodeId, key);
   }
   renderNetworkSection(fields, nodeId);
-  if (restoreKey && fields.testCards) {
-    const match = Array.from(fields.testCards.querySelectorAll(".network-card")).find(
-      (btn) => btn.dataset.testKey === restoreKey
-    );
-    if (match) {
-      match.focus();
-    }
-  }
 }
 
 function buildRenderedTestGrid(rangeKey, rangeSec, rangeEndSec, testEntries) {
@@ -4339,6 +5555,8 @@ function setupLatencyHover(fields, meta, labels) {
     tooltip.style.transform = "";
     crosshair.classList.remove("visible");
     crosshair.style.transform = "";
+    crosshair.style.top = "";
+    crosshair.style.height = "";
     return;
   }
   const svg = container.querySelector("svg");
@@ -4347,23 +5565,8 @@ function setupLatencyHover(fields, meta, labels) {
   let pendingClientX = 0;
   let pendingClientY = 0;
   let hoverRaf = 0;
+  let globalListenersAttached = false;
 
-  const hide = (preservePointer = false) => {
-    if (hoverRaf) {
-      window.cancelAnimationFrame(hoverRaf);
-      hoverRaf = 0;
-    }
-    if (!preservePointer) {
-      container.__latencyLastPointer = null;
-    }
-    tooltip.classList.remove("visible");
-    tooltip.style.transform = "";
-    crosshair.classList.remove("visible");
-    crosshair.style.transform = "";
-    tooltip.__latencyTooltipSignature = "";
-  };
-
-  const handleLeave = () => hide(false);
   const handleGlobalPointerMove = (event) => {
     if (!tooltip.classList.contains("visible") && !crosshair.classList.contains("visible")) {
       return;
@@ -4380,6 +5583,44 @@ function setupLatencyHover(fields, meta, labels) {
     }
   };
   const handleScrollOrBlur = () => hide(false);
+
+  const attachGlobalListeners = () => {
+    if (globalListenersAttached) return;
+    globalListenersAttached = true;
+    window.addEventListener("pointermove", handleGlobalPointerMove, true);
+    window.addEventListener("scroll", handleScrollOrBlur, true);
+    window.addEventListener("resize", handleScrollOrBlur);
+    window.addEventListener("blur", handleScrollOrBlur);
+  };
+
+  const detachGlobalListeners = () => {
+    if (!globalListenersAttached) return;
+    globalListenersAttached = false;
+    window.removeEventListener("pointermove", handleGlobalPointerMove, true);
+    window.removeEventListener("scroll", handleScrollOrBlur, true);
+    window.removeEventListener("resize", handleScrollOrBlur);
+    window.removeEventListener("blur", handleScrollOrBlur);
+  };
+
+  const hide = (preservePointer = false) => {
+    if (hoverRaf) {
+      window.cancelAnimationFrame(hoverRaf);
+      hoverRaf = 0;
+    }
+    detachGlobalListeners();
+    if (!preservePointer) {
+      container.__latencyLastPointer = null;
+    }
+    tooltip.classList.remove("visible");
+    tooltip.style.transform = "";
+    crosshair.classList.remove("visible");
+    crosshair.style.transform = "";
+    crosshair.style.top = "";
+    crosshair.style.height = "";
+    tooltip.__latencyTooltipSignature = "";
+  };
+
+  const handleLeave = () => hide(false);
 
   const renderAtPointer = () => {
     hoverRaf = 0;
@@ -4429,6 +5670,7 @@ function setupLatencyHover(fields, meta, labels) {
       tooltip.__latencyTooltipSignature = tooltipSignature;
     }
     tooltip.classList.add("visible");
+    attachGlobalListeners();
 
     const tooltipWidth = tooltip.offsetWidth || 160;
     const tooltipHeight = tooltip.offsetHeight || 56;
@@ -4446,6 +5688,10 @@ function setupLatencyHover(fields, meta, labels) {
     tooltip.style.transform = `translate(${Math.round(Math.max(left, 8))}px, ${Math.round(Math.max(top, 8))}px)`;
 
     const crossX = offsetX + paddingLeft + activeIndex * stepX;
+    const crossTop = Math.max(0, Math.round(rect.top - hostRect.top));
+    const crossHeight = Math.max(0, Math.round(rect.height));
+    crosshair.style.top = `${crossTop}px`;
+    crosshair.style.height = `${crossHeight}px`;
     crosshair.style.transform = `translate(${Math.round(crossX)}px, 0px)`;
     crosshair.classList.add("visible");
   };
@@ -4473,10 +5719,6 @@ function setupLatencyHover(fields, meta, labels) {
     host.addEventListener("mouseleave", handleLeave);
     host.addEventListener("pointerleave", handleLeave);
   }
-  window.addEventListener("pointermove", handleGlobalPointerMove, true);
-  window.addEventListener("scroll", handleScrollOrBlur, true);
-  window.addEventListener("resize", handleScrollOrBlur);
-  window.addEventListener("blur", handleScrollOrBlur);
   container.__latencyHoverCleanup = (preservePointer = false) => {
     hide(preservePointer);
     container.removeEventListener("pointerenter", handlePointer);
@@ -4489,10 +5731,6 @@ function setupLatencyHover(fields, meta, labels) {
       host.removeEventListener("mouseleave", handleLeave);
       host.removeEventListener("pointerleave", handleLeave);
     }
-    window.removeEventListener("pointermove", handleGlobalPointerMove, true);
-    window.removeEventListener("scroll", handleScrollOrBlur, true);
-    window.removeEventListener("resize", handleScrollOrBlur);
-    window.removeEventListener("blur", handleScrollOrBlur);
     container.onmousemove = null;
   };
 
@@ -4898,52 +6136,59 @@ function setDetailRowHidden(el, hidden) {
   if (row) row.style.display = hidden ? "none" : "";
 }
 
-function formatGPUSummaryMeta(gpus) {
+function formatGPUOccupancy(gpus, isOffline = false) {
   const items = Array.isArray(gpus) ? gpus : [];
   if (items.length === 0) {
     return "";
   }
-  const names = items
-    .map((gpu) => String(gpu?.name || "").trim())
-    .filter(Boolean);
-  if (names.length === 0) {
-    const withUsage = items.find((gpu) =>
-      Number.isFinite(gpu?.utilization_percent)
-    );
-    if (!withUsage) {
-      return "";
+  let utilSum = 0;
+  let utilCount = 0;
+  let dedicatedMemUsed = 0;
+  let dedicatedMemTotal = 0;
+  let unifiedMemUsed = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const gpu = items[i];
+    if (!gpu) continue;
+    if (Number.isFinite(gpu.utilization_percent)) {
+      utilSum += clamp(gpu.utilization_percent);
+      utilCount += 1;
     }
-    return `${t("gpu")} ${clamp(withUsage.utilization_percent).toFixed(0)}%`;
+    const hasDedicatedTotal = Number.isFinite(gpu.memory_total) && gpu.memory_total > 0;
+    const hasMemUsed = Number.isFinite(gpu.memory_used) && gpu.memory_used > 0;
+    if (hasDedicatedTotal) {
+      dedicatedMemTotal += gpu.memory_total;
+      if (hasMemUsed) {
+        dedicatedMemUsed += gpu.memory_used;
+      }
+    } else if (hasMemUsed) {
+      unifiedMemUsed += gpu.memory_used;
+    }
   }
-  const parts = [t("gpu"), names.join(" + ")];
-  if (items.length === 1 && Number.isFinite(items[0].utilization_percent)) {
-    parts.push(`${clamp(items[0].utilization_percent).toFixed(0)}%`);
+  const metricParts = [];
+  if (!isOffline && utilCount > 0) {
+    metricParts.push(`${Math.round(utilSum / utilCount)}%`);
   }
+  if (dedicatedMemTotal > 0) {
+    metricParts.push(`${formatBytes(dedicatedMemUsed)} / ${formatBytes(dedicatedMemTotal)}`);
+  } else if (!isOffline && unifiedMemUsed > 0) {
+    metricParts.push(formatBytes(unifiedMemUsed));
+  }
+  if (metricParts.length === 0) {
+    if (isOffline) {
+      return items.length > 1 ? `${items.length}× · ${t("offline")}` : t("offline");
+    }
+    return "--";
+  }
+  const parts = items.length > 1 ? [`${items.length}×`, ...metricParts] : metricParts;
   return parts.join(" · ");
 }
 
-function formatGPUDetails(gpus) {
-  const items = Array.isArray(gpus) ? gpus : [];
-  if (items.length === 0) {
-    return "--";
+function formatGPUSummaryMeta(gpus, isOffline = false) {
+  const occupancy = formatGPUOccupancy(gpus, isOffline);
+  if (!occupancy || occupancy === "--") {
+    return "";
   }
-  return items
-    .map((gpu) => {
-      const name = (gpu.name || gpu.vendor || `GPU ${Number(gpu.index || 0) + 1}`).trim();
-      const usage = Number.isFinite(gpu.utilization_percent)
-        ? `${clamp(gpu.utilization_percent).toFixed(0)}%`
-        : "--";
-      const memory =
-        Number.isFinite(gpu.memory_used) && Number.isFinite(gpu.memory_total) && gpu.memory_total > 0
-          ? `${formatBytes(gpu.memory_used)} / ${formatBytes(gpu.memory_total)}`
-          : "";
-      const driver = String(gpu.driver_version || "").trim();
-
-      return [name, driver ? `${t("gpuDriver")} ${driver}` : "", usage, memory]
-        .filter(Boolean)
-        .join(" · ");
-    })
-    .join(" / ");
+  return `${t("gpu")} · ${occupancy}`;
 }
 
 function stripCPUFrequency(raw) {
@@ -4954,6 +6199,37 @@ function stripCPUFrequency(raw) {
     return value.slice(0, atIndex).trim();
   }
   return value.replace(/\s*\d+(?:\.\d+)?\s*GHz$/i, "").trim();
+}
+
+const PHYSICAL_HOST_MARKERS = new Set([
+  "none",
+  "physical",
+  "baremetal",
+  "bare-metal",
+  "bare metal",
+  "host",
+  "dom0",
+  "xen-dom0",
+  "无",
+  "物理机",
+  "物理主机",
+]);
+
+function isPhysicalHostValue(raw) {
+  const normalized = String(raw || "").trim().toLowerCase();
+  return normalized !== "" && PHYSICAL_HOST_MARKERS.has(normalized);
+}
+
+function formatVirtualization(node, stats) {
+  const override = String(node?.virtualization || "").trim();
+  if (override) {
+    return isPhysicalHostValue(override) ? "" : override;
+  }
+  const detected = String(stats?.virtualization || "").trim();
+  if (!detected || isPhysicalHostValue(detected)) {
+    return "";
+  }
+  return detected;
 }
 
 // P-05（第 5 轮）：未填磁盘类型时返回空串，不再显示「未知」占位
@@ -5032,10 +6308,10 @@ function flagEmoji(code) {
   return String.fromCodePoint(first, second) + " ";
 }
 
-function regionDisplayName(code) {
+function regionDisplayName(code, locale = publicLocale) {
   const normalized = (code || "").trim().toUpperCase();
   if (!normalized) return normalized;
-  const displayNames = regionDisplayNamesFor(publicLocale);
+  const displayNames = regionDisplayNamesFor(locale);
   return (
     (displayNames && typeof displayNames.of === "function"
       ? displayNames.of(normalized)

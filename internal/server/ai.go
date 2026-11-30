@@ -232,10 +232,19 @@ type aiServerSummary struct {
 	OS                string                 `json:"os,omitempty"`
 	Arch              string                 `json:"arch,omitempty"`
 	AgentVersion      string                 `json:"agent_version,omitempty"`
+	Virtualization    string                 `json:"virtualization,omitempty"`
+	CPUModel          string                 `json:"cpu_model,omitempty"`
+	CPUCores          int                    `json:"cpu_cores,omitempty"`
 	CPUUsage          float64                `json:"cpu_usage_percent"`
+	Load1             float64                `json:"load1,omitempty"`
 	MemUsage          float64                `json:"mem_usage_percent"`
+	MemTotalBytes     uint64                 `json:"mem_total_bytes,omitempty"`
 	DiskUsed          float64                `json:"disk_used_percent,omitempty"`
+	DiskTotalBytes    uint64                 `json:"disk_total_bytes,omitempty"`
+	DiskUsedBytes     uint64                 `json:"disk_used_bytes,omitempty"`
 	DiskType          string                 `json:"disk_type,omitempty"`
+	GPUs              []aiGPUSummary         `json:"gpus,omitempty"`
+	Disks             []aiDiskSummary        `json:"disks,omitempty"`
 	NetSpeedMbps      float64                `json:"net_speed_mbps,omitempty"`
 	NetRecvBytes      uint64                 `json:"net_recv_bytes"`
 	NetSendBytes      uint64                 `json:"net_send_bytes"`
@@ -255,6 +264,26 @@ type aiServerSummary struct {
 	NetworkTestTrends []aiNetworkTrend       `json:"network_test_trends,omitempty"`
 	ResourceHistory   []aiResourceWindow     `json:"resource_history,omitempty"`
 	Diagnostics       []string               `json:"diagnostics,omitempty"`
+}
+
+type aiGPUSummary struct {
+	Name               string  `json:"name,omitempty"`
+	Vendor             string  `json:"vendor,omitempty"`
+	UtilizationPercent float64 `json:"utilization_percent"`
+	MemoryUsedBytes    uint64  `json:"memory_used_bytes,omitempty"`
+	MemoryTotalBytes   uint64  `json:"memory_total_bytes,omitempty"`
+	TemperatureC       float64 `json:"temperature_c,omitempty"`
+	PowerW             float64 `json:"power_w,omitempty"`
+}
+
+type aiDiskSummary struct {
+	Name         string  `json:"name"`
+	Model        string  `json:"model,omitempty"`
+	Type         string  `json:"type,omitempty"`
+	System       bool    `json:"system,omitempty"`
+	TotalBytes   uint64  `json:"total_bytes,omitempty"`
+	UsedPercent  float64 `json:"used_percent,omitempty"`
+	PowerOnHours *uint64 `json:"power_on_hours,omitempty"`
 }
 
 // aiResourceWindow 是单个时间窗口内的资源历史摘要：只给平均值、峰值与峰值时间，
@@ -838,10 +867,11 @@ func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hist
 	stats := node.Stats
 
 	// B-06（D-02）：磁盘使用率 = Σused / Σtotal（服务器总硬盘口径）；总量未知时为 0。
-	_, _, diskUsed, _ := nodeDiskUsage(stats.Disk)
+	diskUsedBytes, diskTotalBytes, diskUsed, _ := nodeDiskUsage(stats.Disk)
 	name := resolveNodeDisplayName(node)
 	offlineSummary, offlineHistoryUnavailable := buildAIOfflineSummary(ctx, offlineStore, stats.NodeID, snapshotTime)
 	hostName := resolveHostName(stats)
+	virtualization := resolveVirtualization(node, stats)
 	diskType := resolveDiskType(node, stats)
 	netSpeedMbps := resolveNetSpeed(node, stats)
 	testSummaries, testsByKey := buildAINetworkTestSummaries(stats.NetworkTests)
@@ -874,11 +904,20 @@ func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hist
 		Region:            strings.TrimSpace(node.Region),
 		OS:                stats.OS,
 		Arch:              stats.Arch,
+		Virtualization:    virtualization,
 		AgentVersion:      strings.TrimSpace(stats.AgentVersion),
+		CPUModel:          strings.TrimSpace(stats.CPU.Model),
+		CPUCores:          stats.CPU.Cores,
 		CPUUsage:          stats.CPU.UsagePercent,
+		Load1:             stats.CPU.Load1,
 		MemUsage:          stats.Memory.UsedPercent,
+		MemTotalBytes:     stats.Memory.Total,
 		DiskUsed:          diskUsed,
+		DiskTotalBytes:    diskTotalBytes,
+		DiskUsedBytes:     diskUsedBytes,
 		DiskType:          diskType,
+		GPUs:              buildAIGPUSummaries(stats.GPU),
+		Disks:             buildAIDiskSummaries(stats.DiskDetails),
 		NetSpeedMbps:      netSpeedMbps,
 		NetRecvBytes:      stats.Network.BytesRecv,
 		NetSendBytes:      stats.Network.BytesSent,
@@ -901,6 +940,49 @@ func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hist
 	}
 }
 
+func buildAIGPUSummaries(gpus []metrics.GPUInfo) []aiGPUSummary {
+	if len(gpus) == 0 {
+		return nil
+	}
+	out := make([]aiGPUSummary, 0, len(gpus))
+	for _, g := range gpus {
+		out = append(out, aiGPUSummary{
+			Name:               strings.TrimSpace(g.Name),
+			Vendor:             strings.TrimSpace(g.Vendor),
+			UtilizationPercent: g.UtilizationPercent,
+			MemoryUsedBytes:    g.MemoryUsed,
+			MemoryTotalBytes:   g.MemoryTotal,
+			TemperatureC:       g.TemperatureC,
+			PowerW:             g.PowerW,
+		})
+	}
+	return out
+}
+
+func buildAIDiskSummaries(disks []metrics.DiskDevice) []aiDiskSummary {
+	if len(disks) == 0 {
+		return nil
+	}
+	out := make([]aiDiskSummary, 0, len(disks))
+	for _, d := range disks {
+		var poh *uint64
+		if d.PowerOnHours != nil {
+			v := *d.PowerOnHours
+			poh = &v
+		}
+		out = append(out, aiDiskSummary{
+			Name:         strings.TrimSpace(d.Name),
+			Model:        strings.TrimSpace(d.Model),
+			Type:         strings.TrimSpace(d.Type),
+			System:       d.System,
+			TotalBytes:   d.Total,
+			UsedPercent:  d.UsedPercent,
+			PowerOnHours: poh,
+		})
+	}
+	return out
+}
+
 func resolveHostName(stats metrics.NodeStats) string {
 	if hostName := strings.TrimSpace(stats.Hostname); hostName != "" {
 		return hostName
@@ -911,11 +993,40 @@ func resolveHostName(stats metrics.NodeStats) string {
 	return strings.TrimSpace(stats.NodeID)
 }
 
+func resolveVirtualization(node NodeView, stats metrics.NodeStats) string {
+	if override := strings.TrimSpace(node.Virtualization); override != "" {
+		if metrics.IsPhysicalHostMarker(override) {
+			return ""
+		}
+		return override
+	}
+	detected := strings.TrimSpace(stats.Virtualization)
+	if metrics.IsPhysicalHostMarker(detected) {
+		return ""
+	}
+	return detected
+}
+
 func resolveDiskType(node NodeView, stats metrics.NodeStats) string {
 	if diskType := strings.TrimSpace(node.DiskType); diskType != "" {
 		return diskType
 	}
-	return strings.TrimSpace(stats.DiskType)
+	if diskType := strings.TrimSpace(stats.DiskType); diskType != "" {
+		return diskType
+	}
+	for _, disk := range stats.DiskDetails {
+		if disk.System {
+			if diskType := strings.TrimSpace(disk.Type); diskType != "" {
+				return diskType
+			}
+		}
+	}
+	for _, disk := range stats.DiskDetails {
+		if diskType := strings.TrimSpace(disk.Type); diskType != "" {
+			return diskType
+		}
+	}
+	return ""
 }
 
 func resolveNetSpeed(node NodeView, stats metrics.NodeStats) float64 {
