@@ -269,12 +269,19 @@ type Collector struct {
 	sourceWarningsShown  map[string]struct{}
 	sourceWarningsMu     sync.Mutex
 
-	partitionsCache      []disk.PartitionStat
-	partitionsCachedAt   time.Time
-	remoteDiskMu         sync.RWMutex
-	remoteDiskCache      []DiskPartition
-	remoteDiskAt         time.Time
-	remoteDiskRefreshing bool
+	partitionsCache          []disk.PartitionStat
+	partitionsCachedAt       time.Time
+	partitionsPhysKeysGen    uint64
+	remoteDiskMu             sync.RWMutex
+	remoteDiskCache          []DiskPartition
+	remoteDiskDevices        []DiskDevice
+	remoteDiskAt             time.Time
+	remoteDiskGen            uint64
+	remoteDiskRefreshing     bool
+	diskDetailsCollectedOnce          bool
+	windowsPhysDriveKeys              map[string]struct{}
+	windowsPhysInventoryAuthoritative bool
+	windowsPhysKeysGen                uint64
 
 	publicIPs               publicIPInfo
 	publicIPRefreshInterval time.Duration
@@ -282,9 +289,10 @@ type Collector struct {
 	publicIPsMu             sync.Mutex
 	publicIPRefreshRunning  bool
 
-	blockPartitionAttr map[string]bool
-	blockDeviceTotal   map[string]uint64
-	mountpointIsDir    map[string]bool
+	blockPartitionAttr   map[string]bool
+	blockDeviceTotal     map[string]uint64
+	mountpointIsDir      map[string]bool
+	mountpointDirCacheAt time.Time
 
 	diskIOMu          sync.Mutex
 	prevPerDiskIO     map[string]disk.IOCountersStat
@@ -341,13 +349,21 @@ func (c *Collector) Collect() NodeStats {
 	c.warnOnce("load.Avg", err)
 	memStat := c.collectMemoryStat()
 	var partitions []disk.PartitionStat
+	physDriveKeys, physDriveKeysGen := c.snapshotWindowsPhysDriveKeysWithGen()
 	if strings.TrimSpace(c.hostRoot) == "" {
-		if c.partitionsCachedAt.IsZero() || now.Sub(c.partitionsCachedAt) >= partitionsRefreshInterval {
-			if list, err := disk.Partitions(false); err == nil {
+		if c.partitionsCachedAt.IsZero() ||
+			now.Sub(c.partitionsCachedAt) >= partitionsRefreshInterval ||
+			physDriveKeysGen != c.partitionsPhysKeysGen {
+			list, err := listLocalPartitions(physDriveKeys)
+			if err != nil {
+				c.warnOnce("disk.Partitions", err)
+			}
+			// gopsutil 的 disk.Partitions 可能将单卷告警包装为非 nil *disk.Warnings 并同时返回有效分区列表；
+			// 只要拿到有效分区就不应丢弃。
+			if err == nil || len(list) > 0 {
 				c.partitionsCache = list
 				c.partitionsCachedAt = now
-			} else {
-				c.warnOnce("disk.Partitions", err)
+				c.partitionsPhysKeysGen = physDriveKeysGen
 			}
 		}
 		partitions = c.partitionsCache
@@ -356,17 +372,24 @@ func (c *Collector) Collect() NodeStats {
 
 	diskUsage := c.collectDiskUsage(now, partitions)
 
-	diskCounters, err := disk.IOCounters()
+	diskCounters, err := readLocalDiskIOCounters(physDriveKeys)
 	c.warnOnce("disk.IOCounters", err)
-	diskRead, diskWrite := sumDiskIOBytesWithCache(diskCounters, c.hostRoot, c.blockPartitionAttr, c.readBlockDeviceSlaves)
+	var diskRead, diskWrite uint64
+	if len(diskCounters) == 0 && c.prevDisk != nil {
+		// 磁盘 I/O 计数器瞬时返回空（无论是否伴随错误）时沿用上次累计值，避免归零后下一秒计算速率暴涨。
+		diskRead = c.prevDisk.ReadBytes
+		diskWrite = c.prevDisk.WriteBytes
+	} else {
+		diskRead, diskWrite = sumDiskIOBytesWithCache(diskCounters, c.hostRoot, c.blockPartitionAttr, c.readBlockDeviceSlaves)
+	}
 	c.recordPerDiskIORates(now, diskCounters)
 
 	netCounters, err := c.readNetIOCounters()
 	c.warnOnce("net.IOCounters", err)
 	netFilter := c.resolveNetFilterAt(now, netCounters)
 	var netStat gnet.IOCountersStat
-	if err != nil && c.prevNet != nil {
-		// 网卡计数器瞬时读取失败时沿用上次累计值，避免上报 0/0 触发服务端流量回绕误算。
+	if (err != nil || len(netCounters) == 0) && c.prevNet != nil {
+		// 网卡计数器瞬时读取失败或返回空切片时沿用上次累计值，避免上报 0/0 触发服务端流量回绕误算。
 		netStat = *c.prevNet
 	} else {
 		netStat = sumNetCounters(netCounters, netFilter)
@@ -504,11 +527,16 @@ func finiteNonNegative(value float64) float64 {
 }
 
 func (c *Collector) sampleHostIdentityAt(now time.Time) (string, uint64, int) {
-	if !c.bootTimeOK {
+	refreshIdentity := c.hostProcs <= 0 || c.hostIdentityAt.IsZero() || now.Sub(c.hostIdentityAt) >= hostProcsRefreshInterval
+	if !c.bootTimeOK || refreshIdentity {
 		if bt, err := host.BootTime(); err == nil && bt > 0 {
-			c.bootTime = bt
-			c.bootTimeOK = true
-		} else {
+			// 周期刷新时忽略 ±2s 以内的取整抖动（macOS/Windows 的 now-uptime 换算常有 ±1s 摆动），
+			// 仅在真正发生 NTP 校时跳变时更新 bootTime，避免 UptimeSec 周期性倒退 1s 误触发流量回绕判定。
+			if !c.bootTimeOK || absDiffUint64(bt, c.bootTime) >= 3 {
+				c.bootTime = bt
+				c.bootTimeOK = true
+			}
+		} else if !c.bootTimeOK {
 			c.warnOnce("host.BootTime", err)
 		}
 	}
@@ -518,7 +546,7 @@ func (c *Collector) sampleHostIdentityAt(now time.Time) (string, uint64, int) {
 			uptime = uint64(secs)
 		}
 	}
-	if c.hostProcs <= 0 || now.Sub(c.hostIdentityAt) >= hostProcsRefreshInterval {
+	if refreshIdentity {
 		if hostInfo, err := host.Info(); err == nil && hostInfo != nil {
 			c.hostProcs = int(hostInfo.Procs)
 			c.hostHostnameFallback = hostInfo.Hostname
@@ -574,9 +602,9 @@ func (c *Collector) refreshStaticInfoAt(now time.Time, partitions []disk.Partiti
 	if initialized && now.Sub(updatedAt) < interval {
 		return false
 	}
-	if partitions == nil && strings.TrimSpace(c.hostRoot) == "" {
+	if partitions == nil && strings.TrimSpace(c.hostRoot) == "" && runtime.GOOS != "windows" {
 		var err error
-		partitions, err = disk.Partitions(false)
+		partitions, err = listLocalPartitions(nil)
 		c.warnOnce("disk.Partitions", err)
 	}
 	diskType := detectDiskType(partitions, c.hostRoot)
@@ -1037,12 +1065,43 @@ func (c *Collector) isAggregatingMaster(master string) bool {
 	return false
 }
 
+func absDiffUint64(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
+func isIndexedInterfaceName(lower, prefix string) bool {
+	if len(lower) <= len(prefix) || !strings.HasPrefix(lower, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(lower); i++ {
+		if lower[i] < '0' || lower[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func isVirtualInterface(name string) bool {
 	lower := normalizeInterfaceName(name)
+	if lower == "lo" || isIndexedInterfaceName(lower, "lo") {
+		return true
+	}
+	// macOS / BSD 虚拟隧道与内部 P2P 虚口（nan0 / gif0 / stf0）。
+	if isIndexedInterfaceName(lower, "nan") || isIndexedInterfaceName(lower, "gif") || isIndexedInterfaceName(lower, "stf") {
+		return true
+	}
 	virtualPrefixes := []string{
-		"lo", "loopback", "docker", "veth", "br-", "virbr", "vmnet", "utun",
-		"tun", "tap", "wg", "tailscale", "zt", "vboxnet", "ham", "bridge",
-		"awdl", "llw",
+		"loopback", "docker", "veth", "br-", "virbr", "vmnet", "vmenet",
+		"vnet", "utun", "tun", "tap", "wg", "wireguard", "wintun", "tailscale",
+		"zt", "zerotier", "vboxnet", "ham", "bridge", "awdl", "llw",
+		"cni", "flannel", "cali", "cilium", "podman", "kube-ipvs",
+		"lxcbr", "lxdbr", "incusbr", "dummy", "ifb",
+		"vethernet", "vmware network adapter", "virtualbox host-only",
+		"npcap loopback", "tap-windows",
+		"local area connection*", "本地连接*", "isatap", "teredo", "6to4",
 	}
 	for _, prefix := range virtualPrefixes {
 		if strings.HasPrefix(lower, prefix) {
@@ -1301,6 +1360,18 @@ func (c *Collector) readBlockDeviceSlaves(name string) []string {
 }
 
 func (c *Collector) collectDiskUsage(now time.Time, partitions []disk.PartitionStat) []DiskPartition {
+	if c.mountpointIsDir == nil {
+		c.mountpointIsDir = make(map[string]bool)
+	}
+	if c.blockDeviceTotal == nil {
+		c.blockDeviceTotal = make(map[string]uint64)
+	}
+	if c.mountpointDirCacheAt.IsZero() || now.Sub(c.mountpointDirCacheAt) >= partitionsRefreshInterval {
+		// 周期清理目录存在性负缓存与块设备容量缓存，确保后续新挂载分区与在线扩容可及时生效。
+		clear(c.mountpointIsDir)
+		clear(c.blockDeviceTotal)
+		c.mountpointDirCacheAt = now
+	}
 	var local []DiskPartition
 	if hostUsage := c.collectHostDiskUsage(now); len(hostUsage) > 0 {
 		local = hostUsage
@@ -1493,7 +1564,8 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 			usageStat.UsedPercent = percentOf(usageStat.Used, usageStat.Total)
 		} else {
 			total := resolvePartitionTotalCached(device, hostRoot, usageStat.Total, blockTotalCache)
-			if usageStat.Used > total {
+			// 多盘 Btrfs 池等场景下 statfs 总容量会大于单块成员设备容量，需保留 statfs 总量避免腰斩。
+			if usageStat.Used > total || usageStat.Total > total {
 				total = usageStat.Total
 			} else if total != usageStat.Total {
 				usageStat.UsedPercent = percentOf(usageStat.Used, total)
@@ -1504,6 +1576,8 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 		entryDevice := device
 		if deviceKey != device {
 			entryDevice = deviceKey
+		}
+		if device != "none" {
 			sharedPoolEntryIndex[deviceKey] = len(diskUsage)
 		}
 		diskUsage = append(diskUsage, DiskPartition{
@@ -1599,6 +1673,10 @@ var skipMountPrefixes = []string{
 	// apfsContainerDevice 去重，跳过 /System/Volumes/* 不会少算用户数据）。
 	"/Library/Developer/CoreSimulator",
 	"/System/Volumes",
+	"/private/var/run",
+	"/Volumes/.timemachine",
+	"/Volumes/com.apple.TimeMachine",
+	"/Volumes/com.apple.TimeMachine.localsnapshots",
 }
 
 var skipFilesystems = map[string]struct{}{
@@ -1660,10 +1738,17 @@ var skipFilesystems = map[string]struct{}{
 	"nullfs":   {},
 	"iso9660":  {},
 	"udf":      {},
+	"cdfs":     {},
+	"vboxsf":   {},
+	"vmhgfs":   {},
+	"prl_fs":   {},
 }
 
 func shouldSkipPartition(p disk.PartitionStat, statPath string, mountpointDirCache map[string]bool) bool {
 	if p.Mountpoint == "" || p.Mountpoint == "none" {
+		return true
+	}
+	if isWindowsSkippedPartition(p.Mountpoint) {
 		return true
 	}
 	mountpoint := filepath.Clean(strings.TrimSpace(p.Mountpoint))
@@ -1679,9 +1764,15 @@ func shouldSkipPartition(p disk.PartitionStat, statPath string, mountpointDirCac
 	if strings.HasPrefix(fstype, "fuse.") {
 		return true
 	}
+	if mountpoint != "/" && isLocalVirtualContainerMount(p.Device, p.Mountpoint, p.Fstype) {
+		return true
+	}
 	checkPath := strings.TrimSpace(statPath)
 	if checkPath == "" {
 		checkPath = p.Mountpoint
+	}
+	if runtime.GOOS == "windows" && len(checkPath) == 2 && checkPath[1] == ':' {
+		checkPath += `\`
 	}
 	if mountpointDirCache != nil {
 		if isDir, ok := mountpointDirCache[checkPath]; ok {

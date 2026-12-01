@@ -2,7 +2,10 @@
 
 package metrics
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestComputeFilesystemUsageBlockSizeAndUnderflow(t *testing.T) {
 	if _, err := computeFilesystemUsage(100, 50, 0); err == nil {
@@ -27,5 +30,14 @@ func TestComputeFilesystemUsageBlockSizeAndUnderflow(t *testing.T) {
 	}
 	if normal.Total != 1000*4096 || normal.Used != 750*4096 || normal.Free != 250*4096 {
 		t.Fatalf("unexpected normal usage: %+v", normal)
+	}
+
+	// Huge virtual cloud FUSE quotas must saturate instead of wrapping uint64.
+	huge, err := computeFilesystemUsage(math.MaxUint64/2, math.MaxUint64/4, 4096)
+	if err != nil {
+		t.Fatalf("computeFilesystemUsage huge quota failed: %v", err)
+	}
+	if huge.Total != math.MaxUint64 || huge.Used != math.MaxUint64 || huge.Free != math.MaxUint64 {
+		t.Fatalf("expected uint64 saturation for huge cloud quota, got %+v", huge)
 	}
 }

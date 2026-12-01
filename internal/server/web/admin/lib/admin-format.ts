@@ -96,13 +96,19 @@ export function nodeDiskPercent(
   let total = 0;
   let used = 0;
   for (const partition of stats?.disk || []) {
-    total += Number(partition?.total || 0);
-    used += Number(partition?.used || 0);
+    const partTotal = Number(partition?.total || 0);
+    const partUsed = Number(partition?.used || 0);
+    if (Number.isFinite(partTotal) && partTotal > 0) {
+      total += partTotal;
+    }
+    if (Number.isFinite(partUsed) && partUsed > 0) {
+      used += partUsed;
+    }
   }
   if (!Number.isFinite(total) || !Number.isFinite(used) || total <= 0) {
     return null;
   }
-  return (used / total) * 100;
+  return Math.min(100, Math.max(0, (used / total) * 100));
 }
 
 export function resolveNodeIdentitySummary(node: NodeView) {

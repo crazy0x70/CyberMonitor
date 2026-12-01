@@ -344,3 +344,22 @@ func TestResourceStoreDeleteAndClearAfterClose(t *testing.T) {
 		t.Fatalf("expected errNilResourceStore from Clear after Close, got %v", err)
 	}
 }
+
+func TestResourceSampleFromStatsSkipsZeroTotalMemoryError(t *testing.T) {
+	// Transient mem.VirtualMemory() failure emits Total=0, UsedPercent=0 -> memory sample must be skipped.
+	failedMem := resourceSampleFromStats(metrics.NodeStats{
+		CPU:    metrics.CPUInfo{UsagePercent: 25},
+		Memory: metrics.MemInfo{Total: 0, Used: 0, UsedPercent: 0},
+	})
+	if !failedMem.valid[0] || failedMem.valid[1] {
+		t.Fatalf("expected failed memory sample skipped while CPU stays valid, got valid=%v", failedMem.valid)
+	}
+
+	// Valid memory with 0% usage (Total > 0) or legacy fixture with UsedPercent > 0 remains valid.
+	validMem := resourceSampleFromStats(metrics.NodeStats{
+		Memory: metrics.MemInfo{Total: 16 * 1024 * 1024 * 1024, UsedPercent: 0},
+	})
+	if !validMem.valid[1] {
+		t.Fatalf("expected memory sample with Total>0 to remain valid")
+	}
+}

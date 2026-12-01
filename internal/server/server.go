@@ -1411,7 +1411,7 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 	if firstSeen.IsZero() {
 		firstSeen = now
 	}
-	acceptStats := shouldReplaceNodeStats(prev.Stats, stats)
+	acceptStats := shouldReplaceNodeStatsAt(prev, stats, now)
 	mergedStats := mergeNodeStatsStaticInfo(prev.Stats, stats)
 	var storedStats metrics.NodeStats
 	if acceptStats {
@@ -1421,6 +1421,16 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 		}
 	} else {
 		storedStats = cloneNodeStats(prev.Stats)
+		// 即使本帧因轻微乱序未替换动态指标，若携带更新的 DiskDetails 仍保留下来，
+		// 避免 Agent 收到 200 OK 并 ack 后在数天内不再重发硬盘详情。
+		if stats.DiskDetailsCollected && len(stats.DiskDetails) > 0 && stats.DiskDetailsUpdatedAt >= storedStats.DiskDetailsUpdatedAt {
+			storedStats.DiskDetails = cloneDiskDevices(stats.DiskDetails)
+			storedStats.DiskDetailsCollected = true
+			storedStats.DiskDetailsUpdatedAt = stats.DiskDetailsUpdatedAt
+			if strings.TrimSpace(storedStats.DiskType) == "" && strings.TrimSpace(stats.DiskType) != "" {
+				storedStats.DiskType = stats.DiskType
+			}
+		}
 	}
 	s.nodes[stats.NodeID] = NodeState{
 		Stats:     storedStats,
@@ -1531,6 +1541,11 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 	return updateReconciled, recoveryCandidate, nil
 }
 
+const (
+	nodeStatsClockRollbackThresholdSec = 30
+	nodeStatsStaleReplaceGrace         = 15 * time.Second
+)
+
 func shouldReplaceNodeStats(current, incoming metrics.NodeStats) bool {
 	if strings.TrimSpace(current.NodeID) == "" {
 		return true
@@ -1539,6 +1554,21 @@ func shouldReplaceNodeStats(current, incoming metrics.NodeStats) bool {
 		return true
 	}
 	return incoming.Timestamp >= current.Timestamp
+}
+
+func shouldReplaceNodeStatsAt(prev NodeState, incoming metrics.NodeStats, now time.Time) bool {
+	if shouldReplaceNodeStats(prev.Stats, incoming) {
+		return true
+	}
+	// Agent 发生 NTP 时钟大幅回拨（>30s）或服务端已超过 15s 未收到新样本时放行，
+	// 避免节点动态指标与硬盘详情在时钟回拨窗口内长期冻结。
+	if prev.Stats.Timestamp-incoming.Timestamp > nodeStatsClockRollbackThresholdSec {
+		return true
+	}
+	if !prev.LastSeen.IsZero() && now.Sub(prev.LastSeen) >= nodeStatsStaleReplaceGrace {
+		return true
+	}
+	return false
 }
 
 func mergeNodeStatsStaticInfo(current, incoming metrics.NodeStats) metrics.NodeStats {
@@ -1560,6 +1590,13 @@ func mergeNodeStatsStaticInfo(current, incoming metrics.NodeStats) metrics.NodeS
 			incoming.DiskType = current.DiskType
 		}
 		incoming.GPU = mergeGPUStaticInfo(current.GPU, incoming.GPU, incoming.GPUCollected)
+	} else {
+		if strings.TrimSpace(incoming.DiskType) == "" && strings.TrimSpace(current.DiskType) != "" {
+			incoming.DiskType = current.DiskType
+		}
+		if !incoming.GPUCollected && len(incoming.GPU) == 0 && len(current.GPU) > 0 {
+			incoming.GPU = cloneGPUInfos(current.GPU)
+		}
 	}
 	if !incoming.DiskDetailsCollected && (len(current.DiskDetails) > 0 || current.DiskDetailsCollected) {
 		incoming.DiskDetails = cloneDiskDevices(current.DiskDetails)

@@ -2,20 +2,35 @@
 
 package metrics
 
-import "github.com/shirou/gopsutil/v4/disk"
+import (
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
 
 var statFilesystemUsage = defaultStatFilesystemUsage
 
 func defaultStatFilesystemUsage(path string) (filesystemUsage, error) {
-	usage, err := disk.Usage(path)
+	target := strings.TrimSpace(path)
+	if len(target) == 2 && target[1] == ':' {
+		target += `\`
+	}
+	targetPtr, err := windows.UTF16PtrFromString(target)
 	if err != nil {
 		return filesystemUsage{}, err
 	}
+	var freeAvail, total, free uint64
+	if err := windows.GetDiskFreeSpaceEx(targetPtr, &freeAvail, &total, &free); err != nil {
+		return filesystemUsage{}, err
+	}
+	if free > total {
+		free = total
+	}
+	used := total - free
 	return filesystemUsage{
-		Total:       usage.Total,
-		Used:        usage.Used,
-		Free:        usage.Free,
-		UsedPercent: usage.UsedPercent,
-		Fstype:      usage.Fstype,
+		Total:       total,
+		Used:        used,
+		Free:        free,
+		UsedPercent: percentOf(used, total),
 	}, nil
 }

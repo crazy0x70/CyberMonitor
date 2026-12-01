@@ -2,15 +2,18 @@ package metrics
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	gnet "github.com/shirou/gopsutil/v4/net"
@@ -966,5 +969,1010 @@ func TestZFSQuotaDatasetDoesNotCapPoolFree(t *testing.T) {
 	}
 	if pool.Mountpoint != "/" {
 		t.Fatalf("expected pool mountpoint '/', got %q", pool.Mountpoint)
+	}
+}
+
+func TestClassifyMountedRemoteFilesystemExcludesOrbStackAndLocalVirtualMounts(t *testing.T) {
+	excluded := [][3]string{
+		// macOS OrbStack virtual container disk (allocated from main APFS disk)
+		{"OrbStack:/OrbStack", "/Users/repulse/OrbStack", "nfs"},
+		{"OrbStack:/OrbStack", "/Users/crazy0x70/OrbStack", "nfs"},
+		{"orbstack:/docker", "/Users/dev/OrbStack/docker", "nfs"},
+		{"127.0.0.1:/OrbStack", "/Users/repulse/OrbStack", "nfs"},
+		{"orbstack", "/home/alice/OrbStack", "fuse.orbstack"},
+		{"orbstack:/data", "/var/lib/orbstack/data", "nfs"},
+		// Hypervisor / VM shared folders & local encrypted/bind/union FUSE mounts
+		{"hostshare", "/mnt/mac", "virtiofs"},
+		{"hostshare", "/mnt/vm", "fuse.vmhgfs-fuse"},
+		{"shared", "/mnt/vbox", "vboxsf"},
+		{"prl", "/mnt/psf", "prl_fs"},
+		{"/data/enc", "/mnt/decrypted", "fuse.gocryptfs"},
+		{"/data/enc", "/mnt/encfs", "fuse.encfs"},
+		{"/data/src", "/mnt/bind", "fuse.bindfs"},
+		{"/mnt/disk1:/mnt/disk2", "/mnt/pool", "fuse.mergerfs"},
+		{"/mnt/disk1:/mnt/disk2", "/mnt/pool", "mergerfs"},
+		{"overlay", "/mnt/ov", "fuse.overlayfs"},
+		{"image.squashfs", "/mnt/sq", "fuse.squashfuse"},
+		// macOS Time Machine / Cryptex / WSL internal paths
+		{"/dev/disk5s1", "/private/var/run/com.apple.security.cryptexd/mnt/tvOS", "apfs"},
+		{"backup", "/Volumes/.timemachine/local", "nfs"},
+		{"wsl", "/mnt/wsl/docker-desktop", "9p"},
+	}
+	for _, tc := range excluded {
+		if dt, model, ok := classifyMountedRemoteFilesystem(tc[0], tc[1], tc[2]); ok {
+			t.Errorf("expected local/virtual mount %v to be excluded, got type=%q model=%q", tc, dt, model)
+		}
+	}
+
+	included := []struct {
+		dev, mp, fs string
+		wantType    string
+	}{
+		{"192.168.1.10:/volume1/media", "/Volumes/NAS", "nfs", "Network"},
+		{"//192.168.1.10/share", "/Volumes/SMB", "smbfs", "Network"},
+		{"onedrive:media", "/Volumes/OneDrive", "macfuse", "Cloud"},
+		{"rclone:bucket", "/Volumes/Rclone", "fuse-t", "Cloud"},
+		{"gdrive:", "/mnt/gdrive", "fuse.rclone", "Cloud"},
+		{"s3fs", "/mnt/s3", "fuse.s3fs", "Cloud"},
+		{"cloudfs", "/mnt/cd2", "fuse.cloudfs", "Cloud"},
+		{"user@host:/data", "/mnt/ssh", "fuse.sshfs", "Network"},
+	}
+	for _, tc := range included {
+		dt, _, ok := classifyMountedRemoteFilesystem(tc.dev, tc.mp, tc.fs)
+		if !ok || dt != tc.wantType {
+			t.Errorf("expected remote mount (%q,%q,%q) -> ok=true type=%q, got ok=%v type=%q", tc.dev, tc.mp, tc.fs, tc.wantType, ok, dt)
+		}
+	}
+}
+
+func TestWindowsProgramMountedLocalDrivesViaDosDeviceAndFallback(t *testing.T) {
+	t.Run("Program-mounted local disks with NTFS/FAT32 and custom labels shown via DosDevice", func(t *testing.T) {
+		// PowerShell returned PhysicalDrive0 (C:) only; native Win32 scanned all logical drives.
+		psQuery := windowsDiskQueryPayload{
+			PhysicalDisks: []windowsPhysicalDiskPayload{
+				{
+					DeviceID:     "0",
+					FriendlyName: "Samsung SSD 990 PRO 1TB",
+					BusType:      "17",
+					MediaType:    "4",
+					Size:         1_000_204_886_016,
+					Used:         300_000_000_000,
+					Free:         700_000_000_000,
+					PartTotal:    1_000_000_000_000,
+					System:       true,
+					DriveLetters: []string{"C"},
+				},
+			},
+			PhysicalAccessPaths: []string{`C:\PhysicalMount`},
+		}
+
+		scanned := []windowsLogicalDriveInfo{
+			// System physical drive already in PhysicalDisks.
+			{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+			// CloudDrive2 mounted as local disk with spoofed NTFS and Chinese label.
+			{Name: "D:", VolumeName: "媒体库", FileSystem: "NTFS", DosDevice: `\Device\CloudFS0`, DriveType: 3, Total: 10_000_000_000_000, Free: 6_000_000_000_000},
+			// rclone local mount via WinFsp with NTFS and custom label (generic \Device\Volume{GUID}).
+			{Name: "Z:", VolumeName: "MyMovies", FileSystem: "NTFS", DosDevice: `\Device\Volume{11111111-2222-3333-4444-555555555555}`, DriveType: 3, Total: 2_000_000_000_000, Free: 500_000_000_000},
+			// RaiDrive local disk via CBFS.
+			{Name: "R:", VolumeName: "Work", FileSystem: "NTFS", DosDevice: `\Device\CbFs0`, DriveType: 3, Total: 500_000_000_000, Free: 400_000_000_000},
+			// Google Drive for Desktop local disk.
+			{Name: "G:", VolumeName: "Google Drive", FileSystem: "FAT32", DosDevice: `\Device\GoogleDriveFS`, DriveType: 3, Total: 1_000_000_000_000, Free: 800_000_000_000},
+			// SMB network drive.
+			{Name: "Y:", VolumeName: "NAS", FileSystem: "NTFS", ProviderName: `\\192.168.1.10\share`, DosDevice: `\Device\LanmanRedirector\;Y:0000\192.168.1.10\share`, DriveType: 4, Total: 4_000_000_000_000, Free: 1_000_000_000_000},
+			// subst local directory alias must be excluded.
+			{Name: "X:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\??\C:\Users\dev`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000},
+			// Storage Spaces / Dynamic Disk volume not in physLetters must NOT be misclassified as Cloud.
+			{Name: "S:", VolumeName: "SpannedData", FileSystem: "NTFS", DosDevice: `\Device\HarddiskDmVolumes\PhysicalDmVolumes\BlockVolume1`, DriveType: 3, Total: 2_000_000_000_000, Free: 1_000_000_000_000},
+			// Physical folder mount already in PhysicalAccessPaths must be excluded from MountedDrives.
+			{Name: `C:\PhysicalMount`, VolumeName: "Data", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume4`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+			// Program-mounted folder volume via WinFsp must be included.
+			{Name: `C:\mnt\cloud`, VolumeName: "CloudFolder", FileSystem: "NTFS", DosDevice: `\Device\Volume{22222222-3333-4444-5555-666666666666}`, DriveType: 3, Total: 1_000_000_000_000, Free: 600_000_000_000},
+		}
+
+		reconciled := reconcileWindowsDiskQuery(psQuery, scanned, "C")
+		devices := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+		sortDiskDevices(devices)
+
+		// Expect: PhysicalDrive0 + 6 mounted drives (C:\mnt\cloud, D:, G:, R:, Y:, Z:) = 7 devices.
+		// X: (subst), S: (Dynamic Harddisk), C:\PhysicalMount (physical access path) must be excluded.
+		if len(devices) != 7 {
+			t.Fatalf("expected 7 devices (1 physical + 6 mounted), got %d: %+v", len(devices), devices)
+		}
+		if devices[0].Name != "PhysicalDrive0" || !devices[0].System || devices[0].Type != "NVMe" {
+			t.Fatalf("expected PhysicalDrive0 NVMe system disk first, got %+v", devices[0])
+		}
+		byName := make(map[string]DiskDevice, len(devices))
+		for _, d := range devices {
+			byName[d.Name] = d
+		}
+		for _, want := range []struct {
+			name     string
+			wantType string
+			wantUsed uint64
+		}{
+			{"D:", "Cloud", 4_000_000_000_000},
+			{"Z:", "Cloud", 1_500_000_000_000},
+			{"R:", "Cloud", 100_000_000_000},
+			{"G:", "Cloud", 200_000_000_000},
+			{"Y:", "Network", 3_000_000_000_000},
+			{`C:\mnt\cloud`, "Cloud", 400_000_000_000},
+		} {
+			got, ok := byName[want.name]
+			if !ok {
+				t.Fatalf("missing expected mounted drive %q in devices: %+v", want.name, devices)
+			}
+			if got.Type != want.wantType || got.Used != want.wantUsed || got.System {
+				t.Fatalf("unexpected device for %q: got %+v, want type=%q used=%d system=false", want.name, got, want.wantType, want.wantUsed)
+			}
+		}
+		for _, forbidden := range []string{"X:", "S:", `C:\PhysicalMount`} {
+			if _, exists := byName[forbidden]; exists {
+				t.Fatalf("did not expect %q in disk devices, got %+v", forbidden, byName[forbidden])
+			}
+		}
+		if primary := resolvePrimaryDiskType(devices); primary != "NVMe" {
+			t.Fatalf("expected primary disk type NVMe unaffected by mounted drives, got %q", primary)
+		}
+
+		// Native remote partition builder must also include all 6 mounted drives and exclude C:/X:/S:/C:\PhysicalMount.
+		parts, remoteDevs := collectWindowsMountedRemotePartitionsFromDrives(scanned)
+		if len(parts) != 6 || len(remoteDevs) != 6 {
+			t.Fatalf("expected 6 remote partitions & devices, got parts=%d devs=%d", len(parts), len(remoteDevs))
+		}
+	})
+
+	t.Run("PowerShell failure falls back to native Win32 physical + mounted drives", func(t *testing.T) {
+		scanned := []windowsLogicalDriveInfo{
+			// Two partitions on PhysicalDrive0 + one USB stick on PhysicalDrive1 + one CloudDrive2 drive.
+			{Name: "C:", VolumeName: "OS", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 200_000_000_000, Free: 100_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+			{Name: "D:", VolumeName: "Data", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume4`, DriveType: 3, Total: 300_000_000_000, Free: 200_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+			{Name: "U:", VolumeName: "USB", FileSystem: "exFAT", DosDevice: `\Device\HarddiskVolume5`, DriveType: 2, Total: 64_000_000_000, Free: 32_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 1},
+			{Name: "Z:", VolumeName: "115", FileSystem: "NTFS", DosDevice: `\Device\CloudFS0`, DriveType: 3, Total: 10_000_000_000_000, Free: 8_000_000_000_000},
+		}
+
+		reconciled := reconcileWindowsDiskQuery(windowsDiskQueryPayload{}, scanned, "C")
+		devices := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+		sortDiskDevices(devices)
+
+		if len(devices) != 3 {
+			t.Fatalf("expected 3 devices (PhysicalDrive0 + PhysicalDrive1 + Z:), got %d: %+v", len(devices), devices)
+		}
+		if devices[0].Name != "PhysicalDrive0" || !devices[0].System || devices[0].Total != 500_000_000_000 || devices[0].Used != 200_000_000_000 {
+			t.Fatalf("expected combined PhysicalDrive0 (C:+D:) system disk, got %+v", devices[0])
+		}
+		if devices[1].Name != "PhysicalDrive1" || devices[1].System || devices[1].Total != 64_000_000_000 {
+			t.Fatalf("expected USB PhysicalDrive1 not misclassified as Cloud, got %+v", devices[1])
+		}
+		if devices[2].Name != "Z:" || devices[2].Type != "Cloud" || devices[2].Used != 2_000_000_000_000 {
+			t.Fatalf("expected Z: Cloud drive at index 2, got %+v", devices[2])
+		}
+	})
+
+	t.Run("UTF-8 BOM in PowerShell JSON output is stripped cleanly", func(t *testing.T) {
+		rawWithBOM := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"PhysicalDisks":[{"DeviceId":"0","FriendlyName":"NVMe0","BusType":"17","MediaType":"4","Size":512000000000,"System":true,"DriveLetters":["C"]}],"PhysicalAccessPaths":["C:\\Data"]}`)...)
+		parsed, err := parseWindowsDiskQueryJSON(rawWithBOM)
+		if err != nil {
+			t.Fatalf("parseWindowsDiskQueryJSON with UTF-8 BOM failed: %v", err)
+		}
+		if len(parsed.PhysicalDisks) != 1 || parsed.PhysicalDisks[0].DeviceID != "0" || len(parsed.PhysicalAccessPaths) != 1 {
+			t.Fatalf("unexpected parsed payload: %+v", parsed)
+		}
+	})
+}
+
+func TestBtrfsRootMountpointOwnershipAndMultiDeviceTotal(t *testing.T) {
+	origStat := statFilesystemUsage
+	defer func() { statFilesystemUsage = origStat }()
+
+	homeDir := t.TempDir()
+	rootDir := t.TempDir()
+	hostRoot := t.TempDir()
+
+	// Single member block size = 1 TiB, while multi-device Btrfs pool statfs reports 2 TiB.
+	const tib = uint64(1024 * 1024 * 1024 * 1024)
+	writeTestFile(t, filepath.Join(hostRoot, "sys/class/block/sda1/size"), "2147483648\n") // 1 TiB in 512B sectors
+
+	statFilesystemUsage = func(path string) (filesystemUsage, error) {
+		return filesystemUsage{
+			Total:       2 * tib,
+			Used:        500 * 1024 * 1024 * 1024,
+			Free:        2*tib - 500*1024*1024*1024,
+			UsedPercent: 25,
+			Fstype:      "btrfs",
+		}, nil
+	}
+
+	candidates := []mountCandidate{
+		{Device: "/dev/sda1", Mountpoint: "/home", Fstype: "btrfs", StatPath: homeDir},
+		{Device: "/dev/sda1", Mountpoint: "/", Fstype: "btrfs", StatPath: rootDir},
+	}
+
+	got := collectPartitionUsageCached(candidates, hostRoot, make(map[string]bool), make(map[string]uint64))
+	if len(got) != 1 {
+		t.Fatalf("expected 1 deduplicated btrfs entry, got %d: %+v", len(got), got)
+	}
+	if got[0].Mountpoint != "/" {
+		t.Fatalf("expected '/' to claim mountpoint ownership over earlier '/home', got %q", got[0].Mountpoint)
+	}
+	if got[0].Total != 2*tib {
+		t.Fatalf("expected multi-device btrfs statfs total %d preserved, got %d", 2*tib, got[0].Total)
+	}
+}
+
+func TestVirtualInterfaceExcludesOrbStackAndWindowsVirtualAdapters(t *testing.T) {
+	virtual := []string{
+		"lo", "lo0", "lo1", "Loopback Pseudo-Interface 1",
+		"vmenet0", "vmenet3", "nan0", "gif0", "stf0", "vnet0", "cni0", "flannel.1",
+		"cali1234", "cilium_host", "podman0", "kube-ipvs0", "lxcbr0", "lxdbr0",
+		"incusbr0", "dummy0", "ifb0",
+		"vEthernet (WSL)", "vEthernet (Default Switch)",
+		"VMware Network Adapter VMnet8", "VirtualBox Host-Only Network",
+		"Npcap Loopback Adapter", "ZeroTier One [abc]", "Wintun Userspace Tunnel",
+		"WireGuard Tunnel", "TAP-Windows Adapter V9",
+		"Local Area Connection* 10", "本地连接* 10", "isatap.{1234}", "Teredo Tunneling Pseudo-Interface",
+	}
+	for _, iface := range virtual {
+		if !isVirtualInterface(iface) {
+			t.Errorf("expected virtual interface %q to be excluded", iface)
+		}
+	}
+
+	realIfaces := []string{
+		"en0", "eth0", "ens33", "enp3s0", "Ethernet", "Wi-Fi", "WLAN", "bond0", "nan_custom_nic",
+		"Local Area Connection", "Local Area Connection 2", "本地连接",
+	}
+	for _, iface := range realIfaces {
+		if isVirtualInterface(iface) {
+			t.Errorf("expected physical interface %q to be included", iface)
+		}
+	}
+}
+
+func TestWindowsSubstVsUNCDosDeviceAndVirtualDiskIOCTLCollision(t *testing.T) {
+	// True subst aliases must be rejected.
+	for _, dos := range []string{`\??\C:\Users\dev`, `\??\D:`, `\Device\CdRom0`, `\Device\Ramdisk0`} {
+		if !isWindowsSubstOrSystemDosDevice(dos) {
+			t.Errorf("expected %q to be treated as subst/system device", dos)
+		}
+	}
+	// \??\UNC\... and \??\Volume{...} (WebDAV / RaiDrive / WinFsp / Dokan) must NOT be treated as subst.
+	for _, dos := range []string{`\??\UNC\127.0.0.1@5244\dav`, `\??\Volume{11111111-2222-3333-4444-555555555555}`, `\Device\ImDisk0`, `\Device\CloudFS0`} {
+		if isWindowsSubstOrSystemDosDevice(dos) {
+			t.Errorf("expected %q NOT to be treated as subst/system device", dos)
+		}
+	}
+
+	psQuery := windowsDiskQueryPayload{
+		PhysicalDisks: []windowsPhysicalDiskPayload{
+			{
+				DeviceID:     "0",
+				FriendlyName: "Samsung SSD 990 PRO 1TB",
+				BusType:      "17",
+				MediaType:    "4",
+				Size:         1_000_000_000_000,
+				Used:         300_000_000_000,
+				Free:         700_000_000_000,
+				PartTotal:    1_000_000_000_000,
+				System:       true,
+				DriveLetters: windowsStringSlice{"C"},
+			},
+			// Physical disk claimed by PowerShell (e.g. Dynamic/RAID disk without \Device\Harddisk DosDevice).
+			{
+				DeviceID:     "1",
+				FriendlyName: "RAID Array",
+				BusType:      "RAID",
+				MediaType:    "4",
+				Size:         2_000_000_000_000,
+				Used:         500_000_000_000,
+				Free:         1_500_000_000_000,
+				PartTotal:    2_000_000_000_000,
+				DriveLetters: windowsStringSlice{"E"},
+			},
+		},
+	}
+
+	scanned := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		// Custom RAID disk whose DosDevice is non-Harddisk but already claimed by PowerShell PhysicalDisk 1.
+		{Name: "E:", VolumeName: "Array", FileSystem: "NTFS", DosDevice: `\Device\RaidVol0`, DriveType: 3, Total: 2_000_000_000_000, Free: 1_500_000_000_000},
+		// ImDisk / virtual disk returning IOCTL DeviceNumber=0 must NOT be swallowed into PhysicalDrive0.
+		{Name: "M:", VolumeName: "VirtualData", FileSystem: "NTFS", DosDevice: `\Device\ImDisk0`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		// WebDAV / OpenList mapped via \??\UNC\... must NOT be falsely skipped as subst.
+		{Name: "W:", VolumeName: "OpenList", FileSystem: "WebDAV", DosDevice: `\??\UNC\127.0.0.1@5244\dav`, DriveType: 3, Total: 4_000_000_000_000, Free: 3_000_000_000_000},
+		// WinFsp/Dokan volume mapped via \??\Volume{...} returning DRIVE_UNKNOWN (0).
+		{Name: "V:", VolumeName: "CloudVol", FileSystem: "NTFS", DosDevice: `\??\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}`, DriveType: 0, Total: 1_000_000_000_000, Free: 400_000_000_000},
+		// Real subst drive must be excluded.
+		{Name: "X:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\??\C:\temp`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000},
+	}
+
+	reconciled := reconcileWindowsDiskQuery(psQuery, scanned, "C")
+	devices := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+	sortDiskDevices(devices)
+
+	byName := make(map[string]DiskDevice, len(devices))
+	for _, d := range devices {
+		byName[d.Name] = d
+	}
+	if len(devices) != 5 {
+		t.Fatalf("expected 5 devices (PhysicalDrive0, PhysicalDrive1, M:, V:, W:), got %d: %+v", len(devices), devices)
+	}
+	for _, want := range []string{"PhysicalDrive0", "PhysicalDrive1", "M:", "V:", "W:"} {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("missing expected device %q in %+v", want, devices)
+		}
+	}
+	for _, forbidden := range []string{"E:", "X:"} {
+		if _, exists := byName[forbidden]; exists {
+			t.Fatalf("expected %q excluded from mounted devices, got %+v", forbidden, byName[forbidden])
+		}
+	}
+
+	// Verify collector physical drive keys prevent E: from being duplicated during 30s remote sync.
+	c := NewCollector("win", "win", "", nil)
+	c.setWindowsPhysDriveKeys(reconciled)
+	parts, remoteDevs := collectWindowsMountedRemotePartitionsExcluding(scanned, c.snapshotWindowsPhysDriveKeys())
+	if len(parts) != 3 || len(remoteDevs) != 3 {
+		t.Fatalf("expected 3 remote drives (M:, V:, W:) excluding E:/C:/X:, got parts=%d devs=%+v", len(parts), remoteDevs)
+	}
+}
+
+func TestWindowsDiskQueryScriptEncodingAndSingleStringDriveLetters(t *testing.T) {
+	if strings.Contains(windowsDiskQueryScript, `"`) {
+		t.Fatalf("windowsDiskQueryScript must not contain double quotes that break Windows PowerShell quoting")
+	}
+
+	// Verify UTF-16LE Base64 round-trip of encodePowerShellCommand.
+	sample := "Write-Output 'ok' # 中文"
+	encoded := encodePowerShellCommand(sample)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(raw)%2 != 0 {
+		t.Fatalf("invalid base64 UTF-16LE output: err=%v len=%d", err, len(raw))
+	}
+	u16 := make([]uint16, len(raw)/2)
+	for i := range u16 {
+		u16[i] = uint16(raw[i*2]) | uint16(raw[i*2+1])<<8
+	}
+	if decoded := string(utf16.Decode(u16)); decoded != sample {
+		t.Fatalf("UTF-16LE round-trip mismatch: got %q, want %q", decoded, sample)
+	}
+
+	// PowerShell 5.1 can emit a single string or null for DriveLetters.
+	jsonRaw := []byte(`{"PhysicalDisks":{"DeviceId":"0","FriendlyName":"Disk0","Size":500000000000,"System":true,"DriveLetters":"C"},"PhysicalAccessPaths":"C:\\Data"}`)
+	parsed, err := parseWindowsDiskQueryJSON(jsonRaw)
+	if err != nil {
+		t.Fatalf("parseWindowsDiskQueryJSON failed on single-string DriveLetters: %v", err)
+	}
+	if len(parsed.PhysicalDisks) != 1 || len(parsed.PhysicalDisks[0].DriveLetters) != 1 || parsed.PhysicalDisks[0].DriveLetters[0] != "C" {
+		t.Fatalf("unexpected DriveLetters: %+v", parsed.PhysicalDisks)
+	}
+	if len(parsed.PhysicalAccessPaths) != 1 || parsed.PhysicalAccessPaths[0] != `C:\Data` {
+		t.Fatalf("unexpected PhysicalAccessPaths: %+v", parsed.PhysicalAccessPaths)
+	}
+}
+
+func TestMacOSTimeMachineLocalSnapshotsAndLocalVirtualMountsInShouldSkipPartition(t *testing.T) {
+	tmSnapshot := "/Volumes/com.apple.TimeMachine.localsnapshots/Backups.backupdb/Mac/2026-01-01"
+	if !shouldSkipPartition(disk.PartitionStat{
+		Device:     "/dev/disk3s1",
+		Mountpoint: tmSnapshot,
+		Fstype:     "apfs",
+	}, tmSnapshot, nil) {
+		t.Fatalf("expected macOS Time Machine local snapshot to be skipped in shouldSkipPartition")
+	}
+	if _, _, ok := classifyMountedRemoteFilesystem("backup", tmSnapshot, "nfs"); ok {
+		t.Fatalf("expected macOS Time Machine local snapshot to be skipped in classifyMountedRemoteFilesystem")
+	}
+
+	// localhost:/OrbStack mounted at a custom path must still be excluded.
+	if _, _, ok := classifyMountedRemoteFilesystem("localhost:/OrbStack", "/Volumes/OrbStack", "nfs"); ok {
+		t.Fatalf("expected localhost:/OrbStack at custom path to be excluded")
+	}
+
+	// Non-fuse local virtual/encrypted/union mounts must be skipped in shouldSkipPartition too.
+	tempDir := t.TempDir()
+	for _, tc := range []struct {
+		dev, mp, fs string
+	}{
+		{"/home/.ecryptfs", "/home/alice", "ecryptfs"},
+		{"/mnt/a:/mnt/b", "/mnt/pool", "mergerfs"},
+		{"C:\\", "/mnt/c", "drvfs"},
+		{"OrbStack:/OrbStack", "/Users/repulse/OrbStack", "nfs"},
+	} {
+		if !shouldSkipPartition(disk.PartitionStat{
+			Device:     tc.dev,
+			Mountpoint: tc.mp,
+			Fstype:     tc.fs,
+		}, tempDir, nil) {
+			t.Errorf("expected local virtual mount %+v to be skipped in shouldSkipPartition", tc)
+		}
+	}
+}
+
+func TestConcurrentRemoteMountProbingDoesNotStarveHealthyMount(t *testing.T) {
+	origUsage := remoteMountUsageStat
+
+	hostRoot := t.TempDir()
+	hungDir := filepath.Join(hostRoot, "mnt", "hung-nfs")
+	healthyDir := filepath.Join(hostRoot, "mnt", "healthy-rclone")
+	if err := os.MkdirAll(hungDir, 0o755); err != nil {
+		t.Fatalf("mkdir hungDir: %v", err)
+	}
+	if err := os.MkdirAll(healthyDir, 0o755); err != nil {
+		t.Fatalf("mkdir healthyDir: %v", err)
+	}
+	mountinfo := strings.Join([]string{
+		"100 1 0:50 / /mnt/hung-nfs rw - nfs4 10.0.0.99:/export rw",
+		"101 1 0:51 / /mnt/healthy-rclone rw - fuse.rclone gdrive:media rw",
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(hostRoot, "proc", "1", "mountinfo"), mountinfo)
+
+	releaseHung := make(chan struct{})
+	hungDone := make(chan struct{})
+	var hungOnce sync.Once
+	remoteMountUsageStat = func(path string) (*disk.UsageStat, error) {
+		if strings.Contains(path, "hung-nfs") {
+			<-releaseHung
+			hungOnce.Do(func() { close(hungDone) })
+			return nil, context.DeadlineExceeded
+		}
+		return &disk.UsageStat{Path: path, Total: 500_000_000_000, Used: 100_000_000_000, Free: 400_000_000_000}, nil
+	}
+	defer func() {
+		close(releaseHung)
+		select {
+		case <-hungDone:
+		case <-time.After(time.Second):
+		}
+		remoteMountUsageStat = origUsage
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	devs := collectMountedRemoteDiskDevices(ctx, hostRoot)
+	if len(devs) != 1 || devs[0].Name != "/mnt/healthy-rclone" || devs[0].Type != "Cloud" {
+		t.Fatalf("expected healthy mount to succeed concurrently despite hung mount ahead of it, got %+v", devs)
+	}
+}
+
+func TestLiveDarwinHostExcludesOrbStack(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only live check")
+	}
+	c := NewCollector("darwin-live", "darwin-live", "", nil)
+	stats := c.Collect()
+	for _, part := range stats.Disk {
+		combined := strings.ToLower(part.Device + " " + part.Mountpoint)
+		if strings.Contains(combined, "orbstack") {
+			t.Fatalf("expected OrbStack excluded from stats.Disk, got %+v", part)
+		}
+	}
+	devs, primary := c.CollectDiskDetails(context.Background())
+	if len(devs) == 0 {
+		t.Fatalf("expected at least 1 physical disk on macOS")
+	}
+	for _, d := range devs {
+		combined := strings.ToLower(d.Name + " " + d.Model)
+		if strings.Contains(combined, "orbstack") {
+			t.Fatalf("expected OrbStack excluded from DiskDetails, got %+v", d)
+		}
+	}
+	if primary == "" {
+		t.Logf("note: primary disk type empty on this macOS host, devs=%+v", devs)
+	}
+}
+
+func TestWindowsUserSessionHelpersAndLocalPhysicalFilter(t *testing.T) {
+	t.Run("Logon LUID directory name validation", func(t *testing.T) {
+		valid := []string{"00000000-000a1b2c", "00000000-000003e7", "1-a", "ABCDEF01-23456789"}
+		for _, name := range valid {
+			if !isWindowsLogonLUIDName(name) {
+				t.Errorf("expected valid LUID %q", name)
+			}
+		}
+		invalid := []string{"", "GLOBAL", "00000000", "00000000-", "-00000001", "000000000-00000001", "00000000-zzzz", "00000000-00000001-0000", `..\foo`}
+		for _, name := range invalid {
+			if isWindowsLogonLUIDName(name) {
+				t.Errorf("expected invalid LUID %q", name)
+			}
+		}
+	})
+
+	t.Run("Extract UNC path and infer drive type from NT DosDevice", func(t *testing.T) {
+		cases := []struct {
+			dos      string
+			wantUNC  string
+			wantType int
+		}{
+			{`\??\UNC\127.0.0.1@5244\dav`, `\\127.0.0.1@5244\dav`, 4},
+			{`\GLOBAL??\UNC\nas.local\share`, `\\nas.local\share`, 4},
+			{`\Device\LanmanRedirector\;Y:00000000000a1b2c\192.168.1.10\media`, `\\192.168.1.10\media`, 4},
+			{`\Device\WebDavRedirector\;W:00000000000a1b2c\dav.example.com@SSL\files`, `\\dav.example.com@SSL\files`, 4},
+			{`\Device\Mup\;Z:00000000000a1b2c\rclone\onedrive`, `\\rclone\onedrive`, 4},
+			{`\Device\Mup\10.0.0.5\share`, `\\10.0.0.5\share`, 4},
+			{`\Device\WinFsp.Net\;R:00000000000a1b2c\cloud\bucket`, `\\cloud\bucket`, 4},
+			{`\Device\LanmanRedirector\;Y:00000000`, "", 4},
+			{`\Device\CloudFS0`, "", 3},
+			{`\Device\Volume{11111111-2222-3333-4444-555555555555}`, "", 3},
+			{"", "", 3},
+		}
+		for _, tc := range cases {
+			if got := extractWindowsUNCFromDosDevice(tc.dos); got != tc.wantUNC {
+				t.Errorf("extractWindowsUNCFromDosDevice(%q) = %q, want %q", tc.dos, got, tc.wantUNC)
+			}
+			if got := inferWindowsDriveTypeFromDosDevice(tc.dos); got != tc.wantType {
+				t.Errorf("inferWindowsDriveTypeFromDosDevice(%q) = %d, want %d", tc.dos, got, tc.wantType)
+			}
+		}
+	})
+
+	t.Run("Local physical candidate excludes cloud, network, subst, and shadow copies from 1s heartbeat", func(t *testing.T) {
+		physKeys := map[string]struct{}{
+			"C:": {},
+			"E:": {},
+			"X:": {}, // Even if mistakenly present, subst must still be rejected.
+		}
+		physical := []struct {
+			key string
+			dos string
+		}{
+			{"C:", `\Device\HarddiskVolume3`},
+			{"D:", `\Device\HarddiskVolume4`},
+			{"F:", `\Device\Harddisk0\Partition1`},
+			{"S:", `\Device\HarddiskDmVolumes\PhysicalDmVolumes\BlockVolume1`},
+			{"E:", `\Device\RaidVol0`}, // Claimed by PowerShell PhysicalDisks.
+		}
+		for _, tc := range physical {
+			if !isWindowsLocalPhysicalCandidate(tc.key, tc.dos, physKeys) {
+				t.Errorf("expected local physical candidate (%q, %q) = true", tc.key, tc.dos)
+			}
+		}
+
+		nonPhysical := []struct {
+			key string
+			dos string
+		}{
+			{"Z:", `\Device\CloudFS0`},
+			{"R:", `\Device\Volume{11111111-2222-3333-4444-555555555555}`},
+			{"M:", `\Device\CbFs0`},
+			{"Y:", `\Device\LanmanRedirector\;Y:0000\192.168.1.10\media`},
+			{"W:", `\??\UNC\127.0.0.1@5244\dav`},
+			{"Q:", `\Device\HarddiskVirtual0`},
+			{"K:", ""},
+			{"X:", `\??\C:\Users\dev`},
+			{"X:", `\GLOBAL??\C:\Users\dev`},
+			{"V:", `\Device\HarddiskVolumeShadowCopy1`},
+			{"O:", `\Device\CdRom0`},
+			{"P:", `\Device\Ramdisk0`},
+			{"E:", `\Device\RaidVol0`}, // Not physical before physKeys populated (checked with nil below).
+		}
+		for i, tc := range nonPhysical {
+			keys := physKeys
+			if i == len(nonPhysical)-1 {
+				keys = nil
+			}
+			if isWindowsLocalPhysicalCandidate(tc.key, tc.dos, keys) {
+				t.Errorf("expected non-physical candidate (%q, %q) = false", tc.key, tc.dos)
+			}
+		}
+	})
+}
+
+func TestWindowsVerifiedUnownedAndZeroTotalMountedDrives(t *testing.T) {
+	psQuery := windowsDiskQueryPayload{
+		PhysicalDisks: []windowsPhysicalDiskPayload{
+			{
+				DeviceID:     "0",
+				FriendlyName: "Samsung SSD 990 PRO 1TB",
+				BusType:      "17",
+				MediaType:    "4",
+				Size:         1_000_000_000_000,
+				Used:         300_000_000_000,
+				Free:         700_000_000_000,
+				PartTotal:    1_000_000_000_000,
+				System:       true,
+				DriveLetters: windowsStringSlice{"C"},
+			},
+		},
+	}
+
+	scanned := []windowsLogicalDriveInfo{
+		// Owned physical drive.
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		// Verified unowned DRIVE_FIXED with empty DosDevice and custom NTFS label (no hardcoded keyword).
+		{Name: "K:", VolumeName: "我的影音盘", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 1_000_000_000_000, Free: 400_000_000_000},
+		// Verified unowned third-party virtual disk using \Device\HarddiskVolume99 that failed IOCTL.
+		{Name: "H:", VolumeName: "EncryptedVault", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume99`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
+		// Verified unowned virtual disk using non-standard \Device\HarddiskVirtual0.
+		{Name: "Q:", VolumeName: "CustomMount", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVirtual0`, DriveType: 3, Total: 200_000_000_000, Free: 100_000_000_000},
+		// Verified unowned DRIVE_REMOVABLE program mount with empty DosDevice.
+		{Name: "U:", VolumeName: "MountTool", FileSystem: "NTFS", DosDevice: "", DriveType: 2, Total: 1_000_000_000_000, Free: 800_000_000_000},
+		// Zero-total mounted cloud drive (e.g. quota-less S3/OpenList) with valid volume info -> show in DiskDetails, omit from stats.Disk.
+		{Name: "Z:", VolumeName: "OpenList", FileSystem: "WinFsp", DosDevice: `\Device\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}`, DriveType: 3, Total: 0, Free: 0},
+		{Name: "O:", VolumeName: "S3Mount", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 0, Free: 0},
+		// Empty removable slots must NOT appear in DiskDetails or stats.Disk.
+		{Name: "E:", VolumeName: "", FileSystem: "", DosDevice: "", DriveType: 2, Total: 0, Free: 0},
+		{Name: "F:", VolumeName: "SDCard", FileSystem: "FAT32", DosDevice: `\Device\HarddiskVolume8`, DriveType: 2, Total: 0, Free: 0},
+		{Name: "G:", VolumeName: "CardReader", FileSystem: "FAT32", DosDevice: "", DriveType: 2, Total: 0, Free: 0},
+		// Dynamic disk and VSS shadow copy must remain excluded.
+		{Name: "S:", VolumeName: "SpannedData", FileSystem: "NTFS", DosDevice: `\Device\HarddiskDmVolumes\PhysicalDmVolumes\BlockVolume1`, DriveType: 3, Total: 2_000_000_000_000, Free: 1_000_000_000_000},
+		{Name: "V:", VolumeName: "Shadow", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolumeShadowCopy1`, DriveType: 3, Total: 1_000_000_000_000, Free: 500_000_000_000},
+	}
+
+	reconciled := reconcileWindowsDiskQuery(psQuery, scanned, "C")
+	devices := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+	sortDiskDevices(devices)
+
+	byName := make(map[string]DiskDevice, len(devices))
+	for _, d := range devices {
+		byName[d.Name] = d
+	}
+	wantPresent := []string{"PhysicalDrive0", "K:", "H:", "Q:", "U:", "Z:", "O:"}
+	if len(devices) != len(wantPresent) {
+		t.Fatalf("expected %d devices (%v), got %d: %+v", len(wantPresent), wantPresent, len(devices), devices)
+	}
+	for _, name := range wantPresent {
+		if _, ok := byName[name]; !ok {
+			t.Fatalf("missing expected device %q in %+v", name, devices)
+		}
+	}
+	for _, forbidden := range []string{"E:", "F:", "G:", "S:", "V:"} {
+		if _, exists := byName[forbidden]; exists {
+			t.Fatalf("did not expect %q in DiskDetails, got %+v", forbidden, byName[forbidden])
+		}
+	}
+	if byName["Z:"].Total != 0 || byName["Z:"].Type != "Cloud" || byName["O:"].Total != 0 || byName["O:"].Type != "Cloud" {
+		t.Fatalf("expected zero-total mounted cloud drives Z:/O: preserved in DiskDetails, got Z=%+v O=%+v", byName["Z:"], byName["O:"])
+	}
+
+	// Periodic 30s remote sync with windowsPhysDriveKeys must match DiskDetails mounted drives
+	// and exclude zero-total drives (Z:, O:) from stats.Disk partitions.
+	c := NewCollector("win-unowned", "win-unowned", "", nil)
+	c.setWindowsPhysDriveKeys(reconciled)
+	parts, remoteDevs := collectWindowsMountedRemotePartitionsExcluding(scanned, c.snapshotWindowsPhysDriveKeys())
+	if len(remoteDevs) != 6 {
+		t.Fatalf("expected 6 remote devices (H:, K:, O:, Q:, U:, Z:), got %d: %+v", len(remoteDevs), remoteDevs)
+	}
+	if len(parts) != 4 {
+		t.Fatalf("expected 4 non-zero partitions in stats.Disk (H:, K:, Q:, U:), got %d: %+v", len(parts), parts)
+	}
+	for _, p := range parts {
+		if p.Mountpoint == "Z:" || p.Mountpoint == "O:" {
+			t.Fatalf("zero-total mounted drive %q must not pollute stats.Disk: %+v", p.Mountpoint, p)
+		}
+	}
+
+	// When PowerShell failed completely (hadPhysInventory=false), an unowned \Device\HarddiskVolume99
+	// without cloud markers must NOT be misclassified as Cloud, while \Device\HarddiskVirtual0 still is.
+	psFailedReconciled := reconcileWindowsDiskQuery(windowsDiskQueryPayload{}, scanned, "C")
+	psFailedDevs := buildWindowsDiskDevices(context.Background(), psFailedReconciled, nil, nil, "")
+	psFailedByName := make(map[string]DiskDevice, len(psFailedDevs))
+	for _, d := range psFailedDevs {
+		psFailedByName[d.Name] = d
+	}
+	if _, exists := psFailedByName["H:"]; exists {
+		t.Fatalf("when PowerShell failed, unowned \\Device\\HarddiskVolume99 without cloud markers should not be misclassified as Cloud: %+v", psFailedByName["H:"])
+	}
+	if _, exists := psFailedByName["Q:"]; !exists {
+		t.Fatalf("expected non-standard \\Device\\HarddiskVirtual0 Q: still detected when PowerShell failed, got %+v", psFailedDevs)
+	}
+}
+
+func TestSyncRemoteDiskCacheFromDetailsPreventsStaleOverwriteAndCancelledUpdate(t *testing.T) {
+	c := NewCollector("sync-cache", "sync-cache", "", nil)
+	t0 := time.Now().Add(-5 * time.Second)
+	// Simulate tick-1 empty fast-probe result cached before CollectDiskDetails finishes.
+	c.remoteDiskMu.Lock()
+	c.remoteDiskAt = t0
+	c.remoteDiskCache = nil
+	c.remoteDiskDevices = nil
+	c.remoteDiskMu.Unlock()
+
+	freshMounted := []DiskDevice{
+		{Name: "Z:", Model: "OpenList · NTFS", Type: "Cloud", Total: 2_000_000_000_000, Used: 500_000_000_000, Free: 1_500_000_000_000, UsedPercent: 25},
+		{Name: "O:", Model: "S3 · WinFsp", Type: "Cloud", Total: 0, Used: 0, Free: 0, UsedPercent: 0},
+	}
+	t1 := time.Now()
+	c.syncRemoteDiskCacheFromDetails(freshMounted, true, t1)
+
+	if !c.HasCollectedDiskDetails() {
+		t.Fatalf("expected HasCollectedDiskDetails=true after sync")
+	}
+	devs, ok := c.MountedRemoteDiskDevices()
+	if !ok || len(devs) != 2 || devs[0].Name != "Z:" || devs[1].Name != "O:" {
+		t.Fatalf("expected synced MountedRemoteDiskDevices [Z:, O:], got ok=%v devs=%+v", ok, devs)
+	}
+	parts := c.sampleMountedRemotePartitionsAt(t1.Add(time.Second))
+	if len(parts) != 1 || parts[0].Mountpoint != "Z:" || parts[0].Total != 2_000_000_000_000 {
+		t.Fatalf("expected stats.Disk remote cache immediately populated with Z: (excluding zero-total O:), got %+v", parts)
+	}
+
+	// Verify cancelled CollectDiskDetails does not overwrite fresh remote cache.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = c.CollectDiskDetails(cancelledCtx)
+	devsAfterCancel, okAfterCancel := c.MountedRemoteDiskDevices()
+	if !okAfterCancel || len(devsAfterCancel) != 2 {
+		t.Fatalf("cancelled CollectDiskDetails must not wipe remoteDiskDevices, got ok=%v devs=%+v", okAfterCancel, devsAfterCancel)
+	}
+
+	// Verify an older in-flight async remote refresh cannot overwrite newer CollectDiskDetails results.
+	origUsage := remoteMountUsageStat
+	defer func() { remoteMountUsageStat = origUsage }()
+
+	hostRoot := t.TempDir()
+	staleDir := filepath.Join(hostRoot, "mnt", "stale-cloud")
+	if err := os.MkdirAll(staleDir, 0o755); err != nil {
+		t.Fatalf("mkdir staleDir: %v", err)
+	}
+	writeTestFile(t, filepath.Join(hostRoot, "proc", "1", "mountinfo"), "100 1 0:50 / /mnt/stale-cloud rw - fuse.rclone stale:bucket rw\n")
+
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	remoteMountUsageStat = func(path string) (*disk.UsageStat, error) {
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		<-releaseProbe
+		return &disk.UsageStat{Path: path, Total: 100_000_000, Used: 50_000_000, Free: 50_000_000}, nil
+	}
+
+	c2 := NewCollector("gen-race", "gen-race", hostRoot, nil)
+	c2.remoteDiskMu.Lock()
+	c2.remoteDiskAt = time.Now().Add(-2 * remoteDiskRefreshInterval)
+	c2.remoteDiskMu.Unlock()
+
+	// Kick off async background refresh (captures older remoteDiskGen).
+	_ = c2.sampleMountedRemotePartitionsAt(time.Now())
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected async remote refresh goroutine to start")
+	}
+
+	// CollectDiskDetails completes while older async refresh is still in flight.
+	c2.syncRemoteDiskCacheFromDetails([]DiskDevice{
+		{Name: "/mnt/fresh-cloud", Model: "fresh:bucket", Type: "Cloud", Total: 900_000_000, Used: 100_000_000, Free: 800_000_000, UsedPercent: 11.1},
+	}, true, time.Now())
+
+	// Release older async refresh and wait for it to finish.
+	close(releaseProbe)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c2.remoteDiskMu.RLock()
+		refreshing := c2.remoteDiskRefreshing
+		c2.remoteDiskMu.RUnlock()
+		if !refreshing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	gotDevs, gotOK := c2.MountedRemoteDiskDevices()
+	if !gotOK || len(gotDevs) != 1 || gotDevs[0].Name != "/mnt/fresh-cloud" {
+		t.Fatalf("stale async refresh overwrote newer CollectDiskDetails remote cache: ok=%v devs=%+v", gotOK, gotDevs)
+	}
+}
+
+func TestCollectorMountpointIsDirNegativeCacheExpires(t *testing.T) {
+	origStat := statFilesystemUsage
+	defer func() { statFilesystemUsage = origStat }()
+
+	baseDir := t.TempDir()
+	lateMount := filepath.Join(baseDir, "late-mounted-disk")
+	const gib = uint64(1024 * 1024 * 1024)
+	statFilesystemUsage = func(path string) (filesystemUsage, error) {
+		if path == lateMount {
+			return filesystemUsage{
+				Total:       100 * gib,
+				Used:        25 * gib,
+				Free:        75 * gib,
+				UsedPercent: 25,
+				Fstype:      "ext4",
+			}, nil
+		}
+		return filesystemUsage{}, os.ErrNotExist
+	}
+
+	c := NewCollector("neg-cache", "neg-cache", "", nil)
+	// Avoid hitting real host remote mounts during this isolated test.
+	t0 := time.Now()
+	c.remoteDiskMu.Lock()
+	c.remoteDiskAt = t0
+	c.remoteDiskMu.Unlock()
+
+	parts := []disk.PartitionStat{
+		{Device: "/dev/sdb1", Mountpoint: lateMount, Fstype: "ext4"},
+	}
+
+	// Mountpoint does not exist yet -> skipped and negatively cached.
+	got1 := c.collectDiskUsage(t0, parts)
+	if len(got1) != 0 {
+		t.Fatalf("expected missing mountpoint skipped initially, got %+v", got1)
+	}
+	if isDir, cached := c.mountpointIsDir[lateMount]; !cached || isDir {
+		t.Fatalf("expected negative cache entry for missing mountpoint, got cached=%v isDir=%v", cached, isDir)
+	}
+
+	// Mountpoint appears later on disk.
+	if err := os.MkdirAll(lateMount, 0o755); err != nil {
+		t.Fatalf("mkdir lateMount: %v", err)
+	}
+
+	// Within partitionsRefreshInterval, negative cache still prevents per-second os.Stat thrashing.
+	got2 := c.collectDiskUsage(t0.Add(2*time.Second), parts)
+	if len(got2) != 0 {
+		t.Fatalf("expected negative cache still active within refresh window, got %+v", got2)
+	}
+
+	// After partitionsRefreshInterval, negative cache expires and late-mounted partition is discovered.
+	got3 := c.collectDiskUsage(t0.Add(partitionsRefreshInterval+time.Second), parts)
+	if len(got3) != 1 || got3[0].Mountpoint != lateMount || got3[0].Total != 100*gib || got3[0].Used != 25*gib {
+		t.Fatalf("expected late-mounted partition discovered after cache expiry, got %+v", got3)
+	}
+}
+
+func TestWindowsMUPDoublePrefixUNCExtractionAndUTF16LEDecoder(t *testing.T) {
+	uncCases := []struct {
+		dos  string
+		want string
+	}{
+		{`\Device\Mup\;LanmanRedirector\;Y:00000000000a1b2c\192.168.1.10\media`, `\\192.168.1.10\media`},
+		{`\Device\Mup\;WebDavRedirector\;W:00000000000a1b2c\dav.example.com@SSL\files`, `\\dav.example.com@SSL\files`},
+		{`\Device\Mup\;WinFsp.Net\;Z:00000000000a1b2c\rclone\onedrive`, `\\rclone\onedrive`},
+		{`\Device\Mup\;Dokan1\;R:00000000000a1b2c\alist\share`, `\\alist\share`},
+		{`\Device\Mup\;LanmanRedirector\;Y:00000000`, ""},
+	}
+	for _, tc := range uncCases {
+		if got := extractWindowsUNCFromDosDevice(tc.dos); got != tc.want {
+			t.Errorf("extractWindowsUNCFromDosDevice(%q) = %q, want %q", tc.dos, got, tc.want)
+		}
+	}
+
+	// Verify UTF-16LE byte decoder (ASCII, CJK, emoji surrogate pair, NUL stop, odd/empty safety).
+	if got := decodeUTF16LEBytes([]byte{'Z', 0, ':', 0}); got != "Z:" {
+		t.Fatalf("decodeUTF16LEBytes ASCII = %q, want Z:", got)
+	}
+	if got := decodeUTF16LEBytes([]byte{'A', 0, 0, 0, 'B', 0}); got != "A" {
+		t.Fatalf("decodeUTF16LEBytes NUL stop = %q, want A", got)
+	}
+	// U+1F680 (🚀) = 0xD83D 0xDE80 in UTF-16LE.
+	if got := decodeUTF16LEBytes([]byte{0x3D, 0xD8, 0x80, 0xDE}); got != "🚀" {
+		t.Fatalf("decodeUTF16LEBytes surrogate = %q, want 🚀", got)
+	}
+	if got := decodeUTF16LEBytes(nil); got != "" {
+		t.Fatalf("decodeUTF16LEBytes nil = %q, want empty", got)
+	}
+	if got := decodeUTF16LEBytes([]byte{'X'}); got != "" {
+		t.Fatalf("decodeUTF16LEBytes single byte = %q, want empty", got)
+	}
+
+	// Verify LUID numeric parsing for descending (newest-first) session ordering.
+	hi1, lo1, ok1 := parseWindowsLogonLUID("0-a")
+	hi2, lo2, ok2 := parseWindowsLogonLUID("0-10")
+	if !ok1 || !ok2 || hi1 != 0 || lo1 != 0xa || hi2 != 0 || lo2 != 0x10 || !(lo2 > lo1) {
+		t.Fatalf("unexpected LUID parse results: (%d,%d,%v) vs (%d,%d,%v)", hi1, lo1, ok1, hi2, lo2, ok2)
+	}
+}
+
+func TestWindowsSubstPhysicalVolumeSubpathAndCloudKeywordBoundaries(t *testing.T) {
+	// Directory alias onto a physical volume (\Device\HarddiskVolume3\Users\dev) must be treated as subst, not a separate disk.
+	subpathAlias := `\Device\HarddiskVolume3\Users\dev`
+	if !isWindowsSubstOrSystemDosDevice(subpathAlias) {
+		t.Fatalf("expected %q treated as subst/alias", subpathAlias)
+	}
+	if isWindowsPhysicalHarddiskDosDevice(subpathAlias) {
+		t.Fatalf("expected %q NOT treated as whole physical volume", subpathAlias)
+	}
+	if isWindowsLocalPhysicalCandidate("X:", subpathAlias, map[string]struct{}{"C:": {}}) {
+		t.Fatalf("expected %q NOT local physical candidate", subpathAlias)
+	}
+	if !isWindowsPhysicalHarddiskDosDevice(`\Device\HarddiskVolume3`) || isWindowsSubstOrSystemDosDevice(`\Device\HarddiskVolume3`) {
+		t.Fatalf("expected whole \\Device\\HarddiskVolume3 to remain a valid physical volume")
+	}
+
+	// Verify subpath alias is rejected by reconcileWindowsDiskQuery even with authoritative PowerShell inventory.
+	psQuery := windowsDiskQueryPayload{
+		PhysicalDisks: []windowsPhysicalDiskPayload{
+			{DeviceID: "0", FriendlyName: "NVMe", BusType: "17", MediaType: "4", Size: 1_000_000_000_000, System: true, DriveLetters: windowsStringSlice{"C"}},
+		},
+	}
+	reconciled := reconcileWindowsDiskQuery(psQuery, []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 500_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		{Name: "X:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: subpathAlias, DriveType: 3, Total: 1_000_000_000_000, Free: 500_000_000_000},
+	}, "C")
+	devs := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+	if len(devs) != 1 || devs[0].Name != "PhysicalDrive0" {
+		t.Fatalf("expected physical-volume subpath alias X: excluded from DiskDetails, got %+v", devs)
+	}
+
+	// Short/numeric cloud keyword boundary checks (Unix).
+	for _, tc := range []struct {
+		device string
+		mp     string
+		fs     string
+		want   string
+	}{
+		{"192.168.1.115:/export", "/mnt/nas", "nfs4", "Network"},
+		{"//10.0.115.2/share", "/mnt/smb", "cifs", "Network"},
+		{"115.28.1.2:/data", "/mnt/remote", "nfs", "Network"},
+		{"115:media", "/mnt/115", "fuse.rclone", "Cloud"},
+		{"115网盘", "/mnt/115pan", "fuse", "Cloud"},
+	} {
+		gotType, _, ok := classifyMountedRemoteFilesystem(tc.device, tc.mp, tc.fs)
+		if !ok || gotType != tc.want {
+			t.Errorf("classifyMountedRemoteFilesystem(%q, %q, %q) = (%q, %v), want (%q, true)", tc.device, tc.mp, tc.fs, gotType, ok, tc.want)
+		}
+	}
+
+	// Short/numeric cloud keyword boundary checks (Windows markers & SMB classification).
+	if hasWindowsCloudDriveMarker(windowsMountedDrivePayload{VolumeName: "Backup115", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume115`}) {
+		t.Fatalf("Backup115 / HarddiskVolume115 must NOT trigger hasWindowsCloudDriveMarker")
+	}
+	if !hasWindowsCloudDriveMarker(windowsMountedDrivePayload{VolumeName: "115", FileSystem: "NTFS"}) {
+		t.Fatalf("standalone VolumeName 115 must trigger hasWindowsCloudDriveMarker")
+	}
+	if !hasWindowsCloudDriveMarker(windowsMountedDrivePayload{VolumeName: "115网盘", FileSystem: "NTFS"}) {
+		t.Fatalf("115网盘 must trigger hasWindowsCloudDriveMarker")
+	}
+	for _, tc := range []struct {
+		item windowsMountedDrivePayload
+		want string
+	}{
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\nas\boss\files`, FileSystem: "NTFS"}, "Network"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\nas\macos\backup`, FileSystem: "NTFS"}, "Network"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\nas\nas3\share`, FileSystem: "NTFS"}, "Network"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\nas\costs\2026`, FileSystem: "NTFS"}, "Network"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\192.168.1.115\share`, FileSystem: "NTFS"}, "Network"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\minio\s3\bucket`, FileSystem: "NTFS"}, "Cloud"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\gateway\aliyun-oss`, FileSystem: "NTFS"}, "Cloud"},
+		{windowsMountedDrivePayload{DriveType: 4, ProviderName: `\\gateway\tencent_cos`, FileSystem: "NTFS"}, "Cloud"},
+		{windowsMountedDrivePayload{DriveType: 4, VolumeName: "115", ProviderName: `\\127.0.0.1\dav`, FileSystem: "NTFS"}, "Cloud"},
+	} {
+		gotType, _ := classifyWindowsMountedDrive(tc.item)
+		if gotType != tc.want {
+			t.Errorf("classifyWindowsMountedDrive(%+v) = %q, want %q", tc.item, gotType, tc.want)
+		}
+	}
+}
+
+func TestWindowsPowerShellFailureAuthoritativeInventoryConsistency(t *testing.T) {
+	// Scenario 1: PowerShell failed, C: has empty DosDevice and failed IOCTL -> must NOT be misclassified as Cloud.
+	degradedScanned := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
+		{Name: "Z:", VolumeName: "MyCloud", FileSystem: "NTFS", DosDevice: `\Device\CloudFS0`, DriveType: 3, Total: 2_000_000_000_000, Free: 1_000_000_000_000},
+	}
+	reconciledDegraded := reconcileWindowsDiskQuery(windowsDiskQueryPayload{}, degradedScanned, "C")
+	if reconciledDegraded.HasAuthoritativePhysicalInventory {
+		t.Fatalf("expected HasAuthoritativePhysicalInventory=false when PowerShell failed")
+	}
+	degradedDevs := buildWindowsDiskDevices(context.Background(), reconciledDegraded, nil, nil, "")
+	if len(degradedDevs) != 1 || degradedDevs[0].Name != "Z:" {
+		t.Fatalf("expected C: with empty DosDevice NOT misclassified as Cloud when PowerShell failed; got %+v", degradedDevs)
+	}
+
+	// Scenario 2: PowerShell failed, C: succeeded IOCTL (synthesizing PhysicalDrive0), H: has \Device\HarddiskVolume99
+	// with failed IOCTL and no cloud markers -> neither CollectDiskDetails nor subsequent 30s remote sync may misclassify H:.
+	mixedScanned := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		{Name: "H:", VolumeName: "LocalPartition", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume99`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
+		{Name: "Q:", VolumeName: "CustomMount", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVirtual0`, DriveType: 3, Total: 200_000_000_000, Free: 100_000_000_000},
+	}
+	reconciledFallback := reconcileWindowsDiskQuery(windowsDiskQueryPayload{}, mixedScanned, "C")
+	if reconciledFallback.HasAuthoritativePhysicalInventory {
+		t.Fatalf("expected HasAuthoritativePhysicalInventory=false for IOCTL-synthesized fallback")
+	}
+	c := NewCollector("win-ps-fail", "win-ps-fail", "", nil)
+	c.setWindowsPhysDriveKeys(reconciledFallback)
+	keys, auth, _ := c.snapshotWindowsPhysDriveState()
+	if auth {
+		t.Fatalf("expected collector authoritative flag=false after PowerShell failure, keys=%v", keys)
+	}
+	if _, hasC := keys["C:"]; !hasC {
+		t.Fatalf("expected synthesized physical drive C: still recorded in windowsPhysDriveKeys, got %v", keys)
+	}
+	parts, remoteDevs := collectWindowsMountedRemotePartitionsWithInventory(mixedScanned, keys, auth)
+	if len(remoteDevs) != 1 || remoteDevs[0].Name != "Q:" || len(parts) != 1 || parts[0].Mountpoint != "Q:" {
+		t.Fatalf("expected 30s remote sync consistent with PowerShell-failed DiskDetails (only Q:, not H:), got parts=%+v devs=%+v", parts, remoteDevs)
 	}
 }

@@ -1091,13 +1091,13 @@ func resolveDiskType(node NodeView, stats metrics.NodeStats) string {
 	}
 	for _, disk := range stats.DiskDetails {
 		if disk.System {
-			if diskType := strings.TrimSpace(disk.Type); diskType != "" {
+			if diskType := metrics.NormalizeDiskMediaType(disk.Type); diskType != "" {
 				return diskType
 			}
 		}
 	}
 	for _, disk := range stats.DiskDetails {
-		if diskType := strings.TrimSpace(disk.Type); diskType != "" {
+		if diskType := metrics.NormalizeDiskMediaType(disk.Type); diskType != "" {
 			return diskType
 		}
 	}

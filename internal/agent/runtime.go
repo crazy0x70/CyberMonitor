@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -244,6 +246,7 @@ func callWithTokenRefresh[T any](
 		return result, err
 	}
 	r.staticAcked = false
+	r.markDiskDetailsDirtyIfPresent()
 	return call(ctx)
 }
 
@@ -393,6 +396,7 @@ func (r *agentRunner) collectAndReport(ctx context.Context) {
 
 	// 异步触发物理硬盘与 SMART 采集，按周期或首次启动运行，不阻塞 1s 心跳。
 	r.triggerDiskDetailsSweepIfNeeded(ctx, r.runtimeCfg.DiskCheckInterval())
+	r.syncMountedRemoteDiskDetails()
 	diskSnapshot, diskUpdatedAt, diskSeq, hasDiskUpdate := r.peekPendingDiskDetails()
 	if hasDiskUpdate {
 		sample.DiskDetailsCollected = true
@@ -552,6 +556,103 @@ func (r *agentRunner) ackPendingDiskDetails(seq uint64) {
 		r.diskDetailsDirty = false
 	}
 	r.diskDetailsMu.Unlock()
+}
+
+func (r *agentRunner) markDiskDetailsDirtyIfPresent() {
+	r.diskDetailsMu.Lock()
+	if len(r.diskDetailsSnapshot) > 0 {
+		r.diskDetailsDirty = true
+		r.diskDetailsSeq++
+	}
+	r.diskDetailsMu.Unlock()
+}
+
+// syncMountedRemoteDiskDetails 在不触发物理硬盘 SMART 检测的前提下，同步后续新挂载或卸载的
+// 云盘/网络盘/程序挂载本地盘，避免挂载变化要等到下一次 DiskCheckInterval（1-30 天）才显示。
+func (r *agentRunner) syncMountedRemoteDiskDetails() {
+	if r.collector == nil {
+		return
+	}
+	r.diskDetailsMu.Lock()
+	defer r.diskDetailsMu.Unlock()
+	if r.diskDetailsRunning {
+		return
+	}
+	if !r.collector.HasCollectedDiskDetails() {
+		return
+	}
+	mounted, ok := r.collector.MountedRemoteDiskDevices()
+	if !ok {
+		return
+	}
+	if len(r.diskDetailsSnapshot) == 0 && len(mounted) == 0 {
+		return
+	}
+	merged, changed := reconcileDiskDetailsWithRemoteMounts(r.diskDetailsSnapshot, mounted)
+	if !changed || len(merged) == 0 {
+		return
+	}
+	r.diskDetailsSnapshot = cloneDiskDevices(merged)
+	r.diskDetailsUpdatedAt = time.Now().Unix()
+	r.diskDetailsDirty = true
+	r.diskDetailsSeq++
+}
+
+func diskRemoteMountsSignature(devices []metrics.DiskDevice) string {
+	if len(devices) == 0 {
+		return ""
+	}
+	items := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if !metrics.IsMountedRemoteDiskType(d.Type) {
+			continue
+		}
+		usedPctBucket := int(math.Round(d.UsedPercent))
+		items = append(items, fmt.Sprintf("%s|%s|%s|%d|%d", strings.ToLower(strings.TrimSpace(d.Name)), strings.TrimSpace(d.Model), strings.ToLower(strings.TrimSpace(d.Type)), d.Total, usedPctBucket))
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Strings(items)
+	return strings.Join(items, "\n")
+}
+
+func reconcileDiskDetailsWithRemoteMounts(snapshot, mounted []metrics.DiskDevice) ([]metrics.DiskDevice, bool) {
+	if len(snapshot) == 0 && len(mounted) == 0 {
+		return snapshot, false
+	}
+	if diskRemoteMountsSignature(snapshot) == diskRemoteMountsSignature(mounted) {
+		return snapshot, false
+	}
+	physical := make([]metrics.DiskDevice, 0, len(snapshot))
+	physicalNames := make(map[string]struct{}, len(snapshot))
+	for _, d := range snapshot {
+		if metrics.IsMountedRemoteDiskType(d.Type) {
+			continue
+		}
+		physical = append(physical, d)
+		if key := strings.ToLower(strings.TrimSpace(d.Name)); key != "" {
+			physicalNames[key] = struct{}{}
+		}
+	}
+	merged := make([]metrics.DiskDevice, 0, len(physical)+len(mounted))
+	merged = append(merged, physical...)
+	for _, d := range mounted {
+		if !metrics.IsMountedRemoteDiskType(d.Type) {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(d.Name)); key != "" {
+			if _, dup := physicalNames[key]; dup {
+				continue
+			}
+		}
+		merged = append(merged, d)
+	}
+	if len(merged) == 0 {
+		return snapshot, false
+	}
+	metrics.SortDiskDevices(merged)
+	return merged, true
 }
 
 func cloneDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {

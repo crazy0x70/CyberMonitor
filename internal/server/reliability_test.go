@@ -1152,5 +1152,115 @@ func TestNodeDiskUsageIncludesMountedCloudAndSaturatesUint64(t *testing.T) {
 	}
 }
 
+func TestResolveDiskTypeIgnoresMountedRemoteDiskTypes(t *testing.T) {
+	stats := metrics.NodeStats{
+		DiskDetails: []metrics.DiskDevice{
+			{Name: "vda", System: true, Type: ""},
+			{Name: "Z:", System: false, Type: "Cloud"},
+			{Name: "/mnt/nas", System: false, Type: "Network"},
+			{Name: "/mnt/fuse", System: false, Type: "FUSE"},
+		},
+	}
+	if got := resolveDiskType(NodeView{}, stats); got != "" {
+		t.Fatalf("expected Cloud/Network/FUSE ignored by resolveDiskType, got %q", got)
+	}
+
+	statsWithNVMe := metrics.NodeStats{
+		DiskDetails: []metrics.DiskDevice{
+			{Name: "PhysicalDrive0", System: true, Type: "NVMe"},
+			{Name: "Z:", System: false, Type: "Cloud"},
+		},
+	}
+	if got := resolveDiskType(NodeView{}, statsWithNVMe); got != "NVMe" {
+		t.Fatalf("expected NVMe from system physical disk, got %q", got)
+	}
+}
+
+func TestMergeNodeStatsPreservesDiskTypeAndGPUOnEmptyStaticRefresh(t *testing.T) {
+	current := metrics.NodeStats{
+		NodeID:       "win-node",
+		OS:           "Windows 11",
+		DiskType:     "NVMe",
+		StaticInfo:   true,
+		GPUCollected: true,
+		GPU:          []metrics.GPUInfo{{Index: 0, Name: "RTX 4090", Vendor: "NVIDIA"}},
+	}
+	incoming := metrics.NodeStats{
+		NodeID:       "win-node",
+		OS:           "Windows 11",
+		DiskType:     "",
+		StaticInfo:   true,
+		GPUCollected: false,
+		GPU:          nil,
+	}
+	merged := mergeNodeStatsStaticInfo(current, incoming)
+	if merged.DiskType != "NVMe" {
+		t.Fatalf("expected existing DiskType NVMe preserved on empty StaticInfo refresh, got %q", merged.DiskType)
+	}
+	if len(merged.GPU) != 1 || merged.GPU[0].Name != "RTX 4090" {
+		t.Fatalf("expected existing GPU preserved when GPUCollected=false on StaticInfo refresh, got %+v", merged.GPU)
+	}
+}
+
+func TestUpdateNodeStatsClockRollbackAndOutOfOrderDiskDetails(t *testing.T) {
+	store := newTestStore(t)
+
+	baseTS := time.Now().Unix()
+	if _, _, err := store.updateNodeStats(metrics.NodeStats{
+		NodeID:     "node-ntp",
+		Timestamp:  baseTS + 120,
+		CPU:        metrics.CPUInfo{UsagePercent: 80},
+		StaticInfo: true,
+		OS:         "Windows 11",
+	}); err != nil {
+		t.Fatalf("initial updateNodeStats failed: %v", err)
+	}
+
+	// Minor out-of-order frame (5s behind) keeps newer dynamic CPU yet MUST NOT drop fresh DiskDetails.
+	if _, _, err := store.updateNodeStats(metrics.NodeStats{
+		NodeID:               "node-ntp",
+		Timestamp:            baseTS + 115,
+		CPU:                  metrics.CPUInfo{UsagePercent: 10},
+		DiskType:             "NVMe",
+		DiskDetailsCollected: true,
+		DiskDetailsUpdatedAt: baseTS + 115,
+		DiskDetails: []metrics.DiskDevice{
+			{Name: "PhysicalDrive0", Type: "NVMe", System: true, Total: 1_000_000_000_000},
+			{Name: "Z:", Model: "CloudFS", Type: "Cloud", Total: 10_000_000_000_000},
+		},
+	}); err != nil {
+		t.Fatalf("out-of-order disk details updateNodeStats failed: %v", err)
+	}
+
+	store.mu.RLock()
+	afterOOO := store.nodes["node-ntp"].Stats
+	store.mu.RUnlock()
+	if afterOOO.CPU.UsagePercent != 80 {
+		t.Fatalf("expected newer CPU 80 preserved on 5s out-of-order frame, got %v", afterOOO.CPU.UsagePercent)
+	}
+	if len(afterOOO.DiskDetails) != 2 || afterOOO.DiskType != "NVMe" {
+		t.Fatalf("expected DiskDetails & DiskType preserved on out-of-order frame, got type=%q details=%+v", afterOOO.DiskType, afterOOO.DiskDetails)
+	}
+
+	// Significant NTP clock rollback (>30s backward) must replace dynamic stats rather than freezing the node.
+	if _, _, err := store.updateNodeStats(metrics.NodeStats{
+		NodeID:    "node-ntp",
+		Timestamp: baseTS,
+		CPU:       metrics.CPUInfo{UsagePercent: 33},
+	}); err != nil {
+		t.Fatalf("clock rollback updateNodeStats failed: %v", err)
+	}
+
+	store.mu.RLock()
+	afterRollback := store.nodes["node-ntp"].Stats
+	store.mu.RUnlock()
+	if afterRollback.CPU.UsagePercent != 33 || afterRollback.Timestamp != baseTS {
+		t.Fatalf("expected NTP clock rollback accepted, got cpu=%v ts=%d", afterRollback.CPU.UsagePercent, afterRollback.Timestamp)
+	}
+	if len(afterRollback.DiskDetails) != 2 {
+		t.Fatalf("expected DiskDetails retained across NTP rollback, got %+v", afterRollback.DiskDetails)
+	}
+}
+
 
 

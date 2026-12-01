@@ -26,9 +26,9 @@ func computeFilesystemUsage(blocks, bfree uint64, bsize int64) (filesystemUsage,
 	if blocks > bfree {
 		usedBlocks = blocks - bfree
 	}
-	total := blocks * unit
-	used := usedBlocks * unit
-	free := bfree * unit
+	total := mulUint64Saturating(blocks, unit)
+	used := mulUint64Saturating(usedBlocks, unit)
+	free := mulUint64Saturating(bfree, unit)
 	return filesystemUsage{
 		Total:       total,
 		Used:        used,

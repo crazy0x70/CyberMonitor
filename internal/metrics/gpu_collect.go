@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,14 +14,37 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"cyber_monitor/internal/cmdutil"
 )
 
 const (
 	windowsGPUDynamicThrottleInterval = 15 * time.Second
-	windowsPowerShellUTF8Prefix       = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; "
+	windowsPowerShellUTF8Prefix       = "$ErrorActionPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $OutputEncoding = [System.Text.Encoding]::UTF8; "
 )
+
+func resolveWindowsPowerShell() string {
+	if path, err := exec.LookPath("powershell.exe"); err == nil && strings.TrimSpace(path) != "" {
+		return path
+	}
+	if path, err := exec.LookPath("pwsh"); err == nil && strings.TrimSpace(path) != "" {
+		return path
+	}
+	return "powershell.exe"
+}
+
+// encodePowerShellCommand 将脚本文本编码为 PowerShell -EncodedCommand 所需的 UTF-16LE Base64，
+// 彻底规避 Windows CreateProcess / powershell.exe -Command 对双引号、换行与代码页的转义破坏。
+func encodePowerShellCommand(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	raw := make([]byte, len(u16)*2)
+	for i, code := range u16 {
+		raw[i*2] = byte(code)
+		raw[i*2+1] = byte(code >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
 
 type windowsGPUStaticAdapter struct {
 	Index             int
@@ -335,7 +359,7 @@ func inferWindowsDirectXVersion(driverVersion, dxRegVersion string) string {
 }
 
 func parseWindowsGPUStaticJSON(raw string) ([]windowsGPUStaticAdapter, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return nil, nil
 	}
@@ -380,7 +404,7 @@ func parseWindowsGPUStaticJSON(raw string) ([]windowsGPUStaticAdapter, error) {
 }
 
 func parseWindowsGPUDynamicJSON(raw string) (map[int]*windowsGPUDynamicAgg, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return nil, nil
 	}
@@ -581,8 +605,8 @@ func mergeWindowsAndNVIDIAGPUs(
 func runPowerShellJSON(timeout time.Duration, script string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	fullScript := windowsPowerShellUTF8Prefix + script
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", fullScript)
+	encoded := encodePowerShellCommand(windowsPowerShellUTF8Prefix + script)
+	cmd := exec.CommandContext(ctx, resolveWindowsPowerShell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
 	cmdutil.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {

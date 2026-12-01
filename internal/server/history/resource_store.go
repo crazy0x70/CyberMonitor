@@ -837,6 +837,10 @@ func resourceSampleFromStats(stats metrics.NodeStats) resourceSample {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 			continue
 		}
+		// 内存采集瞬时失败时 Total=0 且 UsedPercent=0，不写入 0% 污染 30 秒历史均值。
+		if idx == 1 && stats.Memory.Total == 0 && value == 0 {
+			continue
+		}
 		sample.values[idx] = value
 		sample.valid[idx] = true
 	}
