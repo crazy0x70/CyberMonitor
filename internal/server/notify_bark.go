@@ -19,6 +19,9 @@ const (
 	defaultBarkServerURL = "https://api.day.app"
 	defaultBarkGroup     = "CyberMonitor"
 	defaultBarkLevel     = "timeSensitive"
+	// APNs 单条推送载荷上限约 4KB；对超大批量告警按 UTF-8 边界收敛，避免整体投递被拒。
+	barkTitleRuneLimit = 150
+	barkBodyByteLimit  = 3000
 )
 
 // barkLevels 是文档定稿的 level 取值白名单（Bark 通知打断级别）。
@@ -78,6 +81,8 @@ func (n *barkNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	if title == "" {
 		return errors.New("bark 消息为空")
 	}
+	title = truncateNotifyRunes(title, barkTitleRuneLimit)
+	body = truncateNotifyBytes(body, barkBodyByteLimit)
 	payload := map[string]any{
 		"device_key": n.deviceKey,
 		"title":      title,

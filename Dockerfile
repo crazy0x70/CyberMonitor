@@ -90,7 +90,7 @@ COPY --from=build-server /out/cyber-monitor /app/cyber-monitor
 EXPOSE 25012
 EXPOSE 25013
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:25012/api/v1/health >/dev/null || exit 1
+  CMD port="${CM_LISTEN:-25012}"; port="${port##*:}"; curl -fsS "http://127.0.0.1:${port}/api/v1/health" >/dev/null || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 FROM runtime-base AS release-agent
@@ -133,7 +133,7 @@ ENV CM_DATA_DIR=/data \
 EXPOSE 25012
 EXPOSE 25013
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:25012/api/v1/health >/dev/null || exit 1
+  CMD port="${CM_LISTEN:-25012}"; port="${port##*:}"; curl -fsS "http://127.0.0.1:${port}/api/v1/health" >/dev/null || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 FROM runtime-base AS release-agent-prebuilt

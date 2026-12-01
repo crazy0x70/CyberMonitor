@@ -2,8 +2,10 @@ package server
 
 import (
 	"bufio"
+	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,6 +75,102 @@ func (b *adminLogBuffer) AppendLine(source, raw string) {
 	})
 }
 
+type sanitizingLogWriter struct {
+	dst io.Writer
+}
+
+func (w sanitizingLogWriter) Write(p []byte) (int, error) {
+	if w.dst == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	sanitized := sanitizeLogSecrets(string(p))
+	if _, err := io.WriteString(w.dst, sanitized); err != nil {
+		return 0, err
+	}
+	// 严格遵循 io.Writer 约定：写入成功时返回原始切片长度 len(p)，避免 io.MultiWriter
+	// 因脱敏后字节长度变化误判 io.ErrShortWrite。
+	return len(p), nil
+}
+
+type logSecretRule struct {
+	pattern     *regexp.Regexp
+	replacement string
+}
+
+var (
+	logSecretRules = []logSecretRule{
+		{
+			pattern:     regexp.MustCompile(`(?i)(/bot)\d+:[A-Za-z0-9_-]{10,}`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)(/open-apis/bot/v2/hook/)[^\s"'/?#&]+`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(/services/T[A-Z0-9]+/B[A-Z0-9]+/)[^\s"'/?#&]+`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)(https?://api\.day\.app/)[^/\s"'?#]+`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)([?&](?:access_token|api_key|apikey|bot_token|client_secret|password|secret|token|sign|key)=)[^&\s"',;]+`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(cm_admin_(?:session|oauth_state)=)[^;\s"']+`),
+			replacement: `${1}[REDACTED]`,
+		},
+		{
+			pattern:     regexp.MustCompile(`(?i)((?:x-agent-token|agent_token|client_secret|bot_token|turnstile_secret_key|jwt_secret)\s*[:=]\s*)[^\s"',;]+`),
+			replacement: `${1}[REDACTED]`,
+		},
+	}
+	legacyInitialPassLogPattern = regexp.MustCompile(`(初始管理员密码[:：]\s*)([^\s（(]+)`)
+)
+
+// sanitizeLogSecrets 脱敏日志中的各类凭据（webhook token、Telegram bot token、
+// 查询串密钥、Bearer/Cookie、以及旧 server.log 中残留的明文初始密码），防止外泄。
+func sanitizeLogSecrets(text string) string {
+	if text == "" {
+		return text
+	}
+	out := text
+	for _, rule := range logSecretRules {
+		out = rule.pattern.ReplaceAllString(out, rule.replacement)
+	}
+	if strings.Contains(out, "初始管理员密码") {
+		out = legacyInitialPassLogPattern.ReplaceAllStringFunc(out, func(match string) string {
+			sub := legacyInitialPassLogPattern.FindStringSubmatch(match)
+			if len(sub) != 3 {
+				return match
+			}
+			val := sub[2]
+			if strings.HasPrefix(val, "已设置") || strings.HasPrefix(val, "已自动生成") || val == "[REDACTED]" {
+				return match
+			}
+			return sub[1] + "[REDACTED]"
+		})
+	}
+	return out
+}
+
+func normalizeAdminLogLimit(limit int) int {
+	if limit <= 0 {
+		return defaultAdminLogLimit
+	}
+	if limit > maxAdminLogLimit {
+		return maxAdminLogLimit
+	}
+	return limit
+}
+
 func (b *adminLogBuffer) SeedFile(path, source string) {
 	if strings.TrimSpace(path) == "" {
 		return
@@ -83,18 +181,24 @@ func (b *adminLogBuffer) SeedFile(path, source string) {
 	}
 	defer file.Close()
 
-	lines := make([]string, 0, maxAdminLogEntries)
+	ring := make([]string, maxAdminLogEntries)
+	writeIdx := 0
+	count := 0
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-		if len(lines) > maxAdminLogEntries {
-			copy(lines, lines[len(lines)-maxAdminLogEntries:])
-			lines = lines[:maxAdminLogEntries]
+		ring[writeIdx] = scanner.Text()
+		writeIdx = (writeIdx + 1) % maxAdminLogEntries
+		if count < maxAdminLogEntries {
+			count++
 		}
 	}
-	for _, line := range lines {
-		b.AppendLine(source, line)
+	start := 0
+	if count == maxAdminLogEntries {
+		start = writeIdx
+	}
+	for i := 0; i < count; i++ {
+		b.AppendLine(source, ring[(start+i)%maxAdminLogEntries])
 	}
 }
 
@@ -103,9 +207,7 @@ func (b *adminLogBuffer) Snapshot(level string, limit int) []adminLogEntry {
 	if level == adminLogLevelSilent {
 		return []adminLogEntry{}
 	}
-	if limit <= 0 || limit > maxAdminLogLimit {
-		limit = defaultAdminLogLimit
-	}
+	limit = normalizeAdminLogLimit(limit)
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -154,6 +256,7 @@ func handleAdminLogsRequest(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
+	limit = normalizeAdminLogLimit(limit)
 	level := normalizeAdminLogLevel(r.URL.Query().Get("level"))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"entries": runtimeAdminLogs.Snapshot(level, limit),
@@ -174,6 +277,7 @@ func normalizeAdminLogLine(raw string) (string, time.Time, bool) {
 			line = strings.TrimSpace(line[20:])
 		}
 	}
+	line = sanitizeLogSecrets(line)
 	if line == "" {
 		return "", time.Time{}, false
 	}

@@ -341,7 +341,16 @@ export function channelViewMissingRequiredFields(channel: ChannelCompletenessVie
   );
 }
 
-// 已启用且必填不全的渠道数（配置导入后的提示与横幅共用）。
+// 所有必填项不全的渠道数（含导入后被服务端自动停用的渠道）。
+export function countChannelsMissingRequired(
+  settings: { notify_channels?: ChannelCompletenessView[] | null } | null | undefined,
+): number {
+  return (settings?.notify_channels ?? []).filter(
+    (channel) => channelViewMissingRequiredFields(channel).length > 0,
+  ).length;
+}
+
+// 已启用且必填不全的渠道数（告警页横幅用）。
 export function countEnabledChannelsMissingRequired(
   settings: { notify_channels?: ChannelCompletenessView[] | null } | null | undefined,
 ): number {
@@ -350,13 +359,73 @@ export function countEnabledChannelsMissingRequired(
   ).length;
 }
 
-// 配置导入后的「N 个通知渠道需要重新填写密钥」提示：导出配置不含密钥，导入后必填
-// 项不全的渠道会静默失败。后台导入成功 toast 与刷新节点失败提示共这一处文案，
-// 避免两处各拼一遍后逐渐不一致；返回空字符串表示无需提示。
+export interface ImportedSecretsRecoverySummary {
+  missingChannelCount: number;
+  disabledOAuthProviders: string[];
+  missingAIProviderCount: number;
+}
+
+// 导出配置不含敏感密钥；导入到新实例时服务端会停用缺密钥的渠道 / OAuth 提供商，
+// 并将未保留密钥的 AI 服务商留作未配置。统一扫描导入后的 settings，生成可操作恢复清单。
+export function inspectImportedSecretsRecovery(
+  settings:
+    | {
+        notify_channels?: ChannelCompletenessView[] | null;
+        admin_auth?: {
+          github?: { enabled?: boolean; client_id?: string };
+          oidc?: { enabled?: boolean; issuer_url?: string; client_id?: string };
+        };
+        ai_settings?: {
+          openai?: { api_key_set?: boolean; base_url?: string; model?: string };
+          openai_compatibles?: Array<{ api_key_set?: boolean; base_url?: string; model?: string }>;
+        };
+      }
+    | null
+    | undefined,
+): ImportedSecretsRecoverySummary {
+  const missingChannelCount = countChannelsMissingRequired(settings);
+  const disabledOAuthProviders: string[] = [];
+  if (settings?.admin_auth?.github?.client_id?.trim() && !settings.admin_auth.github.enabled) {
+    disabledOAuthProviders.push("GitHub OAuth");
+  }
+  if (
+    (settings?.admin_auth?.oidc?.client_id?.trim() ||
+      settings?.admin_auth?.oidc?.issuer_url?.trim()) &&
+    !settings.admin_auth.oidc.enabled
+  ) {
+    disabledOAuthProviders.push("OIDC");
+  }
+  let missingAIProviderCount = 0;
+  const openai = settings?.ai_settings?.openai;
+  if (openai && !openai.api_key_set && (openai.base_url?.trim() || openai.model?.trim())) {
+    missingAIProviderCount += 1;
+  }
+  for (const item of settings?.ai_settings?.openai_compatibles ?? []) {
+    if (!item.api_key_set && (item.base_url?.trim() || item.model?.trim())) {
+      missingAIProviderCount += 1;
+    }
+  }
+  return {
+    missingChannelCount,
+    disabledOAuthProviders,
+    missingAIProviderCount,
+  };
+}
+
+export function hasImportedSecretsRecovery(summary: ImportedSecretsRecoverySummary): boolean {
+  return (
+    summary.missingChannelCount > 0 ||
+    summary.disabledOAuthProviders.length > 0 ||
+    summary.missingAIProviderCount > 0
+  );
+}
+
+// 配置导入后的「N 个通知渠道需要重新填写密钥」提示：导出配置不含密钥，导入到新实例时
+// 服务端会自动停用缺密钥的渠道，因此必须统计所有缺必填的渠道（而不仅限于已启用渠道）。
 export function missingSecretChannelsNotice(
   settings: { notify_channels?: ChannelCompletenessView[] | null } | null | undefined,
 ): string {
-  const missing = countEnabledChannelsMissingRequired(settings);
+  const missing = countChannelsMissingRequired(settings);
   return missing > 0 ? `${missing} 个通知渠道需要重新填写密钥` : "";
 }
 

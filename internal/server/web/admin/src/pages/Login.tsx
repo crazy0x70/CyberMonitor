@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { AlertCircle, Lock, ShieldCheck } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Banner, Button, Input, Label, LayerCard } from "@cloudflare/kumo";
+import { LockIcon, ShieldCheckIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import {
   adminFieldErrorClass,
   adminHelpTextClass,
-  adminInputClass,
-  adminOutlineButtonClass,
-  adminPrimaryButtonClass,
 } from "@/lib/admin-ui";
-import { getErrorMessage } from "@/lib/admin-format";
+import {
+  DEFAULT_SITE_ICON,
+  getErrorMessage,
+  normalizePublicIconURL,
+} from "@/lib/admin-format";
 import type { OAuthLoginProvider } from "@/lib/admin-types";
 import { cn } from "@/lib/utils";
 
@@ -36,26 +34,6 @@ declare global {
 
 const TURNSTILE_SCRIPT_ID = "cm-turnstile-script";
 let turnstileScriptPromise: Promise<void> | null = null;
-
-// A-20 第 3 条：顶部 56px Logo 方块，样式同侧栏品牌 Logo 规范（0.1.1：站点图标 <img>）。
-// 登录页未接入 App.tsx 的 siteIcon 属性，从 boot payload 读取同一数据源（只读内存，不发请求）；
-// 未配置自定义图标时回退内置图标（与 App.tsx 的 DEFAULT_SITE_ICON 保持一致）。
-const DEFAULT_LOGIN_SITE_ICON =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5dff'/%3E%3Cpath d='M18 40L28 24l8 10 10-14' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
-
-// 与 App.tsx 的 normalizePublicIconURL 同语义的本地校验
-function normalizeLoginSiteIcon(value: string | undefined | null) {
-  const raw = String(value || "").trim();
-  if (!raw || raw.startsWith("//") || raw.includes("\\") || /[\u0000-\u001F\u007F]/.test(raw)) {
-    return "";
-  }
-  try {
-    const parsed = new URL(raw, window.location.href);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
-  } catch {
-    return "";
-  }
-}
 
 function loadTurnstileScript() {
   if (typeof window === "undefined") {
@@ -243,11 +221,11 @@ export default function Login({
 
   const siteIcon = useMemo(() => {
     if (siteIconProp !== undefined) {
-      return normalizeLoginSiteIcon(siteIconProp);
+      return normalizePublicIconURL(siteIconProp);
     }
     return typeof window === "undefined"
       ? ""
-      : normalizeLoginSiteIcon(window.__CM_ADMIN_BOOT__?.settings?.site_icon);
+      : normalizePublicIconURL(window.__CM_ADMIN_BOOT__?.settings?.site_icon);
   }, [siteIconProp]);
 
   // A-20 第 4 条：入场动画类（.cm-login-card-enter，见 index.css）在入场结束后移除，
@@ -275,185 +253,189 @@ export default function Login({
     }
   };
 
-  const labelClass = "text-[13px] font-medium text-[var(--label-2)]";
-
   return (
-    // A-20：登录页外壳 —— 后台唯一允许动态背景的地方，流光画布见 index.css .cm-login-shell::before
-    <div className="cm-login-shell relative flex min-h-screen items-center justify-center px-4 py-20 sm:py-16">
-      {/* 右上角语言/主题按钮：topControls 由 App.tsx 传入，已按圆形玻璃按钮规格（A-03/A-02）渲染。
+    <div className="cm-login-shell relative flex min-h-screen items-center justify-center bg-kumo-canvas px-4 py-20 sm:py-16">
+      {/* 右上角语言/主题按钮：topControls 由 App.tsx 传入。
           地标：登录页不经过 App.tsx 外壳，页内需要自带 header + main 才能满足
-          axe 的 landmark-one-main / region 规则（样式与原来的 div 完全一致）。 */}
+          axe 的 landmark-one-main / region 规则。 */}
       <header className="absolute right-4 top-4 z-20 flex items-center gap-2 sm:right-6 sm:top-4">
         {topControls}
       </header>
-      {/* A-20 第 2 条：.glass + --mat-sheet-bg + --blur-thick + --shadow-4、--r-2xl、宽 380px、内边距 32px。
-          入场动画（cm-login-card-enter）与失败抖动（cm-login-card-shake）见 index.css。
-          用 <main> 而非 <div> 承载登录主体：这是页面唯一的主要内容区。 */}
-      <main
+      {/* 入场动画（cm-login-card-enter）与失败抖动（cm-login-card-shake）见 index.css。
+          用 <main> 承载登录主体：这是页面唯一的主要内容区。 */}
+      <LayerCard
+        render={<main />}
         className={cn(
-          "glass cm-login-card w-[380px] max-w-full space-y-8 rounded-[var(--r-2xl)] p-8",
-          "[--mat-bg:var(--mat-sheet-bg)] [--mat-blur:var(--blur-thick)] [--mat-shadow:var(--shadow-4)]",
+          "cm-login-card w-[380px] max-w-full space-y-8 rounded-xl bg-kumo-base p-8 shadow-sm ring ring-kumo-line",
           !cardEntered && "cm-login-card-enter",
           cardShaking && "cm-login-card-shake",
         )}
       >
         <div className="flex flex-col items-center text-center">
-          {/* 56px Logo 方块（同侧栏品牌 Logo 规范，0.1.1：站点图标 <img>），--shadow-2；
-              入场延迟 80ms scale(.8)→1（--ease-bounce），见 index.css .cm-login-logo。
-              装饰性图片：站点名已在下方 <h1>，alt 留空避免重复朗读 */}
-          <span className="cm-login-logo flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[16px] shadow-[var(--shadow-2)]">
+          {/* 48px Logo 方块；装饰性图片：站点名已在下方 <h1>，alt 留空避免重复朗读 */}
+          <span className="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg ring ring-kumo-hairline">
             <img
               alt=""
-              className="h-full w-full object-cover"
-              src={siteIcon || DEFAULT_LOGIN_SITE_ICON}
-              width={56}
-              height={56}
+              className="size-full object-cover"
+              src={siteIcon || DEFAULT_SITE_ICON}
+              width={48}
+              height={48}
               referrerPolicy="no-referrer"
             />
           </span>
-          <h1 className="mt-5 text-[var(--label-1)] [font:var(--t-display)] tracking-[var(--t-display-ls)]">
+          <h1
+            className="mt-5 text-[34px] leading-[1.1] font-bold tracking-[-0.03em] text-kumo-default"
+            data-admin-i18n-skip=""
+          >
             {homeTitle}
           </h1>
-          <p className="mt-2 text-[15px] leading-relaxed text-[var(--label-2)]">{homeSubtitle}</p>
+          <p
+            className="mt-2 text-[15px] leading-relaxed text-kumo-subtle"
+            data-admin-i18n-skip={homeSubtitle !== "主机监控" ? true : undefined}
+          >
+            {homeSubtitle}
+          </p>
         </div>
 
         <div className="space-y-5">
           {errorType === "invalid" && (
-            <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
-              <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-300" />
-              <AlertTitle className="text-rose-800 dark:text-rose-100">登录失败</AlertTitle>
-              <AlertDescription className="text-rose-700 dark:text-rose-200">
-                {errorMessage || "账号或密码错误，请检查后重试。"}
-              </AlertDescription>
-            </Alert>
+            <Banner
+              role="alert"
+              variant="error"
+              icon={<WarningCircleIcon aria-hidden="true" className="size-4" />}
+              title="登录失败"
+              description={errorMessage || "账号或密码错误，请检查后重试。"}
+            />
           )}
 
           {errorType === "expired" && (
-            <Alert className="rounded-xl border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
-              <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-300" />
-              <AlertTitle className="text-amber-800 dark:text-amber-100">登录已失效</AlertTitle>
-              <AlertDescription className="text-amber-700 dark:text-amber-200">
-                {errorMessage || "您的登录状态已过期或后台凭证已被修改，请重新登录。"}
-              </AlertDescription>
-            </Alert>
+            <Banner
+              role="alert"
+              variant="alert"
+              icon={<WarningCircleIcon aria-hidden="true" className="size-4" />}
+              title="登录已失效"
+              description={
+                errorMessage || "您的登录状态已过期或后台凭证已被修改，请重新登录。"
+              }
+            />
           )}
 
           {errorType === "locked" && (
-            <Alert variant="destructive" className="rounded-xl border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-100">
-              <Lock className="h-4 w-4 text-rose-600 dark:text-rose-300" />
-              <AlertTitle className="text-rose-800 dark:text-rose-100">账号已锁定</AlertTitle>
-              <AlertDescription className="text-rose-700 dark:text-rose-200">
-                {errorMessage || "连续登录失败次数过多，触发防爆破保护。"}
-                {lockTimeLeft > 0 ? (
-                  <span>{` 请在 ${Math.floor(lockTimeLeft / 60)} 分 ${(lockTimeLeft % 60).toString().padStart(2, "0")} 秒后重试。`}</span>
-                ) : null}
-              </AlertDescription>
-            </Alert>
+            <Banner
+              role="alert"
+              variant="error"
+              icon={<LockIcon aria-hidden="true" className="size-4" />}
+              title="账号已锁定"
+              description={
+                <>
+                  {errorMessage || "连续登录失败次数过多，触发防爆破保护。"}
+                  {lockTimeLeft > 0 ? (
+                    <span>
+                      {` 请在 ${Math.floor(lockTimeLeft / 60)} 分 ${(lockTimeLeft % 60).toString().padStart(2, "0")} 秒后重试。`}
+                    </span>
+                  ) : null}
+                </>
+              }
+            />
           )}
 
           {oauthProviders.length > 0 ? (
             <div className="space-y-5">
               <div className="grid gap-2">
-                {oauthProviders.map((provider) => {
-                  return (
-                    <Button
-                      key={provider.id}
-                      type="button"
-                      variant="outline"
-                      className={cn(adminOutlineButtonClass, "h-9 w-full min-w-0 justify-center gap-2 px-4 font-medium")}
-                      disabled={errorType === "locked" && lockTimeLeft > 0}
-                      onClick={() => onOAuthLogin?.(provider.id)}
-                    >
-                      <ShieldCheck className="h-4 w-4 shrink-0" />
-                      {`使用 ${provider.display_name || provider.id} 登录`}
-                    </Button>
-                  );
-                })}
+                {oauthProviders.map((provider) => (
+                  <Button
+                    key={provider.id}
+                    type="button"
+                    variant="secondary"
+                    className="w-full min-w-0 justify-center"
+                    icon={<ShieldCheckIcon aria-hidden="true" className="size-4 shrink-0" />}
+                    disabled={errorType === "locked" && lockTimeLeft > 0}
+                    onClick={() => onOAuthLogin?.(provider.id)}
+                  >
+                    {`使用 ${provider.display_name || provider.id} 登录`}
+                  </Button>
+                ))}
               </div>
               {passwordLoginEnabled ? (
-                <div className="flex items-center gap-3 text-xs font-medium text-[var(--label-3)]">
-                  <span className="h-px flex-1 bg-[var(--separator)]" />
+                <div className="flex items-center gap-3 text-xs font-medium text-kumo-subtle">
+                  <span className="h-px flex-1 bg-kumo-hairline" />
                   <span>或使用管理员密码</span>
-                  <span className="h-px flex-1 bg-[var(--separator)]" />
+                  <span className="h-px flex-1 bg-kumo-hairline" />
                 </div>
               ) : null}
             </div>
           ) : null}
 
           {loginConfigLoaded && !passwordLoginEnabled && oauthProviders.length === 0 ? (
-            <Alert className="rounded-xl border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
-              <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-300" />
-              <AlertTitle className="text-amber-800 dark:text-amber-100">没有可用登录方式</AlertTitle>
-              <AlertDescription className="text-amber-700 dark:text-amber-200">
-                请联系管理员启用密码登录或 OAuth / OIDC 登录。
-              </AlertDescription>
-            </Alert>
+            <Banner
+              role="status"
+              variant="alert"
+              icon={<WarningCircleIcon aria-hidden="true" className="size-4" />}
+              title="没有可用登录方式"
+              description="请联系管理员启用密码登录或 OAuth / OIDC 登录。"
+            />
           ) : null}
 
           {passwordLoginEnabled ? (
             <form onSubmit={handleSubmit} className="space-y-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="username" className={labelClass}>
-                  账号
-                </Label>
-                <Input
-                  id="username"
-                  autoComplete="username"
-                  name="username"
-                  className={cn(adminInputClass, "h-11")}
-                  value={username}
-                  onChange={(event) => setUsername(event.target.value)}
-                  disabled={errorType === "locked" && lockTimeLeft > 0}
-                  spellCheck={false}
-                />
-              </div>
+              <Input
+                id="username"
+                label="账号"
+                autoComplete="username"
+                name="username"
+                size="lg"
+                className="h-11 w-full"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                disabled={errorType === "locked" && lockTimeLeft > 0}
+                spellCheck={false}
+              />
 
-              <div className="space-y-1.5">
-                <Label htmlFor="password" className={labelClass}>
-                  密码
-                </Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="current-password"
-                  name="password"
-                  className={cn(adminInputClass, "data-text h-11")}
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  disabled={errorType === "locked" && lockTimeLeft > 0}
-                />
-              </div>
+              <Input
+                id="password"
+                label="密码"
+                type="password"
+                autoComplete="current-password"
+                name="password"
+                size="lg"
+                className="data-text h-11 w-full"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                disabled={errorType === "locked" && lockTimeLeft > 0}
+              />
 
               {turnstileSiteKey ? (
                 <div className="space-y-1.5">
-                  <Label className={labelClass}>人机验证</Label>
-                  <div className="overflow-hidden rounded-lg border border-[var(--separator)] bg-[var(--surface-1)] p-2 dark:bg-[var(--surface-2)]">
+                  <Label>人机验证</Label>
+                  <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-2">
                     <div ref={turnstileContainerRef} />
                   </div>
                   {turnstileError ? (
-                      <p className={adminFieldErrorClass} aria-live="polite">{turnstileError}</p>
-                    ) : (
-                      <p className={adminHelpTextClass}>
-                        完成验证后再提交管理员凭证。
-                      </p>
-                    )}
+                    <p className={adminFieldErrorClass} aria-live="polite">
+                      {turnstileError}
+                    </p>
+                  ) : (
+                    <p className={adminHelpTextClass}>
+                      完成验证后再提交管理员凭证。
+                    </p>
+                  )}
                 </div>
               ) : null}
 
               <Button
                 type="submit"
-                className={cn(
-                  adminPrimaryButtonClass,
-                  "h-11 w-full font-medium tracking-tight",
-                )}
-                disabled={submitting || (errorType === "locked" && lockTimeLeft > 0)}
+                variant="primary"
+                size="lg"
+                className="h-11 w-full justify-center font-medium tracking-tight"
+                loading={submitting}
+                disabled={errorType === "locked" && lockTimeLeft > 0}
               >
                 {submitting ? "正在验证身份…" : "确认登录"}
               </Button>
             </form>
           ) : null}
         </div>
-      </main>
+      </LayerCard>
     </div>
   );
 }

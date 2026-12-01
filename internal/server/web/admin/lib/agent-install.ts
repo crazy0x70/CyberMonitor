@@ -40,10 +40,12 @@ export function isLoopbackAgentHost(endpoint: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!host) return false;
   if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "::" || host === "0.0.0.0") {
+    return true;
+  }
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!ipv4) return false;
-  if (!ipv4[1].startsWith("127")) return false;
+  if (ipv4[1] !== "127") return false;
   return ipv4.slice(1).every((part) => Number(part) <= 255);
 }
 

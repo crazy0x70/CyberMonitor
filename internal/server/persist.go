@@ -502,6 +502,8 @@ func ResetAdminPassword(dataDir string) (ResetResult, error) {
 		return ResetResult{}, err
 	}
 	payload.Settings.AdminPass = newHash
+	// 密码重置属于紧急恢复操作：若此前禁用了密码登录，必须重新开启，避免重置后仍无法登录。
+	payload.Settings.AdminAuth.PasswordLoginEnabled = true
 	tokenSalt, err := randomToken(adminTokenLength)
 	if err != nil {
 		return ResetResult{}, err

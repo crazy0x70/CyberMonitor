@@ -5,10 +5,10 @@ import (
 	"errors"
 	"log"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -43,15 +43,12 @@ type OfflineInsights struct {
 type OfflineStore struct {
 	db       *tsdb.DB
 	appendMu sync.Mutex
-	closed   bool
+	closed   atomic.Bool
 }
 
 func OpenOfflineStore(dir string) (*OfflineStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("offline history dir required")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
 	}
 
 	opts := tsdb.DefaultOptions()
@@ -59,7 +56,7 @@ func OpenOfflineStore(dir string) (*OfflineStore, error) {
 	opts.MaxBytes = offlineMaxBytes
 	opts.OutOfOrderTimeWindow = int64(offlineOutOfOrderWindow / time.Millisecond)
 
-	db, err := tsdb.Open(dir, nil, nil, opts, nil)
+	db, err := openTSDBWithRecovery(dir, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -73,11 +70,11 @@ func (s *OfflineStore) Close() error {
 		return nil
 	}
 	s.appendMu.Lock()
-	if s.closed || s.db == nil {
+	if s.closed.Load() || s.db == nil {
 		s.appendMu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.closed.Store(true)
 	db := s.db
 	s.appendMu.Unlock()
 	return db.Close()
@@ -94,7 +91,7 @@ func (s *OfflineStore) AppendEvent(nodeID string, recoveredAt time.Time, duratio
 
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilOfflineStore
 	}
 
@@ -128,7 +125,7 @@ func (s *OfflineStore) AppendEvent(nodeID string, recoveredAt time.Time, duratio
 }
 
 func (s *OfflineStore) QueryInsights(ctx context.Context, nodeID string, now time.Time, recentLimit int) (OfflineInsights, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return OfflineInsights{}, errNilOfflineStore
 	}
 	nodeID = strings.TrimSpace(nodeID)
@@ -165,7 +162,7 @@ func (s *OfflineStore) QueryInsights(ctx context.Context, nodeID string, now tim
 }
 
 func (s *OfflineStore) HasNodeHistory(nodeID string) (bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return false, errNilOfflineStore
 	}
 	var err error
@@ -196,6 +193,9 @@ func (s *OfflineStore) scanSessions(ctx context.Context, nodeID string, from, to
 }
 
 func (s *OfflineStore) scanSessionsMillis(ctx context.Context, nodeID string, mint, maxt int64, visit func(OfflineSession) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	nodeID, ok, err := s.scanNodeID(nodeID)
 	if err != nil {
 		return err
@@ -225,8 +225,18 @@ func (s *OfflineStore) scanSessionsMillis(ctx context.Context, nodeID string, mi
 	}, nameMatcher, nodeMatcher)
 
 	for seriesSet.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		iterator := seriesSet.At().Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}
@@ -255,7 +265,7 @@ func (s *OfflineStore) scanSessionsMillis(ctx context.Context, nodeID string, mi
 }
 
 func (s *OfflineStore) scanNodeID(nodeID string) (string, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return "", false, errNilOfflineStore
 	}
 	nodeID = strings.TrimSpace(nodeID)
@@ -367,7 +377,7 @@ func (buffer *recentOfflineSessions) NewestFirst() []OfflineSession {
 }
 
 func (s *OfflineStore) HasEventForSession(nodeID string, startedAt time.Time) (bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return false, errNilOfflineStore
 	}
 	normalizedID, err := NormalizeNodeID(nodeID)
@@ -401,10 +411,6 @@ func (s *OfflineStore) HasEventForSession(nodeID string, startedAt time.Time) (b
 	return found, nil
 }
 
-func normalizeOfflineSessionStartedAt(startedAt time.Time) time.Time {
-	return startedAt.UTC().Add(500 * time.Millisecond).Truncate(time.Second)
-}
-
 func (s *OfflineStore) DeleteNode(nodeID string) error {
 	if s == nil || s.db == nil {
 		return errNilOfflineStore
@@ -419,7 +425,7 @@ func (s *OfflineStore) DeleteNode(nodeID string) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilOfflineStore
 	}
 
@@ -436,7 +442,7 @@ func (s *OfflineStore) Clear() error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilOfflineStore
 	}
 

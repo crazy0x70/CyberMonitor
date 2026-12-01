@@ -2,16 +2,30 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cyber_monitor/internal/agentrpc"
 	"cyber_monitor/internal/metrics"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeControlPlane struct {
@@ -801,5 +815,390 @@ func TestSyncMountedRemoteDiskDetailsConcurrentWithSweepCompletionNoDeadlockOrRe
 	defer runner.diskDetailsMu.Unlock()
 	if len(runner.diskDetailsSnapshot) == 0 || runner.diskDetailsSnapshot[0].Name != "nvme0n1" {
 		t.Fatalf("expected physical disk preserved after concurrent sync/sweep, got %+v", runner.diskDetailsSnapshot)
+	}
+}
+
+func TestParseGRPCTargetSkipsSubpathAndResolvesDefaults(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantTarget string
+		wantSecure bool
+	}{
+		{raw: "https://monitor.example.com", wantTarget: "monitor.example.com:443", wantSecure: true},
+		{raw: "https://monitor.example.com/", wantTarget: "monitor.example.com:443", wantSecure: true},
+		{raw: "https://monitor.example.com/subpath", wantTarget: "", wantSecure: false},
+		{raw: "http://127.0.0.1:25012/monitor", wantTarget: "", wantSecure: false},
+		{raw: "http://127.0.0.1", wantTarget: "127.0.0.1:80", wantSecure: false},
+		{raw: "https://[::1]", wantTarget: "[::1]:443", wantSecure: true},
+	}
+	for _, tc := range cases {
+		target, secure, err := parseGRPCTarget(tc.raw)
+		if err != nil {
+			t.Fatalf("parseGRPCTarget(%q) unexpected err: %v", tc.raw, err)
+		}
+		if target != tc.wantTarget || secure != tc.wantSecure {
+			t.Errorf("parseGRPCTarget(%q) = (%q, %v), want (%q, %v)", tc.raw, target, secure, tc.wantTarget, tc.wantSecure)
+		}
+	}
+}
+
+type stubAgentRPCServer struct {
+	agentrpc.AgentServiceServer
+	failGRPC  atomic.Bool
+	grpcCalls atomic.Int32
+}
+
+func (s *stubAgentRPCServer) ReportStats(_ context.Context, _ *agentrpc.ReportStatsRequest) (*agentrpc.ReportStatsResponse, error) {
+	s.grpcCalls.Add(1)
+	if s.failGRPC.Load() {
+		return nil, status.Error(codes.Unavailable, "transient grpc outage")
+	}
+	return &agentrpc.ReportStatsResponse{Status: "ok"}, nil
+}
+
+func TestControlPlaneTransportFallbackAndPeriodicGRPCRecovery(t *testing.T) {
+	rpcStub := &stubAgentRPCServer{}
+	grpcSrv := grpc.NewServer(grpc.ForceServerCodec(agentrpc.GobCodec{}))
+	agentrpc.RegisterAgentServiceServer(grpcSrv, rpcStub)
+	defer grpcSrv.Stop()
+
+	var httpCalls atomic.Int32
+	httpMux := http.NewServeMux()
+	httpMux.HandleFunc("/api/v1/ingest", func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "refresh_config": false})
+	})
+
+	handler := h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 && strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") {
+			grpcSrv.ServeHTTP(w, r)
+			return
+		}
+		httpMux.ServeHTTP(w, r)
+	}), &http2.Server{})
+
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	transport := newControlPlaneTransportWithOptions(
+		Config{ServerURL: srv.URL, NodeID: "n1"},
+		srv.Client(),
+		grpcTransportOptions{
+			fallbackBackoff: 80 * time.Millisecond,
+			dialTimeout:     time.Second,
+			callTimeout:     time.Second,
+		},
+	)
+	defer transport.Close()
+
+	sample := metrics.NodeStats{NodeID: "n1"}
+	// 1. Initial call uses gRPC.
+	if _, err := transport.ReportStats(context.Background(), sample, "tok"); err != nil {
+		t.Fatalf("initial gRPC call failed: %v", err)
+	}
+	if rpcStub.grpcCalls.Load() != 1 || httpCalls.Load() != 0 {
+		t.Fatalf("expected initial call on gRPC only, got grpc=%d http=%d", rpcStub.grpcCalls.Load(), httpCalls.Load())
+	}
+
+	// 2. Transient gRPC outage falls back to HTTP and enters backoff.
+	rpcStub.failGRPC.Store(true)
+	if _, err := transport.ReportStats(context.Background(), sample, "tok"); err != nil {
+		t.Fatalf("fallback HTTP call failed: %v", err)
+	}
+	if httpCalls.Load() != 1 {
+		t.Fatalf("expected 1 HTTP fallback call, got %d", httpCalls.Load())
+	}
+
+	// 3. During backoff window, calls go straight to HTTP without hitting gRPC again.
+	beforeBackoffGRPC := rpcStub.grpcCalls.Load()
+	if _, err := transport.ReportStats(context.Background(), sample, "tok"); err != nil {
+		t.Fatalf("HTTP call during backoff failed: %v", err)
+	}
+	if rpcStub.grpcCalls.Load() != beforeBackoffGRPC || httpCalls.Load() != 2 {
+		t.Fatalf("expected call during backoff to stay on HTTP, got grpc=%d http=%d", rpcStub.grpcCalls.Load(), httpCalls.Load())
+	}
+
+	// 4. After backoff expires and gRPC is healthy again, transport recovers to gRPC.
+	rpcStub.failGRPC.Store(false)
+	time.Sleep(110 * time.Millisecond)
+	if _, err := transport.ReportStats(context.Background(), sample, "tok"); err != nil {
+		t.Fatalf("recovered gRPC call failed: %v", err)
+	}
+	if rpcStub.grpcCalls.Load() != beforeBackoffGRPC+1 || httpCalls.Load() != 2 {
+		t.Fatalf("expected periodic recovery back to gRPC, got grpc=%d http=%d", rpcStub.grpcCalls.Load(), httpCalls.Load())
+	}
+
+	// 5. Cancelled parent context must not falsely disable gRPC or hit HTTP.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := transport.ReportStats(canceledCtx, sample, "tok"); err == nil {
+		t.Fatalf("expected error on canceled context")
+	}
+	if httpCalls.Load() != 2 {
+		t.Fatalf("canceled context should not trigger HTTP fallback, got http=%d", httpCalls.Load())
+	}
+}
+
+func TestControlPlaneTransportHTTP1OnlyFailsFast(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "refresh_config": false})
+	}))
+	defer srv.Close()
+
+	transport := newControlPlaneTransportWithOptions(
+		Config{ServerURL: srv.URL, NodeID: "n1"},
+		srv.Client(),
+		grpcTransportOptions{
+			fallbackBackoff: time.Minute,
+			dialTimeout:     4 * time.Second,
+			callTimeout:     4 * time.Second,
+		},
+	)
+	defer transport.Close()
+
+	start := time.Now()
+	if _, err := transport.ReportStats(context.Background(), metrics.NodeStats{NodeID: "n1"}, "tok"); err != nil {
+		t.Fatalf("expected HTTP/1.1 fallback to succeed, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected fast fallback on HTTP/1.1-only server (no 4s WaitForReady stall), took %v", elapsed)
+	}
+}
+
+func TestRuntimeConfigClearsRemoteAliasAndGroupWithoutResurrection(t *testing.T) {
+	rc := newRuntimeConfig(Config{NodeAlias: "local-alias", NodeGroup: "local-group"})
+
+	// Before first ingest seeds server, empty remote config preserves local flags.
+	rc.Update(RemoteConfig{})
+	alias, group, _, _ := rc.Snapshot()
+	if alias != "local-alias" || group != "local-group" {
+		t.Fatalf("expected local alias/group preserved before seeding, got alias=%q group=%q", alias, group)
+	}
+
+	// Once remote sets alias/group, clearing them on server must clear agent copy too.
+	rc.Update(RemoteConfig{Alias: "prod-web", Group: "prod"})
+	alias, group, _, _ = rc.Snapshot()
+	if alias != "prod-web" || group != "prod" {
+		t.Fatalf("expected remote alias/group applied, got alias=%q group=%q", alias, group)
+	}
+
+	rc.Update(RemoteConfig{Alias: "", Group: ""})
+	alias, group, _, _ = rc.Snapshot()
+	if alias != "" || group != "" {
+		t.Fatalf("expected cleared remote alias/group not resurrected, got alias=%q group=%q", alias, group)
+	}
+
+	// Clearing after first ingest seeded local alias (even before remote echoed it back).
+	rc2 := newRuntimeConfig(Config{NodeAlias: "seeded-alias", NodeGroup: "seeded-group"})
+	rc2.MarkLocalSeeded()
+	rc2.Update(RemoteConfig{Alias: "", Group: ""})
+	alias2, group2, _, _ := rc2.Snapshot()
+	if alias2 != "" || group2 != "" {
+		t.Fatalf("expected empty remote config to clear seeded local alias/group, got alias=%q group=%q", alias2, group2)
+	}
+}
+
+func TestReconcileDiskDetailsClearsAllUnmountedRemoteOnlyHost(t *testing.T) {
+	remoteOnly := []metrics.DiskDevice{
+		{Name: "/mnt/gdrive", Model: "gdrive:", Type: "Cloud", Total: 1_000_000_000_000, Used: 100_000_000_000},
+	}
+	merged, changed := reconcileDiskDetailsWithRemoteMounts(remoteOnly, nil)
+	if !changed || len(merged) != 0 {
+		t.Fatalf("expected physical-diskless host to clear unmounted remote disks, got changed=%v merged=%+v", changed, merged)
+	}
+}
+
+func TestReadStableHostFingerprintStabilityAndSymlinkConfinement(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("etc/machine-id", "a1b2c3d4e5f60718293a4b5c6d7e8f90\n")
+	mustWrite("etc/hostname", "host-a\n")
+	id1, err := resolveStableDockerNodeID(root)
+	if err != nil {
+		t.Fatalf("resolveStableDockerNodeID failed: %v", err)
+	}
+
+	// Renaming hostname or toggling root-only DMI visibility (e.g. enabling SMART) must NOT change node ID.
+	mustWrite("etc/hostname", "host-renamed\n")
+	mustWrite("sys/class/dmi/id/product_uuid", "11111111-2222-3333-4444-555555555555\n")
+	mustWrite("sys/class/dmi/id/product_serial", "SN-123456\n")
+	id2, err := resolveStableDockerNodeID(root)
+	if err != nil {
+		t.Fatalf("resolveStableDockerNodeID after changes failed: %v", err)
+	}
+	if id1 != id2 {
+		t.Fatalf("expected stable Docker node ID across hostname/DMI changes: %q != %q", id1, id2)
+	}
+
+	// Absolute symlink /host/var/lib/dbus/machine-id -> /etc/machine-id must stay confined inside hostRoot.
+	rootSymlink := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootSymlink, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootSymlink, "var/lib/dbus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootSymlink, "etc/target-mid"), []byte("1234567890abcdef1234567890abcdef\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/target-mid", filepath.Join(rootSymlink, "var/lib/dbus/machine-id")); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := readStableHostFingerprint(rootSymlink)
+	if err != nil || fp != "machine-id=1234567890abcdef1234567890abcdef" {
+		t.Fatalf("expected confined symlink resolution inside hostRoot, got fp=%q err=%v", fp, err)
+	}
+
+	// Placeholder DMI values and generic localhost must be rejected with os.ErrNotExist.
+	rootPlaceholder := t.TempDir()
+	for rel, content := range map[string]string{
+		"etc/machine-id":                 "uninitialized\n",
+		"sys/class/dmi/id/product_uuid":  "00000000-0000-0000-0000-000000000000\n",
+		"sys/class/dmi/id/product_serial": "To be filled by O.E.M.\n",
+		"sys/class/dmi/id/board_serial":  "Default string\n",
+		"etc/hostname":                   "localhost\n",
+	} {
+		full := filepath.Join(rootPlaceholder, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := readStableHostFingerprint(rootPlaceholder); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for placeholder-only hostRoot, got %v", err)
+	}
+}
+
+func TestPersistAndLoadAgentTokenTightensPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission mode test")
+	}
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "agent-token")
+	if err := persistAgentToken(tokenPath, "secret-token-123"); err != nil {
+		t.Fatalf("persistAgentToken failed: %v", err)
+	}
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat token file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %#o", perm)
+	}
+
+	// Simulate an externally created overly broad file and verify loadPersistedAgentToken tightens it.
+	if err := os.Chmod(tokenPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadPersistedAgentToken(tokenPath)
+	if err != nil || got != "secret-token-123" {
+		t.Fatalf("loadPersistedAgentToken failed: got=%q err=%v", got, err)
+	}
+	info, err = os.Stat(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected loadPersistedAgentToken to tighten mode to 0600, got %#o", perm)
+	}
+}
+
+func TestProbeCandidatesStopOnExpiredBudgetAndValidateSSRFEdges(t *testing.T) {
+	origICMPRound := icmpRoundTimeout
+	origTCPRound := tcpRoundTimeout
+	defer func() {
+		icmpRoundTimeout = origICMPRound
+		tcpRoundTimeout = origTCPRound
+	}()
+	icmpRoundTimeout = 60 * time.Millisecond
+	tcpRoundTimeout = 60 * time.Millisecond
+
+	icmpCalls := 0
+	_, loss, st, _ := probeICMPCandidates(context.Background(), []string{"1.1.1.1", "1.0.0.1"}, func(ctx context.Context, host string) (*float64, float64, string, string) {
+		icmpCalls++
+		<-ctx.Done()
+		return nil, 100, "timeout", ctx.Err().Error()
+	})
+	if icmpCalls != 1 || st != "timeout" || loss != 100 {
+		t.Fatalf("expected ICMP probe to stop after round budget expired with timeout/100, got calls=%d status=%q loss=%.1f", icmpCalls, st, loss)
+	}
+
+	tcpCalls := 0
+	_, tcpSt, _ := probeTCPCandidates(context.Background(), []string{"1.1.1.1", "1.0.0.1"}, 443, func(ctx context.Context, host string, port int) (*float64, string, string) {
+		tcpCalls++
+		<-ctx.Done()
+		return nil, "timeout", ctx.Err().Error()
+	})
+	if tcpCalls != 1 || tcpSt != "timeout" {
+		t.Fatalf("expected TCP probe to stop after round budget expired with timeout, got calls=%d status=%q", tcpCalls, tcpSt)
+	}
+
+	// Trailing-dot loopback IP literal must be rejected without calling DNS.
+	dnsCalled := false
+	if _, err := resolvePublicProbeHostWithResolver(context.Background(), "127.0.0.1.", func(context.Context, string) ([]net.IP, error) {
+		dnsCalled = true
+		return []net.IP{net.ParseIP("1.1.1.1")}, nil
+	}); err == nil || dnsCalled {
+		t.Fatalf("expected trailing-dot loopback IP rejected without DNS call, err=%v dnsCalled=%v", err, dnsCalled)
+	}
+
+	// Private IP appearing after maxProbeCandidates (5th IP) must still reject the mixed record set.
+	if _, err := resolvePublicProbeHostWithResolver(context.Background(), "mixed.example.com", func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{
+			net.ParseIP("1.1.1.1"),
+			net.ParseIP("1.0.0.1"),
+			net.ParseIP("8.8.8.8"),
+			net.ParseIP("8.8.4.4"),
+			net.ParseIP("10.0.0.1"),
+		}, nil
+	}); err == nil {
+		t.Fatalf("expected mixed public+private DNS answer rejected even beyond maxProbeCandidates")
+	}
+
+	// Uppercase TCP type normalization & invalid port / unknown type validation.
+	res := runSingleNetworkTest(
+		context.Background(),
+		metrics.NetworkTestConfig{Name: "UpperTCP", Type: "TCP", Host: "1.1.1.1", Port: 443},
+		time.Now,
+		func(_ context.Context, host string, port int) (*float64, string, string) {
+			v := 5.0
+			return &v, "ok", ""
+		},
+		nil,
+	)
+	if res.Status != "ok" || res.Type != "tcp" || res.Port != 443 {
+		t.Fatalf("expected uppercase TCP normalized and probed, got %+v", res)
+	}
+
+	badPort := runSingleNetworkTest(
+		context.Background(),
+		metrics.NetworkTestConfig{Name: "BadPort", Type: "tcp", Host: "1.1.1.1", Port: 70000},
+		time.Now, nil, nil,
+	)
+	if badPort.Status != "error" || badPort.Error == "" {
+		t.Fatalf("expected invalid port rejected, got %+v", badPort)
+	}
+
+	badType := runSingleNetworkTest(
+		context.Background(),
+		metrics.NetworkTestConfig{Name: "BadType", Type: "http", Host: "1.1.1.1"},
+		time.Now, nil, nil,
+	)
+	if badType.Status != "error" || badType.Error == "" {
+		t.Fatalf("expected unsupported probe type rejected, got %+v", badType)
 	}
 }

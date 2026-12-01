@@ -13,9 +13,20 @@ if [ "$(id -u)" -ne 0 ]; then
 	exec "${BINARY_PATH}" "$@"
 fi
 
-if [ -n "${TZ:-}" ] && [ -f "/usr/share/zoneinfo/${TZ}" ]; then
-	ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime
-	printf '%s\n' "${TZ}" >/etc/timezone
+if [ -n "${TZ:-}" ]; then
+	case "${TZ}" in
+		/* | *..*) ;;
+		*)
+			if [ -f "/usr/share/zoneinfo/${TZ}" ]; then
+				ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime
+				printf '%s\n' "${TZ}" >/etc/timezone
+			fi
+			;;
+	esac
+fi
+
+if [ "${RUNTIME_USER}" = "root" ] || [ "${RUNTIME_USER}" = "0" ]; then
+	exec "${BINARY_PATH}" "$@"
 fi
 
 normalize_path() {
@@ -76,17 +87,21 @@ if [ "${CM_ENABLE_DOCKER_UPDATE:-0}" = "1" ] && [ -S "${socket}" ]; then
 	gid="$(stat -c '%g' "${socket}")"
 	group="$(awk -F: -v gid="${gid}" '$3 == gid { print $1; exit }' /etc/group)"
 	if [ -z "${group}" ]; then
-		group="dockerhost"
+		group="dockerhost-${gid}"
 		if command -v groupadd >/dev/null 2>&1; then
-			groupadd --gid "${gid}" --system "${group}"
+			groupadd --gid "${gid}" --system "${group}" 2>/dev/null || \
+				group="$(awk -F: -v gid="${gid}" '$3 == gid { print $1; exit }' /etc/group)"
 		else
-			addgroup -g "${gid}" -S "${group}"
+			addgroup -g "${gid}" -S "${group}" 2>/dev/null || \
+				group="$(awk -F: -v gid="${gid}" '$3 == gid { print $1; exit }' /etc/group)"
 		fi
 	fi
-	if command -v usermod >/dev/null 2>&1; then
-		usermod -aG "${group}" "${RUNTIME_USER}" 2>/dev/null || true
-	else
-		addgroup "${RUNTIME_USER}" "${group}" 2>/dev/null || true
+	if [ -n "${group}" ]; then
+		if command -v usermod >/dev/null 2>&1; then
+			usermod -aG "${group}" "${RUNTIME_USER}" 2>/dev/null || true
+		else
+			addgroup "${RUNTIME_USER}" "${group}" 2>/dev/null || true
+		fi
 	fi
 fi
 

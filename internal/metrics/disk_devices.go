@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"io"
@@ -242,6 +243,7 @@ func (c *Collector) collectDiskUsageIsolated() []DiskPartition {
 					Device:     mount.Device,
 					Mountpoint: mount.Mountpoint,
 					Fstype:     mount.Fstype,
+					MajorMinor: mount.MajorMinor,
 					StatPath:   resolveHostMountPath(hostRoot, mount.Mountpoint),
 					ReadOnly:   mount.ReadOnly,
 				})
@@ -384,6 +386,11 @@ type smartctlInfo struct {
 	WriteBytes   *uint64
 }
 
+type smartctlSCSIDirectionCounter struct {
+	TotalBytesProcessed *uint64         `json:"total_bytes_processed"`
+	GigabytesProcessed  json.RawMessage `json:"gigabytes_processed"`
+}
+
 type smartctlJSONPayload struct {
 	Device struct {
 		Type     string `json:"type"`
@@ -405,6 +412,19 @@ type smartctlJSONPayload struct {
 		DataUnitsRead    *uint64 `json:"data_units_read"`
 		DataUnitsWritten *uint64 `json:"data_units_written"`
 	} `json:"nvme_smart_health_information_log"`
+	ATADeviceStatistics *struct {
+		Pages []struct {
+			Number int    `json:"number"`
+			Name   string `json:"name"`
+			Table  []struct {
+				Name  string  `json:"name"`
+				Value *uint64 `json:"value"`
+				Flags *struct {
+					Valid *bool `json:"valid"`
+				} `json:"flags"`
+			} `json:"table"`
+		} `json:"pages"`
+	} `json:"ata_device_statistics"`
 	ATASmartAttributes *struct {
 		Table []struct {
 			ID   int    `json:"id"`
@@ -415,6 +435,10 @@ type smartctlJSONPayload struct {
 			} `json:"raw"`
 		} `json:"table"`
 	} `json:"ata_smart_attributes"`
+	SCSIErrorCounterLog *struct {
+		Read  *smartctlSCSIDirectionCounter `json:"read"`
+		Write *smartctlSCSIDirectionCounter `json:"write"`
+	} `json:"scsi_error_counter_log"`
 }
 
 func defaultLookupSmartctlPath() string {
@@ -451,7 +475,7 @@ func defaultRunSmartctlJSON(ctx context.Context, smartctlPath, devPath string) (
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, smartctlDeviceTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, smartctlPath, "--json=c", "-n", "standby", "-a", devPath)
+	cmd := exec.CommandContext(cmdCtx, smartctlPath, "--json=c", "-n", "standby", "-x", devPath)
 	cmdutil.HideWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
@@ -521,6 +545,11 @@ func parseSmartctlJSON(raw []byte) (smartctlInfo, bool) {
 		info.PowerOnHours = &v
 	}
 
+	blockSize := payload.LogicalBlockSize
+	if blockSize == 0 {
+		blockSize = defaultLogicalBlkSize
+	}
+
 	if payload.NVMeSmartLog != nil {
 		if payload.NVMeSmartLog.DataUnitsRead != nil {
 			v := mulUint64Saturating(*payload.NVMeSmartLog.DataUnitsRead, nvmeDataUnitBytes)
@@ -532,29 +561,70 @@ func parseSmartctlJSON(raw []byte) (smartctlInfo, bool) {
 		}
 	}
 
-	if payload.ATASmartAttributes != nil {
-		blockSize := payload.LogicalBlockSize
-		if blockSize == 0 {
-			blockSize = defaultLogicalBlkSize
+	// ATA GP Log 0x04 (Device Statistics，由 smartctl -x 输出)：现代 SATA HDD/SSD 的标准 64 位终身扇区读写统计。
+	if payload.ATADeviceStatistics != nil {
+		for _, page := range payload.ATADeviceStatistics.Pages {
+			for _, entry := range page.Table {
+				if entry.Value == nil {
+					continue
+				}
+				if entry.Flags != nil && entry.Flags.Valid != nil && !*entry.Flags.Valid {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(entry.Name)) {
+				case "logical sectors written":
+					if info.WriteBytes == nil {
+						v := mulUint64Saturating(*entry.Value, blockSize)
+						info.WriteBytes = &v
+					}
+				case "logical sectors read":
+					if info.ReadBytes == nil {
+						v := mulUint64Saturating(*entry.Value, blockSize)
+						info.ReadBytes = &v
+					}
+				case "power-on hours":
+					if info.PowerOnHours == nil {
+						v := *entry.Value
+						info.PowerOnHours = &v
+					}
+				}
+			}
 		}
+	}
+
+	if payload.ATASmartAttributes != nil {
 		for _, attr := range payload.ATASmartAttributes.Table {
-			switch attr.ID {
-			case 9:
+			if attr.ID == 9 {
 				if info.PowerOnHours == nil {
 					if hours, ok := parseATAPowerOnHours(attr.Raw.Value, attr.Raw.String); ok {
 						info.PowerOnHours = &hours
 					}
 				}
-			case 241:
-				if info.WriteBytes == nil {
-					v := mulUint64Saturating(attr.Raw.Value, blockSize)
-					info.WriteBytes = &v
-				}
-			case 242:
-				if info.ReadBytes == nil {
-					v := mulUint64Saturating(attr.Raw.Value, blockSize)
+				continue
+			}
+			if isWrite, bytesVal, ok := parseATASmartIOBytes(attr.ID, attr.Name, attr.Raw.Value, attr.Raw.String, blockSize); ok {
+				if isWrite {
+					if info.WriteBytes == nil {
+						v := bytesVal
+						info.WriteBytes = &v
+					}
+				} else if info.ReadBytes == nil {
+					v := bytesVal
 					info.ReadBytes = &v
 				}
+			}
+		}
+	}
+
+	if payload.SCSIErrorCounterLog != nil {
+		if info.ReadBytes == nil {
+			if v, ok := parseSmartctlSCSIDirectionBytes(payload.SCSIErrorCounterLog.Read); ok {
+				info.ReadBytes = &v
+			}
+		}
+		if info.WriteBytes == nil {
+			if v, ok := parseSmartctlSCSIDirectionBytes(payload.SCSIErrorCounterLog.Write); ok {
+				info.WriteBytes = &v
 			}
 		}
 	}
@@ -587,6 +657,150 @@ func applySmartctlInfo(dev *DiskDevice, info smartctlInfo) {
 		v := *info.WriteBytes
 		dev.WriteBytes = &v
 	}
+}
+
+var smartctlRawSizeHintPattern = regexp.MustCompile(`[\(\[]\s*([0-9]+(?:\.[0-9]+)?)\s*(kib|mib|gib|tib|pib|kb|mb|gb|tb|pb)\s*[\)\]]`)
+
+func parseSmartctlRawSizeHintBytes(rawStr string) (uint64, bool) {
+	m := smartctlRawSizeHintPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(rawStr)))
+	if len(m) != 3 {
+		return 0, false
+	}
+	num, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) || num < 0 {
+		return 0, false
+	}
+	var scale float64
+	switch m[2] {
+	case "kb":
+		scale = 1e3
+	case "mb":
+		scale = 1e6
+	case "gb":
+		scale = 1e9
+	case "tb":
+		scale = 1e12
+	case "pb":
+		scale = 1e15
+	case "kib":
+		scale = 1024
+	case "mib":
+		scale = 1024 * 1024
+	case "gib":
+		scale = 1024 * 1024 * 1024
+	case "tib":
+		scale = 1024 * 1024 * 1024 * 1024
+	case "pib":
+		scale = 1024 * 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, false
+	}
+	bytesFloat := num * scale
+	if math.IsNaN(bytesFloat) || math.IsInf(bytesFloat, 0) || bytesFloat >= float64(math.MaxUint64) {
+		return math.MaxUint64, true
+	}
+	return uint64(math.Round(bytesFloat)), true
+}
+
+func parseATASmartIOBytes(attrID int, attrName string, rawVal uint64, rawStr string, blockSize uint64) (isWrite bool, bytesVal uint64, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(attrName))
+	for _, reject := range []string{"temp", "error", "wear", "life", "remain", "erase", "program_page", "fail", "retry"} {
+		if strings.Contains(lower, reject) {
+			return false, 0, false
+		}
+	}
+	switch attrID {
+	case 241:
+		if strings.Contains(lower, "read") && !strings.Contains(lower, "writ") {
+			return false, 0, false
+		}
+		isWrite = true
+	case 242:
+		if strings.Contains(lower, "writ") && !strings.Contains(lower, "read") {
+			return false, 0, false
+		}
+		isWrite = false
+	case 246:
+		switch {
+		case strings.Contains(lower, "lba") && strings.Contains(lower, "writ"),
+			strings.Contains(lower, "host_writ"),
+			strings.Contains(lower, "total_writ"):
+			isWrite = true
+		case strings.Contains(lower, "lba") && strings.Contains(lower, "read"),
+			strings.Contains(lower, "host_read"),
+			strings.Contains(lower, "total_read"):
+			isWrite = false
+		default:
+			return false, 0, false
+		}
+	default:
+		return false, 0, false
+	}
+
+	const (
+		kib = uint64(1024)
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case strings.Contains(lower, "32mib"):
+		return isWrite, mulUint64Saturating(rawVal, 32*mib), true
+	case strings.Contains(lower, "64kib"), strings.Contains(lower, "65536"):
+		return isWrite, mulUint64Saturating(rawVal, 64*kib), true
+	case strings.Contains(lower, "gib"), strings.HasSuffix(lower, "_gb"):
+		return isWrite, mulUint64Saturating(rawVal, gib), true
+	case strings.Contains(lower, "mib"), strings.HasSuffix(lower, "_mb"):
+		return isWrite, mulUint64Saturating(rawVal, mib), true
+	}
+
+	unit := blockSize
+	if unit == 0 || strings.Contains(lower, "lba") {
+		unit = defaultLogicalBlkSize
+	}
+	baseBytes := mulUint64Saturating(rawVal, unit)
+	// 部分 SATA SSD 在 drivedb 中虽名为 Total_LBAs_Written，实际以 32MiB/65536 扇区计数，
+	// smartctl 会在 raw.string 附带换算值（如 "10000 [327 GB]"），显著大于扇区估算时优先采用。
+	if hintBytes, hasHint := parseSmartctlRawSizeHintBytes(rawStr); hasHint && rawVal > 0 && hintBytes > mulUint64Saturating(baseBytes, 16) {
+		return isWrite, hintBytes, true
+	}
+	return isWrite, baseBytes, true
+}
+
+func parseSmartctlSCSIDirectionBytes(counter *smartctlSCSIDirectionCounter) (uint64, bool) {
+	if counter == nil {
+		return 0, false
+	}
+	if counter.TotalBytesProcessed != nil {
+		return *counter.TotalBytesProcessed, true
+	}
+	trimmed := bytes.TrimSpace(counter.GigabytesProcessed)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return 0, false
+	}
+	var gb float64
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, false
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return 0, false
+		}
+		gb = parsed
+	} else {
+		if err := json.Unmarshal(trimmed, &gb); err != nil {
+			return 0, false
+		}
+	}
+	if math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+		return 0, false
+	}
+	bytesFloat := gb * 1e9
+	if math.IsInf(bytesFloat, 0) || bytesFloat >= float64(math.MaxUint64) {
+		return math.MaxUint64, true
+	}
+	return uint64(math.Round(bytesFloat)), true
 }
 
 func parseATAPowerOnHours(rawVal uint64, rawStr string) (uint64, bool) {
@@ -1923,6 +2137,13 @@ func (c *Collector) sampleMountedRemotePartitionsAt(now time.Time) []DiskPartiti
 
 		hostRoot := c.hostRoot
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					c.remoteDiskMu.Lock()
+					c.remoteDiskRefreshing = false
+					c.remoteDiskMu.Unlock()
+				}
+			}()
 			bgCtx, bgCancel := context.WithTimeout(context.Background(), 4*time.Second)
 			bgPhysKeys, bgPhysAuth, _ := c.snapshotWindowsPhysDriveState()
 			bgParts, bgDevs, bgOK := collectRemoteDiskData(bgCtx, hostRoot, bgPhysKeys, bgPhysAuth)
@@ -1954,6 +2175,13 @@ func (c *Collector) sampleMountedRemotePartitionsAt(now time.Time) []DiskPartiti
 	if needAsync {
 		hostRoot := c.hostRoot
 		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					c.remoteDiskMu.Lock()
+					c.remoteDiskRefreshing = false
+					c.remoteDiskMu.Unlock()
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			asyncPhysKeys, asyncPhysAuth, _ := c.snapshotWindowsPhysDriveState()
 			parts, devs, ok := collectRemoteDiskData(ctx, hostRoot, asyncPhysKeys, asyncPhysAuth)
@@ -2029,6 +2257,7 @@ type windowsLogicalDriveInfo struct {
 	Free               uint64
 	HasPhysicalDiskNum bool
 	PhysicalDiskNum    uint32
+	PhysicalDiskNums   []uint32
 }
 
 // windowsStringSlice 兼容 PowerShell 5.1 ConvertTo-Json 将单元素数组展平为字符串或 null 的情况。
@@ -2078,15 +2307,14 @@ type windowsPhysicalDiskPayload struct {
 }
 
 type windowsMountedDrivePayload struct {
-	Name            string `json:"Name"`
-	VolumeName      string `json:"VolumeName"`
-	FileSystem      string `json:"FileSystem"`
-	ProviderName    string `json:"ProviderName"`
-	DosDevice       string `json:"DosDevice,omitempty"`
-	DriveType       int    `json:"DriveType"`
-	Total           uint64 `json:"Total"`
-	Free            uint64 `json:"Free"`
-	VerifiedUnowned bool   `json:"-"`
+	Name         string `json:"Name"`
+	VolumeName   string `json:"VolumeName"`
+	FileSystem   string `json:"FileSystem"`
+	ProviderName string `json:"ProviderName"`
+	DosDevice    string `json:"DosDevice,omitempty"`
+	DriveType    int    `json:"DriveType"`
+	Total        uint64 `json:"Total"`
+	Free         uint64 `json:"Free"`
 }
 
 type windowsDiskQueryPayload struct {
@@ -2356,11 +2584,11 @@ func parseWindowsPhysicalDisksJSON(raw []byte) ([]windowsPhysicalDiskPayload, er
 
 var windowsCloudDriveMarkerKeywords = []string{
 	"winfsp", "dokan", "fuse", "rclone", "clouddrive", "cloudfs", "cbfs", "eldos",
-	"alist", "openlist", "raidrive", "webdav", "davfs", "juicefs", "pcloud",
-	"seadrive", "mountain duck", "googledrive", "google drive", "onedrive", "dropbox",
-	"cryptomator", "expandrive", "netdrive", "webdrive", "nextcloud", "owncloud",
-	"pikpak", "aliyundrive", "quark", "115pan", "115drive", "115cloud", "115open",
-	"115网盘", "115云", "123pan", "baidu",
+	"alist", "openlist", "raidrive", "webdav", "davfs", "s3fs", "s3mount", "ossfs", "cosfs",
+	"juicefs", "pcloud", "seadrive", "mountain duck", "googledrive", "google drive",
+	"onedrive", "dropbox", "cryptomator", "expandrive", "netdrive", "webdrive",
+	"nextcloud", "owncloud", "pikpak", "aliyundrive", "quark", "115pan", "115drive",
+	"115cloud", "115open", "115网盘", "115云", "123pan", "baidu",
 }
 
 func isASCIIAlphaNum(b byte) bool {
@@ -2577,9 +2805,78 @@ func isWindowsSubstOrSystemDosDevice(dosDevice string) bool {
 	return false
 }
 
+// parseWindowsVolumeDiskExtents 按 Win32 VOLUME_DISK_EXTENTS 内存布局（在 x86/x64/ARM64 上均为
+// 4B NumberOfDiskExtents + 4B 对齐填充 + N * 24B DISK_EXTENT，每项前 4B 为 DiskNumber）
+// 解析卷对应的物理盘编号列表并去重，同时返回 NumberOfDiskExtents 便于 ERROR_MORE_DATA 扩容重试。
+func parseWindowsVolumeDiskExtents(buf []byte, bytesReturned uint32) (diskNums []uint32, neededCount uint32, ok bool) {
+	if len(buf) < 4 {
+		return nil, 0, false
+	}
+	neededCount = binary.LittleEndian.Uint32(buf[0:4])
+	if neededCount == 0 {
+		return nil, 0, false
+	}
+	limit := len(buf)
+	if int(bytesReturned) < limit {
+		limit = int(bytesReturned)
+	}
+	const (
+		headerSize = 8
+		extentSize = 24
+	)
+	if limit < headerSize+extentSize {
+		return nil, neededCount, false
+	}
+	avail := (limit - headerSize) / extentSize
+	if int(neededCount) > avail {
+		return nil, neededCount, false
+	}
+	seen := make(map[uint32]struct{}, neededCount)
+	diskNums = make([]uint32, 0, neededCount)
+	for i := 0; i < int(neededCount); i++ {
+		off := headerSize + i*extentSize
+		num := binary.LittleEndian.Uint32(buf[off : off+4])
+		if _, dup := seen[num]; dup {
+			continue
+		}
+		seen[num] = struct{}{}
+		diskNums = append(diskNums, num)
+	}
+	return diskNums, neededCount, len(diskNums) > 0
+}
+
+func effectiveWindowsPhysicalDiskNums(drive windowsLogicalDriveInfo) []uint32 {
+	if len(drive.PhysicalDiskNums) > 0 {
+		seen := make(map[uint32]struct{}, len(drive.PhysicalDiskNums))
+		out := make([]uint32, 0, len(drive.PhysicalDiskNums))
+		for _, n := range drive.PhysicalDiskNums {
+			if _, dup := seen[n]; dup {
+				continue
+			}
+			seen[n] = struct{}{}
+			out = append(out, n)
+		}
+		return out
+	}
+	if drive.HasPhysicalDiskNum {
+		return []uint32{drive.PhysicalDiskNum}
+	}
+	return nil
+}
+
 func isWindowsDriveBackedByPhysicalDisk(drive windowsLogicalDriveInfo) bool {
-	if !drive.HasPhysicalDiskNum {
+	nums := effectiveWindowsPhysicalDiskNums(drive)
+	if len(nums) == 0 {
 		return false
+	}
+	if len(nums) >= 2 {
+		// 跨越 2 块及以上不同物理盘的卷必为跨区卷/带区卷/镜像卷/RAID，虚拟盘驱动（Dokan/WinFsp/ImDisk）不会返回多块物理盘。
+		return !hasWindowsCloudDriveMarker(windowsMountedDrivePayload{
+			VolumeName:   drive.VolumeName,
+			FileSystem:   drive.FileSystem,
+			ProviderName: drive.ProviderName,
+			DosDevice:    drive.DosDevice,
+		})
 	}
 	dos := strings.TrimSpace(drive.DosDevice)
 	return dos == "" || isWindowsPhysicalHarddiskDosDevice(dos)
@@ -2620,28 +2917,18 @@ func isWindowsMountedRemoteDrive(item windowsMountedDrivePayload) bool {
 	if item.DriveType == 4 {
 		return true
 	}
-	if item.VerifiedUnowned {
-		switch item.DriveType {
-		case 2, 3:
-			return true
-		case 0:
-			return strings.TrimSpace(item.DosDevice) != "" ||
-				strings.TrimSpace(item.FileSystem) != "" ||
-				strings.TrimSpace(item.VolumeName) != ""
-		default:
-			return false
-		}
-	}
 	dos := strings.ToLower(strings.TrimSpace(item.DosDevice))
+	// 严禁把任何 Windows 内核块卷/跨区卷/动态卷/存储空间（\Device\HarddiskVolume<N>、\Device\HarddiskDmVolumes\...）
+	// 误判为云盘，除非卷标/文件系统明确包含云盘特征。
+	if isWindowsPhysicalHarddiskDosDevice(dos) {
+		return hasWindowsCloudDriveMarker(item)
+	}
 	if item.DriveType == 0 {
 		// DRIVE_UNKNOWN 仅在存在明确非物理盘/非 subst 内核 DosDevice 时视为虚拟挂载盘。
-		return dos != "" && !isWindowsPhysicalHarddiskDosDevice(dos)
+		return dos != ""
 	}
 	if item.DriveType != 2 && item.DriveType != 3 {
 		return false
-	}
-	if isWindowsPhysicalHarddiskDosDevice(dos) {
-		return hasWindowsCloudDriveMarker(item)
 	}
 	// 有明确内核 DosDevice 且非物理硬盘/非 subst（例如 WinFsp/Dokan \Device\Volume{...}、
 	// CloudFS、CBFS、GoogleDriveFS、ImDisk、\??\UNC\... 等程序挂载本地盘）直接识别，不依赖关键字。
@@ -2747,15 +3034,14 @@ func collectWindowsMountedRemotePartitionsWithInventory(scanned []windowsLogical
 			continue
 		}
 		item := windowsMountedDrivePayload{
-			Name:            name,
-			VolumeName:      drive.VolumeName,
-			FileSystem:      drive.FileSystem,
-			ProviderName:    drive.ProviderName,
-			DosDevice:       drive.DosDevice,
-			DriveType:       drive.DriveType,
-			Total:           drive.Total,
-			Free:            drive.Free,
-			VerifiedUnowned: authoritativePhysInventory,
+			Name:         name,
+			VolumeName:   drive.VolumeName,
+			FileSystem:   drive.FileSystem,
+			ProviderName: drive.ProviderName,
+			DosDevice:    drive.DosDevice,
+			DriveType:    drive.DriveType,
+			Total:        drive.Total,
+			Free:         drive.Free,
 		}
 		if !hasWindowsMountedDriveCapacityOrVolumeInfo(item) || !isWindowsMountedRemoteDrive(item) {
 			continue
@@ -2780,6 +3066,15 @@ func collectWindowsMountedRemotePartitionsWithInventory(scanned []windowsLogical
 		})
 	}
 	return remoteDiskDevicesToPartitions(devs), devs
+}
+
+func containsFold(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
 }
 
 // reconcileWindowsDiskQuery 将 PowerShell 物理盘查询结果与原生 Win32 逻辑盘扫描结果合并：
@@ -2829,7 +3124,7 @@ func reconcileWindowsDiskQuery(query windowsDiskQueryPayload, scanned []windowsL
 	}
 
 	for _, drive := range scanned {
-		if isWindowsSubstOrSystemDosDevice(drive.DosDevice) || isWindowsDynamicOrShadowDosDevice(drive.DosDevice) {
+		if isWindowsSubstOrSystemDosDevice(drive.DosDevice) || isWindowsShadowCopyDosDevice(drive.DosDevice) {
 			continue
 		}
 		key := normalizeMountpointKey(drive.Name)
@@ -2843,9 +3138,58 @@ func reconcileWindowsDiskQuery(query windowsDiskQueryPayload, scanned []windowsL
 		used := drive.Total - free
 
 		isDriveLetter := len(key) == 2 && key[1] == ':' && key[0] >= 'A' && key[0] <= 'Z'
-		backedByPhysDisk := isWindowsDriveBackedByPhysicalDisk(drive)
+		letter := ""
 		if isDriveLetter {
-			letter := key[:1]
+			letter = key[:1]
+		}
+		physNums := effectiveWindowsPhysicalDiskNums(drive)
+		backedByPhysDisk := isWindowsDriveBackedByPhysicalDisk(drive)
+
+		// 跨区卷 / 带区卷 / 镜像卷 / RAID-5（IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS 返回 >=2 块不同物理盘）：
+		// 即使 PowerShell Get-Partition 未返回动态磁盘盘符或仅部分匹配，也同步把全部成员物理盘标记为 Spanned，
+		// 并将盘符/挂载路径归属到物理盘清单，彻底避免跨区卷落入 MountedDrives 被识别为云盘。
+		if backedByPhysDisk && len(physNums) >= 2 {
+			for _, diskNum := range physNums {
+				physID := strconv.FormatUint(uint64(diskNum), 10)
+				if idx, ok := physDiskIdxByID[physID]; ok {
+					pd := &query.PhysicalDisks[idx]
+					pd.Spanned = true
+					pd.Used = 0
+					pd.Free = 0
+					pd.PartTotal = 0
+					if isDriveLetter {
+						if !containsFold(pd.DriveLetters, letter) {
+							pd.DriveLetters = append(pd.DriveLetters, letter)
+						}
+						if letter == sysLetter {
+							pd.System = true
+						}
+					}
+				} else if drive.Total > 0 {
+					physDiskIdxByID[physID] = len(query.PhysicalDisks)
+					synthesizedPhysDisk[physID] = true
+					var letters windowsStringSlice
+					if isDriveLetter {
+						letters = windowsStringSlice{letter}
+					}
+					query.PhysicalDisks = append(query.PhysicalDisks, windowsPhysicalDiskPayload{
+						DeviceID:     physID,
+						System:       isDriveLetter && letter == sysLetter,
+						DriveLetters: letters,
+						Spanned:      true,
+					})
+				}
+			}
+			if isDriveLetter {
+				physLetters[letter] = struct{}{}
+			} else if _, exists := physAccessPaths[key]; !exists {
+				physAccessPaths[key] = struct{}{}
+				query.PhysicalAccessPaths = append(query.PhysicalAccessPaths, drive.Name)
+			}
+			continue
+		}
+
+		if isDriveLetter {
 			if _, owned := physLetters[letter]; owned {
 				continue
 			}
@@ -2853,10 +3197,12 @@ func reconcileWindowsDiskQuery(query windowsDiskQueryPayload, scanned []windowsL
 				if drive.Total == 0 {
 					continue
 				}
-				physID := strconv.FormatUint(uint64(drive.PhysicalDiskNum), 10)
+				physID := strconv.FormatUint(uint64(physNums[0]), 10)
 				if idx, ok := physDiskIdxByID[physID]; ok {
 					pd := &query.PhysicalDisks[idx]
-					pd.DriveLetters = append(pd.DriveLetters, letter)
+					if !containsFold(pd.DriveLetters, letter) {
+						pd.DriveLetters = append(pd.DriveLetters, letter)
+					}
 					if letter == sysLetter {
 						pd.System = true
 					}
@@ -2887,23 +3233,30 @@ func reconcileWindowsDiskQuery(query windowsDiskQueryPayload, scanned []windowsL
 				continue
 			}
 		} else {
-			if _, owned := physAccessPaths[key]; owned || backedByPhysDisk {
+			if _, owned := physAccessPaths[key]; owned {
+				continue
+			}
+			if backedByPhysDisk {
+				physAccessPaths[key] = struct{}{}
+				query.PhysicalAccessPaths = append(query.PhysicalAccessPaths, drive.Name)
 				continue
 			}
 		}
 
-		candidate := windowsMountedDrivePayload{
-			Name:            drive.Name,
-			VolumeName:      drive.VolumeName,
-			FileSystem:      drive.FileSystem,
-			ProviderName:    drive.ProviderName,
-			DosDevice:       drive.DosDevice,
-			DriveType:       drive.DriveType,
-			Total:           drive.Total,
-			Free:            free,
-			VerifiedUnowned: hadPhysInventory,
+		if isWindowsDynamicOrShadowDosDevice(drive.DosDevice) {
+			continue
 		}
-		if !hasWindowsMountedDriveCapacityOrVolumeInfo(candidate) {
+		candidate := windowsMountedDrivePayload{
+			Name:         drive.Name,
+			VolumeName:   drive.VolumeName,
+			FileSystem:   drive.FileSystem,
+			ProviderName: drive.ProviderName,
+			DosDevice:    drive.DosDevice,
+			DriveType:    drive.DriveType,
+			Total:        drive.Total,
+			Free:         free,
+		}
+		if !hasWindowsMountedDriveCapacityOrVolumeInfo(candidate) || !isWindowsMountedRemoteDrive(candidate) {
 			continue
 		}
 		if idx, exists := mountedIdxByKey[key]; exists {
@@ -2923,9 +3276,6 @@ func reconcileWindowsDiskQuery(query windowsDiskQueryPayload, scanned []windowsL
 			if existing.Total == 0 && candidate.Total > 0 {
 				existing.Total = candidate.Total
 				existing.Free = candidate.Free
-			}
-			if candidate.VerifiedUnowned {
-				existing.VerifiedUnowned = true
 			}
 			continue
 		}
@@ -2978,11 +3328,11 @@ func buildWindowsDiskDevices(
 			finalizeDiskUsage(&dev, item.Used, item.Free, item.PartTotal)
 		}
 		if item.HasPerfIO {
-			if dev.ReadBytes == nil {
+			if dev.ReadBytes == nil || *dev.ReadBytes < item.PerfReadBytes {
 				v := item.PerfReadBytes
 				dev.ReadBytes = &v
 			}
-			if dev.WriteBytes == nil {
+			if dev.WriteBytes == nil || *dev.WriteBytes < item.PerfWriteBytes {
 				v := item.PerfWriteBytes
 				dev.WriteBytes = &v
 			}

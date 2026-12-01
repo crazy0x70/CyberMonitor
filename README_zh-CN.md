@@ -152,26 +152,46 @@ powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-server -KeepD
 | `data/history/resource/` | CPU、内存与网络资源历史（可在 **基础设置 → 系统信息** 选择保留 `1` / `7` / `30` 天） |
 | `data/history/offline/` | 节点离线与恢复事件记录 |
 
-### 服务端常用参数
+### 服务端参数与环境变量
 
-脚本部署时可编辑 `/etc/cybermonitor/server.conf` 并重启服务；完整参数可通过 `-h` 查看。
+脚本部署时可编辑 `/etc/cybermonitor/server.conf` 并重启服务；运行 `-h` 可查看内置参数说明。
 
 | 启动参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `-listen` | `CM_LISTEN` | `:25012` | 状态页、管理后台及 Agent 接入的统一监听地址 |
-| `-data-dir` | `CM_DATA_DIR` | `./data` | 数据与历史存储目录 |
-| `-public-listen` | `CM_PUBLIC_LISTEN` | — | 将状态页与 Agent 接入拆至独立端口，便于仅在内网开放管理后台 |
-| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | 信任反向代理传递的 `X-Forwarded-*` 请求头（反代场景获取真实客户端 IP 需开启） |
+| `-listen` | `CM_LISTEN` | `:25012` | 管理端及未拆分端口时的统一监听地址（仅填端口号会自动补 `:`） |
+| `-public-listen` | `CM_PUBLIC_LISTEN` | — | 可选：将公开状态页与 Agent 接入拆至独立端口，便于仅在内网开放管理后台 |
+| `-data-dir` | `CM_DATA_DIR` | `./data`（Docker 为 `/data`） | 配置（`state.json`）与时序历史存储目录 |
+| `-admin-user` | `CM_ADMIN_USER` | `admin` | 初始管理员用户名（首次初始化 `state.json` 时生效） |
+| `-admin-pass` | `CM_ADMIN_PASS` | 随机生成 | 初始管理员密码（仅首次启动且尚无 `state.json` 时生效） |
 | `-admin-path` | `CM_ADMIN_PATH` | 随机生成 | 自定义管理后台访问路径 |
+| `-jwt-secret` | `CM_JWT_SECRET` | 随机生成 | 管理后台会话 JWT 签名密钥 |
+| `-agent-token` | `CM_AGENT_TOKEN` | 随机生成 | Agent 引导注册 Token |
+| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | 信任反向代理传递的 `X-Forwarded-*` 请求头（反代场景获取真实客户端 IP 需开启） |
+| `-reset-password` | — | `false` | 重置 `-data-dir` 中的管理员密码并打印新凭据后退出 |
+| `-version` | — | `false` | 输出版本号、Commit 与构建时间后退出 |
 
-### Agent 常用参数
+> **Docker 运行时环境变量（Server & Agent 通用）**：`CM_DEPLOY_MODE`（`docker` / `binary`）、`CM_ENABLE_DOCKER_UPDATE`（设为 `1` 并挂载 `/var/run/docker.sock` 时启用后台一键更新容器）、`CM_DOCKER_SOCKET`（默认 `/var/run/docker.sock`）、`CM_RUNTIME_USER`（容器入口运行用户，默认 `cm`；采集宿主机 SMART 时需设为 `root`）、`CM_CONTAINER_ID`（可选：手动指定当前容器 ID）。
 
-| 启动参数 | 环境变量 | 说明 |
-|---|---|---|
-| `-server-url` | `CM_SERVER_URL` | 主控服务端接入地址（优先 gRPC，失败自动回退 HTTP） |
-| `-agent-token` | `CM_AGENT_TOKEN` | 引导注册 Token（首次注册后自动持久化节点专属 Token） |
-| `-net-iface` | `CM_NET_IFACE` | 仅统计指定网卡流量（逗号分隔） |
-| `-disable-update` | `CM_DISABLE_UPDATE` | 禁用服务端下发的远程自动升级 |
+### Agent 参数与环境变量
+
+| 启动参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `-server-url` | `CM_SERVER_URL` | *（必填）* | 主控服务端公开接入地址（优先 gRPC，失败自动回退 HTTP 并周期性探测恢复） |
+| `-agent-token` | `CM_AGENT_TOKEN` | — | 引导注册 Token（首次注册后自动换取并持久化节点专属 Token） |
+| `-agent-token-file` | `CM_AGENT_TOKEN_FILE` | `~/.cybermonitor-agent-token` | 节点专属 Token 持久化文件路径（`0600`） |
+| `-node-id` | `CM_NODE_ID` | 自动生成 | 显式指定固定节点 ID（优先级高于 `-node-id-file` 与宿主机指纹） |
+| `-node-id-file` | `CM_NODE_ID_FILE` | `~/.cybermonitor-node-id` | 节点 ID 持久化文件路径（`0600`） |
+| `-node-name` | `CM_NODE_NAME` | 宿主机名 | 上报给服务端的节点名称 |
+| `-node-alias` | `CM_NODE_ALIAS` | — | 初始节点显示名称（首次上报时写入，后续由管理后台维护） |
+| `-node-group` | `CM_NODE_GROUP` | — | 初始节点分组（首次上报且命中已有分组时生效） |
+| `-interval` | `CM_INTERVAL` | `1s` | 指标采集与上报间隔 |
+| `-net-iface` | `CM_NET_IFACE` | 自动识别 | 仅统计指定网卡流量（逗号分隔，覆盖默认虚拟网卡过滤） |
+| `-net-tests` | `CM_NET_TESTS` | — | 本地网络探测目标（逗号分隔：`host[:port]`、`icmp:host`、`tcp:host[:port]`、`名称@目标` 或 `"名称 目标"`；服务端未配置探测项时生效） |
+| `-test-interval` | `CM_TEST_INTERVAL` | `5s` | 默认网络探测周期 |
+| `-allow-private-remote-tests` | `CM_ALLOW_PRIVATE_REMOTE_TESTS` | `false` | 允许服务端下发解析至内网或保留网段的探测目标 |
+| `-disable-update` | `CM_DISABLE_UPDATE` | `false` | 拒绝服务端下发的远程自动更新指令 |
+| `-host-root` | `CM_HOST_ROOT` | `/host` | Docker 容器内宿主机根目录挂载点（对应 `-v /:/host:ro`） |
+| `-version` | — | `false` | 输出版本号、Commit 与构建时间后退出 |
 
 ## 反向代理配置
 

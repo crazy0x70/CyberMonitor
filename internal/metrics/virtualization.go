@@ -187,6 +187,13 @@ func detectVirtualizationLinux(hostRoot string, hostInfo *host.InfoStat) string 
 		Clocksource:     clocksource,
 	}
 	if virt := classifyDMIInfo(snap); virt != "" {
+		// ARM64 KVM guests typically use arch_sys_counter instead of x86 kvm-clock,
+		// so DMI may look like generic QEMU while device-tree explicitly reports linux,kvm.
+		if virt == "QEMU" {
+			if dt := strings.ToLower(readSmallTextFile(filepath.Join(root, "proc", "device-tree", "hypervisor", "compatible"), 4096)); strings.Contains(dt, "kvm") {
+				return "KVM"
+			}
+		}
 		return virt
 	}
 

@@ -30,6 +30,7 @@ type agentRunner struct {
 	probeMu              sync.Mutex
 	probeRunning         bool
 	probeLastConfigSig   string
+	probeLastInterval    time.Duration
 	probeNextDue         time.Time
 	probeSnapshot        []metrics.NetworkTestResult
 	probeDirty           bool
@@ -408,6 +409,7 @@ func (r *agentRunner) collectAndReport(ctx context.Context) {
 		r.logControlPlaneError("上报失败", err.Error(), err)
 		return
 	}
+	r.runtimeCfg.MarkLocalSeeded()
 	if sample.StaticInfo {
 		r.staticAcked = true
 	}
@@ -426,6 +428,7 @@ func (r *agentRunner) triggerProbeSweepIfNeeded(ctx context.Context, tests []met
 
 	r.probeMu.Lock()
 	configChanged := configSig != r.probeLastConfigSig
+	intervalChanged := interval != r.probeLastInterval
 	if r.probeRunning {
 		r.probeMu.Unlock()
 		return
@@ -435,7 +438,7 @@ func (r *agentRunner) triggerProbeSweepIfNeeded(ctx context.Context, tests []met
 			r.probeMu.Unlock()
 			return
 		}
-		if !r.probeNextDue.IsZero() && now.Before(r.probeNextDue) {
+		if !intervalChanged && !r.probeNextDue.IsZero() && now.Before(r.probeNextDue) {
 			r.probeMu.Unlock()
 			return
 		}
@@ -459,6 +462,7 @@ func (r *agentRunner) triggerProbeSweepIfNeeded(ctx context.Context, tests []met
 		r.probeMu.Lock()
 		r.probeRunning = false
 		r.probeLastConfigSig = configSig
+		r.probeLastInterval = interval
 		r.probeNextDue = nextDue
 		if configChanged || resultsChanged {
 			r.probeSnapshot = snapshot
@@ -589,7 +593,7 @@ func (r *agentRunner) syncMountedRemoteDiskDetails() {
 		return
 	}
 	merged, changed := reconcileDiskDetailsWithRemoteMounts(r.diskDetailsSnapshot, mounted)
-	if !changed || len(merged) == 0 {
+	if !changed {
 		return
 	}
 	r.diskDetailsSnapshot = cloneDiskDevices(merged)
@@ -649,7 +653,7 @@ func reconcileDiskDetailsWithRemoteMounts(snapshot, mounted []metrics.DiskDevice
 		merged = append(merged, d)
 	}
 	if len(merged) == 0 {
-		return snapshot, false
+		return nil, true
 	}
 	metrics.SortDiskDevices(merged)
 	return merged, true

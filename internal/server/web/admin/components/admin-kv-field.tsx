@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Label } from "@cloudflare/kumo";
 
 import { cn } from "@/lib/utils";
 
@@ -6,7 +7,7 @@ export const adminKVGridClass =
   "admin-kv-grid grid grid-cols-1 items-baseline gap-y-2 sm:grid-cols-[200px_minmax(0,1fr)] sm:gap-x-6 sm:gap-y-0";
 
 export const adminKVLabelClass =
-  "admin-kv-label text-[13px] font-medium leading-5 text-[var(--label-2)] sm:text-right";
+  "admin-kv-label text-sm font-medium leading-5 text-kumo-subtle sm:text-right";
 
 type AdminKVFieldProps = {
   label: ReactNode;
@@ -22,15 +23,18 @@ export function AdminKVField({ label, htmlFor, children, className }: AdminKVFie
   const labelNode =
     typeof label === "string" ? (
       htmlFor ? (
-        <label htmlFor={htmlFor} className={adminKVLabelClass}>
+        <Label htmlFor={htmlFor} className={cn("block", adminKVLabelClass)}>
           {label}
-        </label>
+        </Label>
       ) : (
-        <span className={adminKVLabelClass}>{label}</span>
+        <Label asContent className={cn("block", adminKVLabelClass)}>
+          {label}
+        </Label>
       )
     ) : (
       label
     );
+
   return (
     <div className={cn(adminKVGridClass, className)}>
       {labelNode}

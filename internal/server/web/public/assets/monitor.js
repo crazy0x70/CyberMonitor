@@ -17,6 +17,9 @@ const DEFAULT_SITE_ICON =
 const footerYear = document.getElementById("footer-year");
 const nodeSearchInput = document.getElementById("node-search");
 const emptyRetryBtn = document.getElementById("empty-retry");
+const connectionBanner = document.getElementById("connection-banner");
+const connectionBannerText = document.getElementById("connection-banner-text");
+const connectionBannerRetry = document.getElementById("connection-banner-retry");
 const PUBLIC_LOCALE_STORAGE_KEY = "cm_public_locale";
 let publicLocale = "zh-CN";
 let currentPublicSettings = {};
@@ -102,12 +105,19 @@ const PUBLIC_I18N = {
     emptySearchTitle: "没有匹配的节点",
     emptySearchBody: "尝试调整搜索关键词或切换筛选条件。",
     retry: "重试",
+    retryNow: "立即重试",
+    clearSearch: "清除搜索",
+    showAll: "查看全部",
+    backToAll: "返回全部",
+    connectionStale: (time) => `与监控服务断开连接，当前展示 ${time} 的快照，正在重连…`,
+    connectionStaleUnknown: "与监控服务断开连接，当前数据可能已过期，正在重连…",
+    connectionOffline: (time) => `网络已断开，当前展示 ${time} 的快照`,
+    connectionOfflineUnknown: "网络已断开，当前数据可能已过期",
     diskDetailsTitle: "硬盘详情",
     diskDetailsOpenHint: "查看硬盘详情",
     diskCount: (n) => `${n} 块硬盘`,
     diskSampledPrefix: "采集于",
     diskSystemBadge: "系统盘",
-    diskTypeCloud: "云盘",
     diskTypeNetwork: "网络盘",
     diskTypeFUSE: "FUSE",
     diskCapacity: "容量",
@@ -217,12 +227,19 @@ const PUBLIC_I18N = {
     emptySearchTitle: "No matching nodes",
     emptySearchBody: "Try another search keyword or adjust active filters.",
     retry: "Retry",
+    retryNow: "Retry now",
+    clearSearch: "Clear search",
+    showAll: "Show all",
+    backToAll: "Back to all",
+    connectionStale: (time) => `Connection lost — showing snapshot from ${time}. Reconnecting…`,
+    connectionStaleUnknown: "Connection lost — displayed metrics may be stale. Reconnecting…",
+    connectionOffline: (time) => `You are offline — showing snapshot from ${time}`,
+    connectionOfflineUnknown: "You are offline — displayed metrics may be stale",
     diskDetailsTitle: "Disk details",
     diskDetailsOpenHint: "View disk details",
     diskCount: (n) => `${n} ${n === 1 ? "disk" : "disks"}`,
     diskSampledPrefix: "Sampled",
     diskSystemBadge: "System",
-    diskTypeCloud: "Cloud",
     diskTypeNetwork: "Network",
     diskTypeFUSE: "FUSE",
     diskCapacity: "Capacity",
@@ -321,6 +338,11 @@ const state = {
   wsReconnectAttempts: 0,
   wsWatchdog: null,
   wsLastMessageAt: 0,
+  lastSyncAt: 0,
+  consecutiveSyncFailures: 0,
+  connectionStatus: "connecting",
+  lastRealtimeTickAt: Date.now(),
+  snapshotFallbackTicks: 0,
   snapshot: null,
   nodes: new Map(),
   nodeByDisplayId: new Map(),
@@ -342,6 +364,7 @@ const state = {
   publicSettingsSignature: "",
   regionGroupEnabled: true,
   groupTabHrefSignature: "",
+  groupTabActiveSignature: "",
   mergedProvenance: new Map(),
   renderedNode: new Map(),
   renderedHistorySig: new Map(),
@@ -362,6 +385,7 @@ const state = {
   hasReceivedSnapshot: false,
   lastSnapshotReceivedAt: 0,
   initialLoadFailed: false,
+  emptyActionKind: "",
   searchQuery: "",
   pendingExpandedNodeIds: new Set(),
   skipNextIntroAnimation: false,
@@ -379,11 +403,13 @@ const HISTORY_CACHE_RANGE_LIMITS = {
 };
 const HISTORY_CACHE_SAVE_DELAY = 1500;
 const HISTORY_FAILURE_RETRY_DELAY_MS = 30000;
-const WS_RECONNECT_BASE_DELAY = 500;
-const WS_RECONNECT_MAX_DELAY = 8000;
-const WS_WATCHDOG_MS = 15000;
+const WS_RECONNECT_BASE_DELAY = 1000;
+const WS_RECONNECT_MAX_DELAY = 15000;
+const WS_WATCHDOG_MS = 25000;
+const PUBLIC_SNAPSHOT_FETCH_TIMEOUT_MS = 10000;
 const PUBLIC_SNAPSHOT_FALLBACK_INTERVAL_MS = 3000;
 const PUBLIC_SNAPSHOT_STALE_MS = 15000;
+const WAKE_JUMP_THRESHOLD_MS = 15000;
 const RENDER_FALLBACK_MS = 1000;
 const PUBLIC_NODE_STALE_GRACE_SECONDS = 12;
 // S5/M-03：动效开关 —— reduce 时不拦截 summary 点击，保留原生瞬时展开 / 收起
@@ -420,18 +446,18 @@ function resolveDetailsMotion() {
       return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
     };
     detailsMotionTokens = {
-      collapse: ms("--dur-2", 200),
-      expand: ms("--dur-3", 320),
-      easeOut: read("--ease-out", "cubic-bezier(0.22, 0.61, 0.36, 1)"),
+      collapse: ms("--dur-2", 180),
+      expand: ms("--dur-3", 240),
+      easeOut: read("--ease-out", "cubic-bezier(0.23, 1, 0.32, 1)"),
       easeSpring: read("--ease-spring", "cubic-bezier(0.32, 0.72, 0, 1)"),
     };
   }
   return detailsMotionTokens;
 }
 
-// M-02：入场编排最多覆盖前 12 张（其余直接显示）、每张间隔 40ms
+// M-02：入场编排最多覆盖前 12 张（其余直接显示）、每张间隔 30ms
 const NODE_INTRO_MAX = 12;
-const NODE_INTRO_STAGGER_MS = 40;
+const NODE_INTRO_STAGGER_MS = 30;
 
 function normalizePublicLocale(value) {
   return String(value || "").trim().toLowerCase().replace("_", "-") === "en-us"
@@ -526,6 +552,7 @@ function resetRenderedLocaleState() {
   state.tagSections.clear();
   state.renderMode = "";
   state.groupTabSignature = "";
+  state.groupTabActiveSignature = "";
 }
 
 function setPublicLocale(locale, options = {}) {
@@ -538,6 +565,7 @@ function setPublicLocale(locale, options = {}) {
   if (localeChanged) {
     applyStaticTranslations();
     applyPublicIdentitySettings(currentPublicSettings);
+    updateConnectionBanner();
     resetRenderedLocaleState();
     diskModalController.invalidate();
     gpuModalController.invalidate();
@@ -563,14 +591,18 @@ function resolvePublicAssetURL(value) {
     const target = resolveOriginTarget();
     if (target.apiBase) {
       try {
-        return new URL(normalized, `${target.apiBase}/`).toString();
+        const parsed = new URL(normalized, `${target.apiBase}/`);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return parsed.toString();
+        }
       } catch {
         // fallback below
       }
     }
   }
   try {
-    return new URL(normalized, window.location.href).toString();
+    const parsed = new URL(normalized, window.location.href);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : "";
   } catch {
     return "";
   }
@@ -578,7 +610,7 @@ function resolvePublicAssetURL(value) {
 
 function applySiteBackground(image) {
   const resolved = resolvePublicAssetURL(image);
-  if (!resolved) {
+  if (!resolved || !/^https?:\/\//i.test(resolved)) {
     document.documentElement.removeAttribute("data-site-background");
     document.documentElement.style.removeProperty("--site-background-image");
     return;
@@ -595,11 +627,45 @@ function safeLocalStorage() {
   }
 }
 
+function escapeHTML(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeHexColor(value, fallback = "#4f7cff") {
+  const raw = String(value || "").trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(raw) ? raw : fallback;
+}
+
 // 值未变时不写 DOM，避免替换文本节点导致选区丢失与无谓重排
 function setText(el, value) {
   const next = String(value);
   if (el && el.textContent !== next) {
     el.textContent = next;
+  }
+}
+
+function setTitle(el, value) {
+  if (!el) return;
+  const next = String(value ?? "");
+  if (next) {
+    if (el.title !== next) {
+      el.title = next;
+    }
+  } else if (el.hasAttribute("title")) {
+    el.removeAttribute("title");
+  }
+}
+
+function setAttr(el, name, value) {
+  if (!el) return;
+  const next = String(value);
+  if (el.getAttribute(name) !== next) {
+    el.setAttribute(name, next);
   }
 }
 
@@ -735,15 +801,109 @@ function forceRefreshOpenNodeHistoryViews(nodeId) {
   refreshOpenNodeHistoryViews(nodeId, { force: true });
 }
 
-function connectWS() {
+function isBrowserOffline() {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+function updateConnectionBanner() {
+  const ws = state.wsConnection;
+  const wsOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+  const offline = isBrowserOffline();
+  let nextStatus = "connecting";
+  if (state.hasReceivedSnapshot) {
+    const syncAge = state.lastSyncAt > 0 ? Date.now() - state.lastSyncAt : Infinity;
+    const isStale =
+      offline ||
+      (!wsOpen &&
+        (state.consecutiveSyncFailures > 0 || syncAge > PUBLIC_SNAPSHOT_STALE_MS));
+    nextStatus = isStale ? "stale" : "live";
+  } else if (wsOpen) {
+    nextStatus = "live";
+  }
+  state.connectionStatus = nextStatus;
+
+  if (appRoot) {
+    if (nextStatus === "stale") {
+      setAttr(appRoot, "data-connection", "stale");
+    } else if (appRoot.hasAttribute("data-connection")) {
+      appRoot.removeAttribute("data-connection");
+    }
+  }
+  if (!connectionBanner) return;
+  const showBanner = nextStatus === "stale";
+  connectionBanner.hidden = !showBanner;
+  if (!showBanner) return;
+
+  connectionBanner.classList.toggle("is-offline", offline);
+  const hasSyncTime = Number.isFinite(state.lastSyncAt) && state.lastSyncAt > 0;
+  const timeText = hasSyncTime ? formatTime(Math.floor(state.lastSyncAt / 1000)) : "";
+  const message = offline
+    ? hasSyncTime
+      ? t("connectionOffline", timeText)
+      : t("connectionOfflineUnknown")
+    : hasSyncTime
+      ? t("connectionStale", timeText)
+      : t("connectionStaleUnknown");
+  setText(connectionBannerText, message);
+  if (connectionBannerRetry) {
+    setText(connectionBannerRetry, t("retryNow"));
+  }
+}
+
+function closeWebSocketSilently(socket) {
+  if (!socket) return;
+  if (state.wsConnection === socket) {
+    state.wsConnection = null;
+  }
+  try {
+    if (
+      socket.readyState === WebSocket.CONNECTING ||
+      socket.readyState === WebSocket.OPEN
+    ) {
+      socket.close();
+    }
+  } catch (error) {
+    console.warn("关闭旧 WebSocket 失败", error);
+  }
+}
+
+function recoverConnectionAfterWake() {
+  clearReconnectTimer();
+  state.wsReconnectAttempts = 0;
+  state.snapshotFallbackTicks = 0;
+  if (isBrowserOffline()) {
+    updateConnectionBanner();
+    return;
+  }
+  if (!hasHealthySocket()) {
+    connectWS({ force: true });
+  }
+  void fetchPublicSnapshot();
+}
+
+function connectWS(options = {}) {
+  const force = Boolean(options?.force);
+  if (isBrowserOffline()) {
+    updateConnectionBanner();
+    return;
+  }
   const target = resolveOriginTarget();
+  if (!target.socketURL) {
+    void fetchPublicSnapshot();
+    return;
+  }
   const existing = state.wsConnection;
   if (
     existing &&
     existing.readyState !== WebSocket.CLOSING &&
     existing.readyState !== WebSocket.CLOSED
   ) {
-    return;
+    if (!force) {
+      return;
+    }
+    clearWSWatchdog();
+    state.wsLastMessageAt = 0;
+    closeWebSocketSilently(existing);
   }
 
   let ws;
@@ -758,39 +918,57 @@ function connectWS() {
   state.wsConnection = ws;
 
   ws.onopen = () => {
+    if (state.wsConnection !== ws) return;
     clearReconnectTimer();
     state.wsReconnectAttempts = 0;
+    state.snapshotFallbackTicks = 0;
     state.wsLastMessageAt = Date.now();
     armWSWatchdog(ws);
-    if (!state.lastSnapshotReceivedAt || Date.now() - state.lastSnapshotReceivedAt >= 5000) {
-      void fetchPublicSnapshot();
-    }
+    updateConnectionBanner();
   };
 
   ws.onclose = () => {
+    if (state.wsConnection !== ws) return;
     clearWSWatchdog();
     state.wsLastMessageAt = 0;
-    if (state.wsConnection === ws) {
-      state.wsConnection = null;
+    state.wsConnection = null;
+    if (isBrowserOffline()) {
+      updateConnectionBanner();
+      return;
     }
-    void fetchPublicSnapshot();
+    if (!document.hidden) {
+      void fetchPublicSnapshot();
+    } else {
+      updateConnectionBanner();
+    }
     scheduleReconnect();
   };
 
   ws.onerror = () => {
-    ws.close();
+    if (state.wsConnection !== ws) return;
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
   };
 
   ws.onmessage = (event) => {
+    if (state.wsConnection !== ws) return;
     try {
       const payload = JSON.parse(event.data);
-      state.wsLastMessageAt = Date.now();
+      const now = Date.now();
+      state.wsLastMessageAt = now;
+      state.lastSyncAt = now;
+      state.consecutiveSyncFailures = 0;
+      state.snapshotFallbackTicks = 0;
       armWSWatchdog(ws);
       if (payload.type === "snapshot") {
         handleSnapshot(payload);
       } else if (payload.type === "node_delta") {
         handleNodeDelta(payload);
       }
+      updateConnectionBanner();
     } catch (error) {
       console.error(error);
     }
@@ -851,37 +1029,60 @@ function resolveOriginTarget(currentLocation = document.baseURI || location.href
 }
 
 async function fetchPublicSnapshot() {
-
   if (state.snapshotFetchInflight) {
     return state.snapshotFetchInflight;
   }
+  if (isBrowserOffline()) {
+    state.consecutiveSyncFailures += 1;
+    if (!state.hasReceivedSnapshot) {
+      state.initialLoadFailed = true;
+      scheduleRender();
+    }
+    updateConnectionBanner();
+    return false;
+  }
   const promise = (async () => {
     const target = resolveOriginTarget();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), PUBLIC_SNAPSHOT_FETCH_TIMEOUT_MS)
+      : null;
     try {
       const resp = await fetch(`${target.apiBase}/api/v1/public/snapshot`, {
         cache: "no-store",
+        signal: controller?.signal,
       });
       if (!resp.ok) {
+        state.consecutiveSyncFailures += 1;
         if (!state.hasReceivedSnapshot) {
           state.initialLoadFailed = true;
           scheduleRender();
         }
+        updateConnectionBanner();
         return false;
       }
       const payload = await resp.json();
       if (payload && payload.type === "snapshot") {
-        state.wsLastMessageAt = Date.now();
+        state.lastSyncAt = Date.now();
+        state.consecutiveSyncFailures = 0;
         state.hasReceivedSnapshot = true;
         state.initialLoadFailed = false;
         handleSnapshot(payload);
+        updateConnectionBanner();
         return true;
       }
     } catch {
+      state.consecutiveSyncFailures += 1;
       if (!state.hasReceivedSnapshot) {
         state.initialLoadFailed = true;
         scheduleRender();
       }
+      updateConnectionBanner();
       return false;
+    } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
     }
     return false;
   })();
@@ -904,27 +1105,29 @@ function hasHealthySocket() {
   );
 }
 
-// R-01（第 4 轮裁定）：HTTP 兜底的触发依据是「WS 断开」或「超过 15s 未收到任何
-// WS 消息（包括心跳）」，不能用「15s 未应用快照」——服务端只在数据变化时推送快照，
-// 节点数为 0 或数据无变化时长时间没有新快照属正常；按旧依据判断会让 WS 完全健康的
-// 页面也每 3s 打一次 /api/v1/public/snapshot，等于变相轮询。
+// WS 处于开启且未超时时跳过 HTTP 轮询；WS 断开时由 HTTP 快照兜底，连续失败时适度退避避免刷屏请求。
 function hasFreshSnapshotData() {
-  const socket = state.wsConnection;
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
-    return false;
-  }
-  if (!state.wsLastMessageAt) {
-    return false;
-  }
-  return Date.now() - state.wsLastMessageAt <= PUBLIC_SNAPSHOT_STALE_MS;
+  return hasHealthySocket();
 }
 
 async function fetchPublicSnapshotFallback() {
-  if (document.hidden) {
+  if (document.hidden || isBrowserOffline()) {
+    updateConnectionBanner();
     return;
   }
   if (hasFreshSnapshotData()) {
     return;
+  }
+  if (state.consecutiveSyncFailures > 0) {
+    const backoffTicks = Math.min(5, state.consecutiveSyncFailures + 1);
+    state.snapshotFallbackTicks += 1;
+    if (state.snapshotFallbackTicks < backoffTicks) {
+      updateConnectionBanner();
+      return;
+    }
+    state.snapshotFallbackTicks = 0;
+  } else {
+    state.snapshotFallbackTicks = 0;
   }
   await fetchPublicSnapshot();
 }
@@ -967,6 +1170,9 @@ function handleSocketSilence(socket) {
   if (state.wsConnection !== socket) {
     return;
   }
+  if (document.hidden) {
+    return;
+  }
   void fetchPublicSnapshot().then((ok) => {
     if (state.wsConnection !== socket) {
       return;
@@ -974,30 +1180,32 @@ function handleSocketSilence(socket) {
     if (ok && socket.readyState === WebSocket.OPEN) {
       state.wsLastMessageAt = Date.now();
       armWSWatchdog(socket);
+      updateConnectionBanner();
       return;
     }
-    state.wsConnection = null;
     state.wsLastMessageAt = 0;
-    try {
-      socket.close();
-    } catch (error) {
-      console.warn("关闭静默 WebSocket 失败", error);
-    }
+    closeWebSocketSilently(socket);
+    updateConnectionBanner();
     scheduleReconnect();
   });
 }
 
 function scheduleReconnect() {
-  if (state.wsReconnectTimer) return;
-  const delay = Math.min(
+  if (state.wsReconnectTimer || document.hidden || isBrowserOffline()) return;
+  const baseDelay = Math.min(
     WS_RECONNECT_MAX_DELAY,
     WS_RECONNECT_BASE_DELAY * Math.pow(2, state.wsReconnectAttempts)
   );
+  const jitteredDelay = Math.round(baseDelay * (0.75 + Math.random() * 0.5));
   state.wsReconnectTimer = setTimeout(() => {
     state.wsReconnectTimer = null;
-    state.wsReconnectAttempts += 1;
+    if (document.hidden || isBrowserOffline()) {
+      updateConnectionBanner();
+      return;
+    }
+    state.wsReconnectAttempts = Math.min(state.wsReconnectAttempts + 1, 8);
     connectWS();
-  }, delay);
+  }, jitteredDelay);
 }
 
 function buildTrafficCounterKey(nodeID) {
@@ -1068,9 +1276,12 @@ function nodeSignature(node) {
     gpuSig += `;${g.name || ""}:${g.vendor || ""}:${g.driver_version || ""}:${g.driver_date || ""}:${g.directx_version || ""}:${Math.round((g.utilization_percent || 0) * 10)}:${g.engine_3d_percent ?? ""}:${g.engine_copy_percent ?? ""}:${g.engine_video_encode_percent ?? ""}:${g.engine_video_decode_percent ?? ""}:${g.memory_used || 0}:${g.memory_total || 0}:${g.shared_memory_used || 0}:${g.shared_memory_total || 0}:${Math.round((g.temperature_c || 0) * 10)}:${Math.round((g.power_w || 0) * 10)}`;
   }
   return [
+    node.first_seen || 0,
     node.last_seen || 0,
     node.status || "",
     node.alias || "",
+    s.node_name || "",
+    s.hostname || "",
     node.region || "",
     node.virtualization || "",
     s.virtualization || "",
@@ -1078,6 +1289,9 @@ function nodeSignature(node) {
     s.arch || "",
     cpu.model || "",
     cpu.cores || 0,
+    Math.round((cpu.load1 || 0) * 100),
+    Math.round((cpu.load5 || 0) * 100),
+    Math.round((cpu.load15 || 0) * 100),
     node.test_interval_sec || 0,
     testSelectionsSig,
     gpuSig,
@@ -1094,6 +1308,8 @@ function nodeSignature(node) {
     s.uptime_sec || 0,
     Math.round((cpu.usage_percent || 0) * 10),
     Math.round((mem.used_percent || 0) * 10),
+    mem.used || 0,
+    mem.total || 0,
     net.bytes_sent || 0,
     net.bytes_recv || 0,
     Math.round(net.tx_bytes_per_sec || 0),
@@ -1364,7 +1580,16 @@ function syncRealtimeStatus(nodes) {
 }
 
 function refreshRealtimeStatus() {
+  const now = Date.now();
+  const elapsed = now - state.lastRealtimeTickAt;
+  state.lastRealtimeTickAt = now;
   if (document.hidden) return;
+  if (elapsed > WAKE_JUMP_THRESHOLD_MS) {
+    recoverConnectionAfterWake();
+  }
+  updateConnectionBanner();
+  // 与监控服务失联时保留最后一次已知状态，避免因本地断网误报全量节点离线。
+  if (state.connectionStatus === "stale") return;
   let changed = false;
   state.lastNodes.forEach((node) => {
     const id = resolveDisplayNodeId(node, "").trim();
@@ -1457,6 +1682,57 @@ function handleNodeDelta(payload) {
   rebuildMergedSnapshotState();
 }
 
+const searchHaystackCache = new WeakMap();
+
+function getNodeSearchHaystack(node) {
+  if (!node || typeof node !== "object") return "";
+  const cached = searchHaystackCache.get(node);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const stats = node.stats || {};
+  const diskDetails = Array.isArray(stats.disk_details) ? stats.disk_details : [];
+  const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
+  const tests = Array.isArray(stats.network_tests) ? stats.network_tests : [];
+  const selections = extractGroupSelections(node);
+  const regionCode = node.region;
+  const haystack = [
+    resolveDisplayName(node, stats),
+    node.id,
+    stats.node_id,
+    node.alias,
+    stats.node_name,
+    stats.hostname,
+    stats.os,
+    stats.arch,
+    stats.cpu?.model,
+    formatVirtualization(node, stats),
+    formatDiskType(node, stats),
+    formatDiskDeviceType(node.disk_type || stats.disk_type, "zh-CN"),
+    formatDiskDeviceType(node.disk_type || stats.disk_type, "en-US"),
+    ...diskDetails.flatMap((d) => [
+      d?.name,
+      d?.model,
+      d?.type,
+      formatDiskDeviceType(d?.type, "zh-CN"),
+      formatDiskDeviceType(d?.type, "en-US"),
+    ]),
+    ...(gpus.length > 0 ? ["gpu", ...gpus.flatMap((g) => [g?.name, g?.vendor])] : []),
+    ...tests.map((item) => item?.name),
+    regionCode,
+    formatRegion(regionCode),
+    regionDisplayName(regionCode, "zh-CN"),
+    regionDisplayName(regionCode, "en-US"),
+    ...(Array.isArray(node.groups) ? node.groups : []),
+    ...selections.flatMap((item) => [item?.group, item?.tag]),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  searchHaystackCache.set(node, haystack);
+  return haystack;
+}
+
 function filterNodesBySearch(nodes, query) {
   const tokens = String(query || "")
     .trim()
@@ -1465,41 +1741,7 @@ function filterNodesBySearch(nodes, query) {
     .filter(Boolean);
   if (tokens.length === 0) return nodes;
   return nodes.filter((node) => {
-    const stats = node?.stats || {};
-    const diskDetails = Array.isArray(stats.disk_details) ? stats.disk_details : [];
-    const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
-    const selections = extractGroupSelections(node);
-    const regionCode = node?.region;
-    const haystack = [
-      resolveDisplayName(node, stats),
-      node?.alias,
-      stats.node_name,
-      stats.hostname,
-      stats.os,
-      stats.arch,
-      stats.cpu?.model,
-      formatVirtualization(node, stats),
-      formatDiskType(node, stats),
-      formatDiskDeviceType(node?.disk_type || stats?.disk_type, "zh-CN"),
-      formatDiskDeviceType(node?.disk_type || stats?.disk_type, "en-US"),
-      ...diskDetails.flatMap((d) => [
-        d?.name,
-        d?.model,
-        d?.type,
-        formatDiskDeviceType(d?.type, "zh-CN"),
-        formatDiskDeviceType(d?.type, "en-US"),
-      ]),
-      ...(gpus.length > 0 ? ["gpu", ...gpus.flatMap((g) => [g?.name, g?.vendor])] : []),
-      regionCode,
-      formatRegion(regionCode),
-      regionDisplayName(regionCode, "zh-CN"),
-      regionDisplayName(regionCode, "en-US"),
-      ...(Array.isArray(node?.groups) ? node.groups : []),
-      ...selections.flatMap((item) => [item?.group, item?.tag]),
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
+    const haystack = getNodeSearchHaystack(node);
     return tokens.every((tok) => haystack.includes(tok));
   });
 }
@@ -1527,8 +1769,8 @@ function render() {
   if (state.pendingExpandedNodeIds.size > 0) {
     state.pendingExpandedNodeIds.clear();
   }
-  syncDiskDetailsModal();
-  syncGPUDetailsModal();
+  diskModalController.sync();
+  gpuModalController.sync();
 }
 
 function updateEmptyState(visibleCount, totalCount) {
@@ -1536,6 +1778,7 @@ function updateEmptyState(visibleCount, totalCount) {
   // 避免 display: block 覆盖 .empty 的 grid + justify-items: center
   empty.hidden = visibleCount > 0;
   if (visibleCount > 0) {
+    state.emptyActionKind = "";
     return;
   }
   const titleNode = empty.querySelector("h2");
@@ -1545,14 +1788,16 @@ function updateEmptyState(visibleCount, totalCount) {
   const hasSearch = Boolean(String(state.searchQuery || "").trim());
   let titleKey = "emptyWaitingTitle";
   let bodyKey = "emptyWaitingBody";
-  let showRetry = false;
+  let actionKind = "";
+  let actionLabelKey = "";
   let isError = false;
 
   if (!state.hasReceivedSnapshot) {
     if (state.initialLoadFailed) {
       titleKey = "emptyErrorTitle";
       bodyKey = "emptyErrorBody";
-      showRetry = true;
+      actionKind = "retry";
+      actionLabelKey = "retry";
       isError = true;
     } else {
       titleKey = "emptyLoadingTitle";
@@ -1562,26 +1807,39 @@ function updateEmptyState(visibleCount, totalCount) {
     if (hasSearch) {
       titleKey = "emptySearchTitle";
       bodyKey = "emptySearchBody";
+      actionKind = "clear-search";
+      actionLabelKey = "clearSearch";
     } else if (totalCount === 0) {
       titleKey = "emptyGroupTitle";
       bodyKey = "emptyGroupBody";
+      if (inGroup) {
+        actionKind = "reset-group";
+        actionLabelKey = "backToAll";
+      }
     } else if (state.statusFilter === "offline") {
       titleKey = "emptyOfflineTitle";
       bodyKey = inGroup ? "emptyOfflineGroupBody" : "emptyOfflineBody";
+      actionKind = "reset-status";
+      actionLabelKey = "showAll";
     } else if (state.statusFilter === "online") {
       titleKey = "emptyOnlineTitle";
       bodyKey = inGroup ? "emptyOnlineGroupBody" : "emptyOnlineBody";
+      actionKind = "reset-status";
+      actionLabelKey = "showAll";
     }
   }
+  state.emptyActionKind = actionKind;
   if (iconBlock) {
     iconBlock.classList.toggle("is-error", isError);
   }
   if (emptyRetryBtn) {
-    emptyRetryBtn.hidden = !showRetry;
-    emptyRetryBtn.textContent = t("retry");
+    emptyRetryBtn.hidden = !actionKind;
+    if (actionLabelKey) {
+      setText(emptyRetryBtn, t(actionLabelKey));
+    }
   }
-  titleNode.textContent = t(titleKey);
-  bodyNode.textContent = t(bodyKey);
+  setText(titleNode, t(titleKey));
+  setText(bodyNode, t(bodyKey));
 }
 
 const RANGE_OPTIONS = [
@@ -1603,6 +1861,19 @@ function normalizePublicImageURL(value) {
   }
 }
 
+const BUILTIN_DEFAULT_SUBTITLES = new Set([
+  PUBLIC_I18N["zh-CN"].brandSubtitle.toLowerCase(),
+  PUBLIC_I18N["en-US"].brandSubtitle.toLowerCase(),
+]);
+
+function resolveLocalizedSubtitle(homeSubtitle) {
+  const trimmed = String(homeSubtitle || "").trim();
+  if (!trimmed || BUILTIN_DEFAULT_SUBTITLES.has(trimmed.toLowerCase())) {
+    return t("brandSubtitle");
+  }
+  return trimmed;
+}
+
 function applyPublicIdentitySettings(settings) {
   const activeSettings = settings || {};
   const title = (activeSettings.site_title || "").trim();
@@ -1611,7 +1882,7 @@ function applyPublicIdentitySettings(settings) {
   const homeSubtitle = (activeSettings.home_subtitle || "").trim();
   const resolvedTitle = title || "CyberMonitor";
   const resolvedHomeTitle = homeTitle || resolvedTitle;
-  const resolvedSubtitle = homeSubtitle || t("brandSubtitle");
+  const resolvedSubtitle = resolveLocalizedSubtitle(homeSubtitle);
 
   if (resolvedTitle) {
     document.title = resolvedTitle;
@@ -1850,19 +2121,6 @@ function getFallbackHistoryMap(nodeId, rangeKey) {
     }
   }
   return preferred;
-}
-
-function hasAnyHistoryForNode(nodeId) {
-  const ranges = state.testHistory.get(resolveHistoryNodeCacheKey(nodeId));
-  if (!ranges || ranges.size === 0) {
-    return false;
-  }
-  for (const entry of ranges.values()) {
-    if (entry && entry.size > 0) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function trimHistoryRequestStateByKey(cacheKey) {
@@ -2304,6 +2562,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
   const controllerEntry = state.testHistoryControllers.get(cacheKey);
   if (controllerEntry && controllerEntry.requestKey !== requestKey) {
     controllerEntry.controller.abort();
+    state.testHistoryInflight.delete(controllerEntry.requestKey);
     state.testHistoryControllers.delete(cacheKey);
   }
   const controller = new AbortController();
@@ -2329,6 +2588,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
         payload?.range_key || normalizedRange
       );
       if (
+        controller.signal.aborted ||
         resolveHistoryNodeId(nodeId) !== rawNodeId ||
         historyGeneration(cacheKey) !== requestGeneration
       ) {
@@ -2348,7 +2608,7 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
       return getNodeHistoryRange(nodeId, resolvedRange);
     })
     .catch((error) => {
-      if (error?.name === "AbortError") {
+      if (controller.signal.aborted || error?.name === "AbortError") {
         return null;
       }
       shouldRefreshView = true;
@@ -2363,9 +2623,11 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
       return null;
     })
     .finally(() => {
-      state.testHistoryInflight.delete(requestKey);
+      if (state.testHistoryInflight.get(requestKey) === request) {
+        state.testHistoryInflight.delete(requestKey);
+      }
       const activeController = state.testHistoryControllers.get(cacheKey);
-      if (activeController && activeController.requestKey === requestKey) {
+      if (activeController && activeController.controller === controller) {
         state.testHistoryControllers.delete(cacheKey);
       }
       if (shouldRefreshView) {
@@ -2402,9 +2664,7 @@ const statOfflineCard = statOffline ? statOffline.closest(".stat-card") : null;
    online/offline 激活时由 CSS 高亮边框与投影提示当前筛选状态 */
 function syncStatFilterSelection() {
   const pressed = (card, selected) => {
-    if (card) {
-      card.setAttribute("aria-pressed", selected ? "true" : "false");
-    }
+    setAttr(card, "aria-pressed", selected ? "true" : "false");
   };
   pressed(statTotalCard, state.statusFilter === "all");
   pressed(statOnlineCard, state.statusFilter === "online");
@@ -2442,13 +2702,28 @@ window.addEventListener("resize", () => {
 if (groupTabs) {
   groupTabs.addEventListener("scroll", updateGroupTabsOverflow, { passive: true });
 }
+let isSearchComposing = false;
 if (nodeSearchInput) {
-  nodeSearchInput.addEventListener("input", () => {
+  nodeSearchInput.addEventListener("compositionstart", () => {
+    isSearchComposing = true;
+  });
+  nodeSearchInput.addEventListener("compositionend", () => {
+    isSearchComposing = false;
+    state.searchQuery = nodeSearchInput.value || "";
+    scheduleRender();
+  });
+  nodeSearchInput.addEventListener("input", (event) => {
+    if (event.isComposing || isSearchComposing) return;
     state.searchQuery = nodeSearchInput.value || "";
     scheduleRender();
   });
   nodeSearchInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || isSearchComposing || event.keyCode === 229) {
+      return;
+    }
     if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
       if (nodeSearchInput.value) {
         nodeSearchInput.value = "";
         state.searchQuery = "";
@@ -2461,11 +2736,31 @@ if (nodeSearchInput) {
 }
 if (emptyRetryBtn) {
   emptyRetryBtn.addEventListener("click", () => {
+    const kind = state.emptyActionKind;
+    if (kind === "clear-search") {
+      if (nodeSearchInput) {
+        nodeSearchInput.value = "";
+      }
+      state.searchQuery = "";
+      scheduleRender();
+      return;
+    }
+    if (kind === "reset-status") {
+      applyViewState({ statusFilter: DEFAULT_STATUS_FILTER }, { history: "push" });
+      return;
+    }
+    if (kind === "reset-group") {
+      applyViewState({ selectedGroup: DEFAULT_GROUP }, { history: "push" });
+      return;
+    }
     state.initialLoadFailed = false;
     scheduleRender();
-    fetchPublicSnapshot().finally(() => {
-      connectWS();
-    });
+    recoverConnectionAfterWake();
+  });
+}
+if (connectionBannerRetry) {
+  connectionBannerRetry.addEventListener("click", () => {
+    recoverConnectionAfterWake();
   });
 }
 document.addEventListener("keydown", (event) => {
@@ -2541,6 +2836,8 @@ document.addEventListener("keydown", (event) => {
   }
   if (
     event.key !== "/" ||
+    event.isComposing ||
+    event.keyCode === 229 ||
     event.metaKey ||
     event.ctrlKey ||
     event.altKey ||
@@ -2558,6 +2855,7 @@ document.addEventListener("keydown", (event) => {
   ) {
     return;
   }
+  window.CyberMonitorPublic?.closeMenus?.();
   event.preventDefault();
   nodeSearchInput.focus();
   nodeSearchInput.select();
@@ -2730,8 +3028,34 @@ function resolveFallbackTags(node) {
   return [];
 }
 
+function settleCardBeforeMove(card) {
+  if (!card) return;
+  if (card._detailsAnim) {
+    card._detailsAnim.onfinish = null;
+    card._detailsAnim.cancel();
+    card._detailsAnim = null;
+  }
+  const detailsEl = card._fields?.detailsEl;
+  if (detailsEl) {
+    detailsEl.style.height = "";
+    detailsEl.style.overflow = "";
+    if (detailsEl.classList.contains("is-collapsing")) {
+      detailsEl.classList.remove("is-collapsing", "is-open");
+      card.open = false;
+    } else if (card.open) {
+      detailsEl.classList.add("is-open");
+    }
+  }
+  const testChart = card._fields?.testChart;
+  if (testChart && typeof testChart.__latencyHoverCleanup === "function") {
+    testChart.__latencyHoverCleanup(false);
+    card._historySignature = "";
+  }
+}
+
 function resetRenderMode(mode) {
-  list.innerHTML = "";
+  state.nodes.forEach((card) => settleCardBeforeMove(card));
+  list.replaceChildren();
   state.tagSections = new Map();
   state.renderMode = mode;
 }
@@ -2753,7 +3077,8 @@ function renderGroupTabs(groups) {
   const tabsChanged = state.groupTabSignature !== signature;
   if (tabsChanged) {
     state.groupTabSignature = signature;
-    groupTabs.innerHTML = "";
+    state.groupTabActiveSignature = "";
+    groupTabs.replaceChildren();
     allGroups.forEach((group) => {
       const link = document.createElement("a");
       link.className = "group-tab";
@@ -2774,6 +3099,11 @@ function renderGroupTabs(groups) {
   if (hrefChanged) {
     state.groupTabHrefSignature = state.statusFilter;
   }
+  const activeSignature = `${state.selectedGroup}|${state.statusFilter}|${signature}`;
+  if (!tabsChanged && !hrefChanged && state.groupTabActiveSignature === activeSignature) {
+    return;
+  }
+  state.groupTabActiveSignature = activeSignature;
   let activeChanged = false;
   let activeButton = null;
   Array.from(groupTabs.querySelectorAll(".group-tab")).forEach((button) => {
@@ -2783,13 +3113,13 @@ function renderGroupTabs(groups) {
     }
     button.classList.toggle("active", isActive);
     if (isActive) {
-      button.setAttribute("aria-current", "page");
+      setAttr(button, "aria-current", "page");
       activeButton = button;
-    } else {
+    } else if (button.hasAttribute("aria-current")) {
       button.removeAttribute("aria-current");
     }
     if (hrefChanged && button.tagName === "A") {
-      button.setAttribute("href", buildViewURL(button.dataset.group || DEFAULT_GROUP, state.statusFilter));
+      setAttr(button, "href", buildViewURL(button.dataset.group || DEFAULT_GROUP, state.statusFilter));
     }
   });
   if (activeChanged && activeButton && typeof activeButton.scrollIntoView === "function") {
@@ -2867,25 +3197,27 @@ function splitNetValueText(value) {
   return { num: text.slice(0, spaceIndex), unit: text.slice(spaceIndex + 1) };
 }
 
-function netStatItemMarkup(direction, value) {
-  const { num, unit } = splitNetValueText(value);
-  const arrow = direction === "up" ? NET_ARROW_UP_MARKUP : NET_ARROW_DOWN_MARKUP;
-  // P-01（第 5 轮）：窄卡内数值被 ellipsis 截断时，title 提供完整值（如「↑ 15.1 GB」）
-  const arrowText = direction === "up" ? "↑" : "↓";
-  return (
-    `<span class="stat-net-item" title="${arrowText} ${value}">` +
-    `<span class="stat-net-arrow ${direction}" aria-hidden="true">${arrow}</span>` +
-    `<span class="num">${num}</span>` +
-    (unit ? `<span class="stat-net-unit">${unit}</span>` : "") +
-    `</span>`
-  );
-}
+function createNetStatItem(direction) {
+  const item = document.createElement("span");
+  item.className = "stat-net-item";
 
-function netStatBlockMarkup(label, upText, downText) {
-  return (
-    `<span class="stat-net-label">${label}</span>` +
-    `<span class="stat-net-pair">${netStatItemMarkup("up", upText)}${netStatItemMarkup("down", downText)}</span>`
+  const arrowEl = document.createElement("span");
+  arrowEl.className = `stat-net-arrow ${direction}`;
+  arrowEl.setAttribute("aria-hidden", "true");
+  arrowEl.replaceChildren(
+    parseMarkup(direction === "up" ? NET_ARROW_UP_MARKUP : NET_ARROW_DOWN_MARKUP)
   );
+
+  const numEl = document.createElement("span");
+  numEl.className = "num";
+  numEl.textContent = "--";
+
+  const unitEl = document.createElement("span");
+  unitEl.className = "stat-net-unit";
+  unitEl.hidden = true;
+
+  item.append(arrowEl, numEl, unitEl);
+  return { root: item, num: numEl, unit: unitEl };
 }
 
 function ensureNetStatNodes(container) {
@@ -2893,30 +3225,17 @@ function ensureNetStatNodes(container) {
   if (container.__cmNetNodes) {
     return container.__cmNetNodes;
   }
-  container.replaceChildren(
-    parseMarkup(netStatBlockMarkup("", "--", "--"))
-  );
-  const labelEl = container.querySelector(".stat-net-label");
-  const items = container.querySelectorAll(".stat-net-item");
-  const bindItem = (item) => {
-    if (!item) return null;
-    let unitEl = item.querySelector(".stat-net-unit");
-    if (!unitEl) {
-      unitEl = document.createElement("span");
-      unitEl.className = "stat-net-unit";
-      item.appendChild(unitEl);
-    }
-    return {
-      root: item,
-      num: item.querySelector(".num"),
-      unit: unitEl,
-    };
-  };
-  const nodes = {
-    label: labelEl,
-    up: bindItem(items[0]),
-    down: bindItem(items[1]),
-  };
+  const labelEl = document.createElement("span");
+  labelEl.className = "stat-net-label";
+
+  const pairEl = document.createElement("span");
+  pairEl.className = "stat-net-pair";
+  const up = createNetStatItem("up");
+  const down = createNetStatItem("down");
+  pairEl.append(up.root, down.root);
+  container.replaceChildren(labelEl, pairEl);
+
+  const nodes = { label: labelEl, up, down };
   container.__cmNetNodes = nodes;
   return nodes;
 }
@@ -3074,7 +3393,7 @@ function renderTagSections(nodes, group) {
 
   sections.forEach((section, sectionIndex) => {
     const entry = ensureTagSection(section.tag, sectionIndex, group);
-    entry.count.textContent = `(${section.items.length})`;
+    setText(entry.count, `(${section.items.length})`);
     Array.from(entry.list.children).forEach((child) => {
       if (!section.sectionIds.has(child._nodeId)) {
         child.remove();
@@ -3122,9 +3441,15 @@ function ensureTagSection(tag, index, group = "") {
     };
     state.tagSections.set(tag, entry);
   }
-  entry.dot.style.background = tagColor(tag, index);
-  entry.name.textContent =
-    group === REGION_GROUP && tag !== t("unconfigured") ? regionDisplayName(tag) : tag;
+  const color = tagColor(tag, index);
+  if (entry.dot.__cmColor !== color) {
+    entry.dot.__cmColor = color;
+    entry.dot.style.background = color;
+  }
+  setText(
+    entry.name,
+    group === REGION_GROUP && tag !== t("unconfigured") ? regionDisplayName(tag) : tag
+  );
   return entry;
 }
 
@@ -3232,7 +3557,7 @@ function summaryMetricsHTML() {
       (item) => `
         <div class="summary-metric${item.boxClass}">
           <div class="summary-inline">
-            <span class="summary-label">${item.label}</span>
+            <span class="summary-label">${escapeHTML(item.label)}</span>
             <span class="summary-text" data-field="${item.key}-meta">--</span>
             <span class="summary-value" data-field="${item.key}-summary">--</span>
           </div>
@@ -3289,7 +3614,7 @@ function detailInfoRowsHTML() {
       field === "detail-disk" || field === "detail-gpu"
         ? '<svg class="info-row-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"></path></svg>'
         : "";
-    return `<div class="info-row"><span>${flag === "raw" ? labelKey : t(labelKey)}${chevron}</span><strong data-field="${field}"${
+    return `<div class="info-row"><span>${escapeHTML(flag === "raw" ? labelKey : t(labelKey))}${chevron}</span><strong data-field="${escapeHTML(field)}"${
       flag === "num" ? ' class="num"' : ""
     }>--</strong></div>`;
   };
@@ -3298,7 +3623,7 @@ function detailInfoRowsHTML() {
     .map(
       (group) => `
         <div class="detail-group">
-          <div class="detail-group-title">${t(group.titleKey)}</div>
+          <div class="detail-group-title">${escapeHTML(t(group.titleKey))}</div>
           <div class="detail-group-grid">${group.rows.map(rowHTML).join("")}</div>
         </div>`
     )
@@ -3338,14 +3663,14 @@ function createCard() {
           <div class="network-chart-toolbar">
             <div class="network-controls">
               <div class="clip-control">
-                <span class="clip-control-label">${t("clip")}</span>
+                <span class="clip-control-label">${escapeHTML(t("clip"))}</span>
                 <button
                   type="button"
                   role="switch"
                   aria-checked="false"
                   class="clip-toggle"
                   data-field="test-clip"
-                  aria-label="${t("clipToggle")}"
+                  aria-label="${escapeHTML(t("clipToggle"))}"
                 >
                   <span class="clip-toggle-track">
                     <span class="clip-toggle-thumb"></span>
@@ -3394,8 +3719,8 @@ function createCard() {
   fields.detailDiskRow = fields.detailDisk?.closest(".info-row") || null;
   fields.detailGPURow = fields.detailGPU?.closest(".info-row") || null;
 
-  bindInteractiveDetailRow(fields.detailDiskRow, () => card._nodeId, openDiskDetailsModal);
-  bindInteractiveDetailRow(fields.detailGPURow, () => card._nodeId, openGPUDetailsModal);
+  bindInteractiveDetailRow(fields.detailDiskRow, () => card._nodeId, diskModalController.open);
+  bindInteractiveDetailRow(fields.detailGPURow, () => card._nodeId, gpuModalController.open);
 
   const clipLabel = card.querySelector(".clip-control-label");
   if (clipLabel && fields.testClip) {
@@ -3409,9 +3734,11 @@ function createCard() {
   fields.rangeButtons = new Map();
   RANGE_OPTIONS.forEach((item) => {
     const button = document.createElement("button");
+    const isDefault = item.key === DEFAULT_TEST_RANGE_KEY;
     button.type = "button";
-    button.className = "range-btn";
+    button.className = isDefault ? "range-btn active" : "range-btn";
     button.dataset.range = item.key;
+    button.setAttribute("aria-pressed", isDefault ? "true" : "false");
     button.textContent = item.label;
     button.addEventListener("click", () => {
       const current = state.testRange.get(card._nodeId) || DEFAULT_TEST_RANGE_KEY;
@@ -3627,7 +3954,7 @@ function updateCard(card, node, nodeId) {
   const nameText = `${flag}${displayName}`.trim();
   setText(fields.name, nameText);
   // 名称在卡片内单行截断，完整内容通过 title 保留
-  fields.name.title = nameText;
+  setTitle(fields.name, nameText);
 
   const statusValue = resolveNodeStatus(node);
   const isOffline = statusValue === "offline";
@@ -3635,7 +3962,7 @@ function updateCard(card, node, nodeId) {
   const metaText = [stats.os || "--", stats.arch || "--"].join(" ·\u00a0");
   const gpuMetaText = formatGPUSummaryMeta(stats.gpu, isOffline);
   setText(fields.meta, metaText);
-  fields.meta.title = metaText;
+  setTitle(fields.meta, metaText);
   // P-06 第 3 条：「GPU」前缀拆成小徽标，占用率与显存接在其后（纯展示拆分）
   const gpuLabel = t("gpu");
   if (gpuMetaText.startsWith(gpuLabel)) {
@@ -3650,11 +3977,13 @@ function updateCard(card, node, nodeId) {
     setText(fields.gpuMetaBadge, "");
     setText(fields.gpuMetaText, gpuMetaText);
   }
-  fields.gpuMeta.title = gpuMetaText;
+  setTitle(fields.gpuMeta, gpuMetaText);
   fields.gpuMeta.hidden = !gpuMetaText;
 
   card.classList.toggle("is-offline", isOffline);
-  card.dataset.status = statusValue;
+  if (card.dataset.status !== statusValue) {
+    card.dataset.status = statusValue;
+  }
 
   const cpuPercent = clamp(cpu.usage_percent || 0);
   setText(fields.cpuSummary, `${cpuPercent.toFixed(0)}%`);
@@ -3799,7 +4128,7 @@ function updateCardDetailFields(card, node) {
   setDetailText(fields.detailLast, formatTimeFull(node.last_seen || 0));
 }
 
-const MODAL_CLOSE_MS = 320;
+const MODAL_CLOSE_MS = 240;
 let diskModalElements = null;
 let gpuModalElements = null;
 
@@ -4031,12 +4360,12 @@ function ensureDiskModalElements() {
             <div class="disk-modal-heading">
               <div class="disk-modal-node" id="disk-modal-node"></div>
               <div class="disk-modal-title-row">
-                <h2 class="disk-modal-title" id="disk-modal-title">${t("diskDetailsTitle")}</h2>
+                <h2 class="disk-modal-title" id="disk-modal-title">${escapeHTML(t("diskDetailsTitle"))}</h2>
                 <span class="disk-modal-count" id="disk-modal-count"></span>
               </div>
               <div class="disk-modal-meta" id="disk-modal-meta" hidden></div>
             </div>
-            <button type="button" id="disk-modal-close" class="disk-modal-close" aria-label="${t("closeDialog")}">
+            <button type="button" id="disk-modal-close" class="disk-modal-close" aria-label="${escapeHTML(t("closeDialog"))}">
               <span aria-hidden="true">&times;</span>
             </button>
           </div>
@@ -4068,11 +4397,11 @@ function ensureDiskModalElements() {
   if (!backdrop._diskModalBound) {
     backdrop._diskModalBound = true;
     closeBtn.addEventListener("click", () => {
-      closeDiskDetailsModal();
+      diskModalController.close();
     });
     backdrop.addEventListener("click", (event) => {
       if (event.target === backdrop) {
-        closeDiskDetailsModal();
+        diskModalController.close();
       }
     });
   }
@@ -4388,11 +4717,11 @@ function ensureGPUModalElements() {
             <div class="disk-modal-heading">
               <div class="disk-modal-node" id="gpu-modal-node"></div>
               <div class="disk-modal-title-row">
-                <h2 class="disk-modal-title" id="gpu-modal-title">${t("gpuDetailsTitle")}</h2>
+                <h2 class="disk-modal-title" id="gpu-modal-title">${escapeHTML(t("gpuDetailsTitle"))}</h2>
                 <span class="disk-modal-count" id="gpu-modal-count"></span>
               </div>
             </div>
-            <button type="button" id="gpu-modal-close" class="disk-modal-close" aria-label="${t("closeDialog")}">
+            <button type="button" id="gpu-modal-close" class="disk-modal-close" aria-label="${escapeHTML(t("closeDialog"))}">
               <span aria-hidden="true">&times;</span>
             </button>
           </div>
@@ -4413,11 +4742,11 @@ function ensureGPUModalElements() {
   if (!backdrop._gpuModalBound) {
     backdrop._gpuModalBound = true;
     closeBtn.addEventListener("click", () => {
-      closeGPUDetailsModal();
+      gpuModalController.close();
     });
     backdrop.addEventListener("click", (event) => {
       if (event.target === backdrop) {
-        closeGPUDetailsModal();
+        gpuModalController.close();
       }
     });
   }
@@ -4573,8 +4902,9 @@ function patchGPUItemElement(itemEl, gpu, gpuIndex, totalCount, isOffline) {
 
   // 2) 利用率 + 5px 使用率条
   setText(refs.utilBlock.labelEl, t("gpuUtilization"));
-  const rawUtil = Number(gpu?.utilization_percent);
-  const hasUtil = !isOffline && Number.isFinite(rawUtil);
+  const rawUtil = gpu?.utilization_percent;
+  const hasUtil =
+    !isOffline && typeof rawUtil === "number" && Number.isFinite(rawUtil);
   if (hasUtil) {
     const pct = clamp(rawUtil);
     setText(refs.utilBlock.valueEl, `${Math.round(pct)}%`);
@@ -4797,30 +5127,6 @@ const gpuModalController = createDetailModalController({
   getOther: () => diskModalController,
 });
 
-function openDiskDetailsModal(nodeId, triggerEl, options = {}) {
-  diskModalController.open(nodeId, triggerEl, options);
-}
-
-function closeDiskDetailsModal(options = {}) {
-  diskModalController.close(options);
-}
-
-function syncDiskDetailsModal() {
-  diskModalController.sync();
-}
-
-function openGPUDetailsModal(nodeId, triggerEl, options = {}) {
-  gpuModalController.open(nodeId, triggerEl, options);
-}
-
-function closeGPUDetailsModal(options = {}) {
-  gpuModalController.close(options);
-}
-
-function syncGPUDetailsModal() {
-  gpuModalController.sync();
-}
-
 function renderCardDetails(card, node, nodeId) {
   updateNetworkTests(
     card._fields,
@@ -4846,10 +5152,13 @@ function hasConfiguredNetworkTestPolicy(node) {
 
 function clearNetworkSection(fields) {
   resetNetworkChartInteractions(fields);
-  fields.testChart.innerHTML = "";
-  fields.testCards.innerHTML = "";
+  fields.testChart.replaceChildren();
+  fields.testCards.replaceChildren();
   if (fields.rangeButtons) {
-    fields.rangeButtons.forEach((button) => button.classList.remove("active"));
+    fields.rangeButtons.forEach((button) => {
+      button.classList.remove("active");
+      setAttr(button, "aria-pressed", "false");
+    });
   }
 }
 
@@ -4858,13 +5167,10 @@ function renderNetworkLoadingState(fields, { clearCards = true } = {}) {
   // P-10 加载态：骨架结构，无可见文字（文案转由 aria-label 提供给读屏）；扫光动画留 S5
   const existing = fields.testChart?.querySelector(".network-loading-state");
   if (existing) {
-    const label = t("networkLoading");
-    if (existing.getAttribute("aria-label") !== label) {
-      existing.setAttribute("aria-label", label);
-    }
+    setAttr(existing, "aria-label", t("networkLoading"));
   } else {
     fields.testChart.replaceChildren(parseMarkup(`
-      <div class="network-loading-state" role="status" aria-label="${t("networkLoading")}">
+      <div class="network-loading-state" role="status" aria-label="${escapeHTML(t("networkLoading"))}">
         <span></span>
         <span></span>
         <span></span>
@@ -4872,7 +5178,7 @@ function renderNetworkLoadingState(fields, { clearCards = true } = {}) {
     `));
   }
   if (clearCards) {
-    fields.testCards.innerHTML = "";
+    fields.testCards.replaceChildren();
   }
 }
 
@@ -4887,7 +5193,7 @@ function resetNetworkChartInteractions(fields) {
   if (fields.testClip) {
     fields.testClip.disabled = true;
     fields.testClip.classList.remove("active");
-    fields.testClip.setAttribute("aria-checked", "false");
+    setAttr(fields.testClip, "aria-checked", "false");
   }
   if (fields.testTooltip) {
     fields.testTooltip.classList.remove("visible");
@@ -4902,7 +5208,7 @@ function resetNetworkChartInteractions(fields) {
 function renderNetworkHistoryErrorChart(fields, nodeId, activeRange) {
   resetNetworkChartInteractions(fields);
   fields.testChart.replaceChildren(parseMarkup(`
-    <div class="network-empty-state" role="status" aria-live="polite" aria-label="${t("historyErrorLabel")}">
+    <div class="network-empty-state" role="status" aria-live="polite" aria-label="${escapeHTML(t("historyErrorLabel"))}">
       <span class="state-icon-block is-error" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
           <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"></path>
@@ -4910,23 +5216,18 @@ function renderNetworkHistoryErrorChart(fields, nodeId, activeRange) {
           <path d="M12 17h.01"></path>
         </svg>
       </span>
-      <strong>${t("historyErrorTitle")}</strong>
-      <span class="state-sub">${t("historyErrorBody")}</span>
-      <button type="button" class="state-retry-btn" data-action="retry-history">${t("retry")}</button>
+      <strong>${escapeHTML(t("historyErrorTitle"))}</strong>
+      <span class="state-sub">${escapeHTML(t("historyErrorBody"))}</span>
+      <button type="button" class="state-retry-btn" data-action="retry-history">${escapeHTML(t("retry"))}</button>
     </div>
   `));
   const retryBtn = fields.testChart.querySelector('[data-action="retry-history"]');
   if (retryBtn && nodeId) {
     retryBtn.addEventListener("click", () => {
-      const key = historyRequestKey(nodeId, activeRange || DEFAULT_TEST_RANGE_KEY);
-      state.testHistoryFailures.delete(key);
-      const timer = state.testHistoryRetryTimers.get(key);
-      if (timer) {
-        window.clearTimeout(timer);
-        state.testHistoryRetryTimers.delete(key);
-      }
+      const range = activeRange || DEFAULT_TEST_RANGE_KEY;
+      clearNodeHistoryFailure(historyRequestKey(nodeId, range));
       renderNetworkLoadingState(fields, { clearCards: false });
-      void fetchNodeHistory(nodeId, activeRange || DEFAULT_TEST_RANGE_KEY);
+      void fetchNodeHistory(nodeId, range);
     });
   }
 }
@@ -4934,7 +5235,7 @@ function renderNetworkHistoryErrorChart(fields, nodeId, activeRange) {
 function renderNetworkHistoryErrorState(fields, activeRange, nodeId) {
   renderRangeTabs(fields, activeRange);
   renderNetworkHistoryErrorChart(fields, nodeId, activeRange);
-  fields.testCards.innerHTML = "";
+  fields.testCards.replaceChildren();
 }
 
 function setNetworkSectionVisibility(fields, visible) {
@@ -5122,7 +5423,11 @@ function renderNetworkSection(fields, nodeId, { skipChart = false } = {}) {
   });
 
   const rangeEndSec = resolveRangeEndSec(now, latestHistoryAt, rangeSec);
-  const selectedTest = state.selectedTests.get(nodeId) || "";
+  let selectedTest = state.selectedTests.get(nodeId) || "";
+  if (selectedTest && !testEntries.some((entry) => entry.key === selectedTest)) {
+    state.selectedTests.delete(nodeId);
+    selectedTest = "";
+  }
   const hasSelection = Boolean(selectedTest);
   testEntries.forEach((entry) => {
     entry.focused = !hasSelection || entry.key === selectedTest;
@@ -5256,7 +5561,7 @@ function renderClipToggle(fields, nodeId, enabled) {
   if (!button) return;
   button.disabled = false;
   button.classList.toggle("active", enabled);
-  button.setAttribute("aria-checked", enabled ? "true" : "false");
+  setAttr(button, "aria-checked", enabled ? "true" : "false");
   button.onclick = () => {
     const next = !Boolean(state.testClip.get(nodeId));
     if (next) {
@@ -5265,6 +5570,10 @@ function renderClipToggle(fields, nodeId, enabled) {
       state.testClip.delete(nodeId);
     }
     renderNetworkSection(fields, nodeId);
+    const card = state.nodes.get(nodeId);
+    if (card && card._lastNode) {
+      card._historySignature = buildCardHistorySignature(card._lastNode, nodeId);
+    }
   };
 }
 
@@ -5273,7 +5582,7 @@ function renderRangeTabs(fields, active) {
   fields.rangeButtons.forEach((button, key) => {
     const isActive = key === active;
     button.classList.toggle("active", isActive);
-    button.setAttribute("aria-pressed", isActive ? "true" : "false");
+    setAttr(button, "aria-pressed", isActive ? "true" : "false");
   });
 }
 
@@ -5352,7 +5661,8 @@ function filterHistoryByRange(history, rangeSec, nowSec) {
 
 function normalizeNumber(value) {
   if (value === null || value === undefined) return null;
-  if (Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
@@ -5653,8 +5963,8 @@ function latencyEmptyStateHTML() {
           <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>
         </svg>
       </span>
-      <strong>${t("latencyEmptyTitle")}</strong>
-      <span class="state-sub">${t("latencyEmptyBody")}</span>
+      <strong>${escapeHTML(t("latencyEmptyTitle"))}</strong>
+      <span class="state-sub">${escapeHTML(t("latencyEmptyBody"))}</span>
     </div>
   `;
 }
@@ -5714,11 +6024,22 @@ function buildLatencyChart(seriesList, colors, times, chartWidth, rawValues) {
   });
 
   const finiteTimes = paddedTimes.filter((value) => Number.isFinite(value));
-  const xLabels = finiteTimes.length
-    ? `<text x="${width - padding.right}" y="${height - 5}" text-anchor="end">${formatLatencyAxisTime(
-        finiteTimes[finiteTimes.length - 1]
+  const xLabelParts = [];
+  if (finiteTimes.length >= 2 && plotWidth >= 180) {
+    xLabelParts.push(
+      `<text x="${padding.left}" y="${height - 5}" text-anchor="start">${escapeHTML(
+        formatLatencyAxisTime(finiteTimes[0])
       )}</text>`
-    : "";
+    );
+  }
+  if (finiteTimes.length >= 1) {
+    xLabelParts.push(
+      `<text x="${width - padding.right}" y="${height - 5}" text-anchor="end">${escapeHTML(
+        formatLatencyAxisTime(finiteTimes[finiteTimes.length - 1])
+      )}</text>`
+    );
+  }
+  const xLabels = xLabelParts.join("");
 
   latencyChartUid += 1;
   const chartUid = latencyChartUid;
@@ -5735,7 +6056,7 @@ function buildLatencyChart(seriesList, colors, times, chartWidth, rawValues) {
         maxValue
       );
       if (!path) return "";
-      const color = colors[idx] || "#4f7cff";
+      const color = sanitizeHexColor(colors[idx], "#4f7cff");
       // P-10 第 3 条：线下 12% 同色渐变填充（linearGradient 从线色到透明）
       const gradientId = `latency-area-${chartUid}-${idx}`;
       areaDefs.push(
@@ -5943,21 +6264,29 @@ function setupLatencyHover(fields, meta, labels) {
 
     const tooltipWidth = tooltip.offsetWidth || 160;
     const tooltipHeight = tooltip.offsetHeight || 56;
+    const maxLeft = Math.max(8, hostRect.width - tooltipWidth - 8);
+    const maxTop = Math.max(8, hostRect.height - tooltipHeight - 8);
     let left = pendingClientX - hostRect.left + 12;
-    let top = pendingClientY - hostRect.top + 12;
     if (left + tooltipWidth > hostRect.width - 8) {
       left = pendingClientX - hostRect.left - tooltipWidth - 12;
     }
-    if (left < 8) {
-      left = Math.max(8, hostRect.width - tooltipWidth - 8);
+    left = Math.max(8, Math.min(maxLeft, left));
+
+    let top;
+    if (lastPointerType === "touch") {
+      // 触控端默认在手指上方展示浮层，避免被指尖遮挡读数
+      top = pendingClientY - hostRect.top - tooltipHeight - 20;
+      if (top < 8) {
+        top = pendingClientY - hostRect.top + 20;
+      }
+    } else {
+      top = pendingClientY - hostRect.top + 12;
+      if (top + tooltipHeight > hostRect.height - 8) {
+        top = pendingClientY - hostRect.top - tooltipHeight - 12;
+      }
     }
-    if (top + tooltipHeight > hostRect.height - 8) {
-      top = pendingClientY - hostRect.top - tooltipHeight - 12;
-    }
-    if (top < 8) {
-      top = Math.max(8, Math.min(hostRect.height - tooltipHeight - 8, top));
-    }
-    tooltip.style.transform = `translate(${Math.round(Math.max(left, 8))}px, ${Math.round(Math.max(top, 8))}px)`;
+    top = Math.max(8, Math.min(maxTop, top));
+    tooltip.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
 
     const crossX = offsetX + paddingLeft + activeIndex * stepX;
     const crossTop = Math.max(0, Math.round(rect.top - hostRect.top));
@@ -6396,11 +6725,7 @@ function setDetailText(el, text) {
   const empty = value === "--";
   setText(el, empty ? "—" : value);
   el.classList.toggle("empty-value", empty);
-  if (empty) {
-    el.removeAttribute("title");
-  } else {
-    el.title = value;
-  }
+  setTitle(el, empty ? "" : value);
 }
 
 // P-04（第 5 轮）：值为空的字段整行隐藏（不显示占位）。由渲染函数判断，
@@ -6409,7 +6734,10 @@ function setDetailText(el, text) {
 function setDetailRowHidden(el, hidden) {
   if (!el) return;
   const row = el.closest(".info-row");
-  if (row) row.style.display = hidden ? "none" : "";
+  const nextDisplay = hidden ? "none" : "";
+  if (row && row.style.display !== nextDisplay) {
+    row.style.display = nextDisplay;
+  }
 }
 
 function formatGPUOccupancy(gpus, isOffline = false) {
@@ -6516,8 +6844,8 @@ function formatDiskDeviceType(type, locale = publicLocale) {
   const raw = String(type || "").trim();
   if (!raw) return "";
   const normalized = raw.toLowerCase();
+  if (normalized === "cloud" || raw === "云盘") return "HDD";
   const dict = PUBLIC_I18N[locale] || PUBLIC_I18N["zh-CN"];
-  if (normalized === "cloud") return dict.diskTypeCloud || raw;
   if (normalized === "network") return dict.diskTypeNetwork || raw;
   if (normalized === "fuse") return dict.diskTypeFUSE || raw;
   return raw;
@@ -6761,16 +7089,28 @@ window.setInterval(refreshRealtimeStatus, 1000);
 startPublicSnapshotFallbackPolling();
 
 // 标签页被浏览器冻结/丢弃过定时器后，切回前台要立刻补一次渲染与快照，
-// 不能等下一个轮询周期；顺带把可能已静默的 socket 重新连上。
+// 不能等下一个轮询周期；顺带把可能已静默或半开的 socket 重新连上。
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     return;
   }
+  state.lastRealtimeTickAt = Date.now();
   scheduleRender();
   if (!hasHealthySocket()) {
-    void fetchPublicSnapshot();
-    connectWS();
+    recoverConnectionAfterWake();
+  } else {
+    updateConnectionBanner();
   }
+});
+
+window.addEventListener("online", () => {
+  state.lastRealtimeTickAt = Date.now();
+  recoverConnectionAfterWake();
+});
+
+window.addEventListener("offline", () => {
+  clearReconnectTimer();
+  updateConnectionBanner();
 });
 
 fetchPublicSnapshot().finally(() => {

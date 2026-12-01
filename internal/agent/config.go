@@ -83,6 +83,9 @@ type runtimeConfig struct {
 	mu                      sync.RWMutex
 	alias                   string
 	group                   string
+	remoteAliasSet          bool
+	remoteGroupSet          bool
+	localSeeded             bool
 	tests                   []metrics.NetworkTestConfig
 	localTests              []metrics.NetworkTestConfig
 	interval                time.Duration
@@ -107,15 +110,27 @@ func newRuntimeConfig(cfg Config) *runtimeConfig {
 	}
 }
 
+func (r *runtimeConfig) MarkLocalSeeded() {
+	r.mu.Lock()
+	r.localSeeded = true
+	r.mu.Unlock()
+}
+
 func (r *runtimeConfig) Update(remote RemoteConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if remote.Alias != "" {
 		r.alias = remote.Alias
+		r.remoteAliasSet = true
+	} else if r.remoteAliasSet || r.localSeeded {
+		r.alias = ""
 	}
 	if remote.Group != "" {
 		r.group = remote.Group
+		r.remoteGroupSet = true
+	} else if r.remoteGroupSet || r.localSeeded {
+		r.group = ""
 	}
 	if remote.TestIntervalSec > 0 {
 		r.interval = time.Duration(remote.TestIntervalSec) * time.Second

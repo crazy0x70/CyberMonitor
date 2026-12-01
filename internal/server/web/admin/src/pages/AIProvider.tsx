@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminKVField } from "@/components/admin-kv-field";
 import {
@@ -10,51 +10,35 @@ import { AdminSaveBar } from "@/components/admin-save-bar";
 import { AdminDataTable, type AdminDataTableColumn } from "@/components/admin-data-table";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
+  Badge,
+  Button,
+  Input,
+  InputArea,
   Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
-import { Switch } from "@/components/ui/switch";
+  SensitiveInput,
+  Switch,
+} from "@cloudflare/kumo";
 import {
-  Bot,
-  CheckCircle2,
-  HelpCircle,
-  Layers3,
-  Loader2,
-  Plus,
-  Trash2,
-  XCircle,
-} from "lucide-react";
+  CheckCircleIcon,
+  PlusIcon,
+  QuestionIcon,
+  StackIcon,
+  TrashIcon,
+  XCircleIcon,
+} from "@phosphor-icons/react";
 import {
   draftSignature,
   useAsyncAction,
   useDirtyNotification,
   useDraftReconcile,
 } from "@/lib/admin-hooks";
-import { toast } from "sonner";
+import { toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
 import {
-  adminActionButtonClass,
-  adminCompactActionButtonClass,
-  adminDangerOutlineButtonClass,
-  adminInputClass,
-  adminMutedTextClass,
-  adminNeutralBadgeClass,
+  adminDrawerSectionTitleClass,
+  adminHelpTextClass,
   adminNarrowPageShellClass,
-  adminOutlineButtonClass,
-  adminPrimaryButtonClass,
-  adminSuccessBadgeClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
-  adminTextareaClass,
-  adminWarningBadgeClass,
 } from "@/lib/admin-ui";
 import { AdminApiError } from "@/lib/admin-api";
 import { getErrorMessage } from "@/lib/admin-format";
@@ -215,38 +199,36 @@ function renderStatusBadge(status: ProviderStatus) {
   switch (status) {
     case "verified":
       return (
-        <Badge variant="secondary" className={adminSuccessBadgeClass}>
-          <CheckCircle2 aria-hidden="true" className="h-3 w-3" /> 已验证可用
+        <Badge variant="success" icon={<CheckCircleIcon aria-hidden="true" />}>
+          已验证可用
         </Badge>
       );
     case "unverified":
       return (
-        <Badge variant="secondary" className={adminWarningBadgeClass}>
-          <HelpCircle aria-hidden="true" className="h-3 w-3" /> 已配置未验证
+        <Badge variant="warning" icon={<QuestionIcon aria-hidden="true" />}>
+          已配置未验证
         </Badge>
       );
     default:
       return (
-        <Badge variant="secondary" className={adminNeutralBadgeClass}>
-          <XCircle aria-hidden="true" className="h-3 w-3" /> 未配置
+        <Badge variant="secondary" icon={<XCircleIcon aria-hidden="true" />}>
+          未配置
         </Badge>
       );
   }
 }
-
-// E-01 / A-07 第 1 条：页头图标方块（F6 后运维助手为无分区单页）。
-// 第 4 节图标表：运维助手 → Bot · 靛。
-const PAGE_ICON_META: { icon: ReactNode; background: string } = {
-  icon: <Bot className="h-5 w-5" />,
-  background: "bg-linear-to-br from-[#7f8cff] to-[#5b57f0]",
-};
 
 const providerTableColumns: ReadonlyArray<AdminDataTableColumn<ProviderDraft>> = [
   {
     key: "name",
     label: "名称",
     render: (item) => (
-      <span className="text-sm font-medium text-[var(--label-1)]">{item.name}</span>
+      <span
+        className="text-sm font-medium text-kumo-default"
+        data-admin-i18n-skip={item.name && item.name !== "新兼容服务商" ? true : undefined}
+      >
+        {item.name}
+      </span>
     ),
   },
   {
@@ -256,10 +238,11 @@ const providerTableColumns: ReadonlyArray<AdminDataTableColumn<ProviderDraft>> =
     render: (item) => (
       <span
         className={cn(
-          "block max-w-[18rem] truncate text-[var(--label-2)] lg:max-w-[28rem]",
-          !item.baseURL && "font-sans text-[var(--label-3)]",
+          "block max-w-[18rem] truncate text-kumo-subtle lg:max-w-[28rem]",
+          !item.baseURL && "font-sans",
         )}
         title={item.baseURL || "未设置 Base URL"}
+        data-admin-i18n-skip={item.baseURL ? true : undefined}
       >
         {item.baseURL || "未设置 Base URL"}
       </span>
@@ -269,7 +252,9 @@ const providerTableColumns: ReadonlyArray<AdminDataTableColumn<ProviderDraft>> =
     key: "model",
     label: "模型",
     mono: true,
-    render: (item) => item.model || "--",
+    render: (item) => (
+      <span data-admin-i18n-skip={item.model ? true : undefined}>{item.model || "--"}</span>
+    ),
   },
   {
     key: "status",
@@ -301,7 +286,10 @@ export default function AIProvider({
     model: "",
     allowPrivateBaseURL: false,
   });
+  const drawerBaselineRef = useRef("");
   const isBusy = isSaving || externalSaving || testingId !== null || fetchingModelsId !== null;
+  const isDrawerDirty =
+    isDialogOpen && editingId !== null && JSON.stringify(providerForm) !== drawerBaselineRef.current;
   // settings 尚未加载成功时草稿为空，保存会整份覆盖 ai_settings；settings===null 一律禁止保存。
   const settingsLoaded = settings !== null;
 
@@ -315,18 +303,20 @@ export default function AIProvider({
   const [sourceSignature, absorbSourceSignature, discard] = useDraftReconcile({
     draftSignature: currentDraftSignature,
     nextSourceSignature: draftSignature(projectAISettingsDraft(makeAISettingsDraft(settings))),
-    isBusy,
+    isBusy: isBusy || isDrawerDirty,
     resetDraft: () => {
       const draft = makeAISettingsDraft(settings);
       setProviders(draft.providers);
       setCommandProvider(draft.commandProvider);
       setPrompt(draft.prompt);
+      setIsDialogOpen(false);
+      setEditingId(null);
     },
     warningText: "服务端 AI 配置已更新，当前未保存修改已保留。",
   });
 
   const isDirty = currentDraftSignature !== sourceSignature;
-  useDirtyNotification(onDirtyChange, isDirty);
+  useDirtyNotification(onDirtyChange, isDirty || isDrawerDirty);
 
   const savedCompatibleIDs = useMemo(
     () => new Set((settings?.ai_settings?.openai_compatibles || []).map((item) => item.id)),
@@ -399,16 +389,18 @@ export default function AIProvider({
       return;
     }
     dialogSessionRef.current += 1;
-    setEditingId(item.id);
-    setVerifiedSnapshot(null);
-    setVerifiedScope(null);
-    setProviderForm({
+    const nextForm = {
       name: item.name,
       apiKey: item.apiKey,
       baseURL: item.baseURL,
       model: item.model,
       allowPrivateBaseURL: item.allowPrivateBaseURL,
-    });
+    };
+    drawerBaselineRef.current = JSON.stringify(nextForm);
+    setEditingId(item.id);
+    setVerifiedSnapshot(null);
+    setVerifiedScope(null);
+    setProviderForm(nextForm);
     setIsDialogOpen(true);
   };
 
@@ -702,10 +694,6 @@ export default function AIProvider({
     ? { ...editingItem, name: providerForm.name, apiKey: providerForm.apiKey, baseURL: providerForm.baseURL, model: providerForm.model, allowPrivateBaseURL: providerForm.allowPrivateBaseURL }
     : null;
 
-  // A-07：指令服务商下拉显式渲染当前选中项的中文标签（原 <SelectValue /> 不传
-  // children 时 Base UI 直接渲染原始 value，如 openai / openai_compatible:…）。
-  const selectedCommandProvider = providerOptions.find((item) => item.value === commandProvider);
-
   const handleSave = () => {
     if (isBusy || !settingsLoaded) {
       return;
@@ -775,8 +763,6 @@ export default function AIProvider({
     // 「助手设置」「服务商」两张分组卡片，顶部不再放统计卡。
     <div className={adminNarrowPageShellClass}>
       <AdminPageHeader
-        icon={PAGE_ICON_META.icon}
-        iconClassName={PAGE_ICON_META.background}
         title="运维助手"
         description="通过 Telegram /ai 命令，用自然语言查询节点状态。"
       />
@@ -786,45 +772,54 @@ export default function AIProvider({
           <AdminGroupedCard>
             <AdminGroupedFieldRow label="指令服务商" htmlFor="ai-command-provider">
               <Select
+                id="ai-command-provider"
+                aria-label="指令服务商"
                 value={commandProvider}
                 disabled={isBusy}
+                placeholder="选择命令服务商…"
+                className="w-full sm:w-56"
                 onValueChange={(value) => {
                   if (isBusy || value === null) {
                     return;
                   }
                   setCommandProvider(value);
                 }}
+                renderValue={(value) => {
+                  const option = providerOptions.find((item) => item.value === value);
+                  if (!option) {
+                    return null;
+                  }
+                  return (
+                    <>
+                      <span
+                        data-admin-i18n-skip={
+                          option.label !== "新兼容服务商" ? true : undefined
+                        }
+                      >
+                        {option.label}
+                      </span>
+                      {option.configured ? null : <span>（未配置）</span>}
+                    </>
+                  );
+                }}
               >
-                <SelectTrigger
-                  id="ai-command-provider"
-                  size="sm"
-                  className={`w-full sm:w-56 ${adminSelectTriggerClass}`}
-                >
-                  <SelectValue placeholder="选择命令服务商…">
-                    {selectedCommandProvider ? (
-                      <>
-                        <span>{selectedCommandProvider.label}</span>
-                        {selectedCommandProvider.configured ? null : <span>（未配置）</span>}
-                      </>
-                    ) : (
-                      "选择命令服务商…"
-                    )}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className={adminSelectContentClass}>
-                  {providerOptions.map((item) => (
-                    <SelectItem key={`command-${item.value}`} value={item.value}>
-                      <span>{item.label}</span>
-                      {item.configured ? null : <span>（未配置）</span>}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
+                {providerOptions.map((item) => (
+                  <Select.Option key={`command-${item.value}`} value={item.value}>
+                    <span
+                      data-admin-i18n-skip={item.label !== "新兼容服务商" ? true : undefined}
+                    >
+                      {item.label}
+                    </span>
+                    {item.configured ? null : <span>（未配置）</span>}
+                  </Select.Option>
+                ))}
               </Select>
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="运维提示词" htmlFor="ai-prompt">
-              <Textarea
+              <InputArea
                 id="ai-prompt"
-                className={`min-h-24 max-h-40 resize-y supports-[field-sizing:content]:resize-none ${adminTextareaClass}`}
+                aria-label="运维提示词"
+                className="min-h-24 max-h-40 w-full resize-y leading-relaxed"
                 value={prompt}
                 onChange={(event) => {
                   if (isBusy) {
@@ -843,12 +838,11 @@ export default function AIProvider({
           label="服务商"
           actions={
             <Button
-              variant="outline"
-              className={adminCompactActionButtonClass}
+              variant="secondary"
+              icon={<PlusIcon className="size-3.5" aria-hidden="true" />}
               onClick={addCompatible}
               disabled={isBusy}
             >
-              <Plus className="h-3.5 w-3.5" />
               新增兼容服务商
             </Button>
           }
@@ -863,12 +857,16 @@ export default function AIProvider({
               // A-16 / 0.1.2：空态用 AdminEmptyState，按钮复用页头「新增兼容服务商」
               // 同一个 onClick（addCompatible），不新增逻辑。
               <AdminEmptyState
-                icon={<Layers3 aria-hidden="true" />}
+                icon={<StackIcon aria-hidden="true" />}
                 title="还没有服务商"
                 description="新增一个 OpenAI 兼容服务商后，可在对话指令中调用它分析节点状态。"
                 action={
-                  <Button className={adminPrimaryButtonClass} onClick={addCompatible} disabled={isBusy}>
-                    <Plus className="h-4 w-4" />
+                  <Button
+                    variant="primary"
+                    icon={<PlusIcon className="size-4" aria-hidden="true" />}
+                    onClick={addCompatible}
+                    disabled={isBusy}
+                  >
                     新增兼容服务商
                   </Button>
                 }
@@ -893,13 +891,23 @@ export default function AIProvider({
         open={isDialogOpen && editingItem !== null}
         onOpenChange={(open) => {
           if (!open && !isSaving && !externalSaving) {
+            if (isDrawerDirty) {
+              toast.warning("服务商配置有未保存修改，请点击「完成」或「取消」。");
+              return;
+            }
             closeProviderDialog();
           }
         }}
         title={
           editingItem ? (
             <span className="flex flex-wrap items-center gap-2">
-              {providerForm.name || editingItem.name}
+              <span
+                data-admin-i18n-skip={
+                  (providerForm.name || editingItem.name) !== "新兼容服务商" ? true : undefined
+                }
+              >
+                {providerForm.name || editingItem.name}
+              </span>
               {renderStatusBadge(editingDrawerStatus)}
             </span>
           ) : (
@@ -907,24 +915,35 @@ export default function AIProvider({
           )
         }
         description={
-          editingItem
-            ? `服务商类型：${providerLabel(editingItem.provider, editingItem.name)}`
-            : undefined
+          editingItem ? (
+            <span className="inline-flex items-center gap-1">
+              <span>服务商类型：</span>
+              <span
+                data-admin-i18n-skip={
+                  providerLabel(editingItem.provider, editingItem.name) !== "新兼容服务商"
+                    ? true
+                    : undefined
+                }
+              >
+                {providerLabel(editingItem.provider, editingItem.name)}
+              </span>
+            </span>
+          ) : undefined
         }
         footer={
           editingItem ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
               {editingItem.provider === "openai_compatible" ? (
                 <Button
-                  variant="outline"
-                  className={`${adminDangerOutlineButtonClass} h-9 min-w-[92px] px-4`}
+                  variant="secondary-destructive"
+                  icon={<TrashIcon className="size-4" aria-hidden="true" />}
+                  className="min-w-[92px] justify-center px-4"
                   onClick={() => {
                     removeCompatible(editingItem.id);
                     closeProviderDialog();
                   }}
                   disabled={isBusy}
                 >
-                  <Trash2 className="mr-2 h-4 w-4" />
                   删除
                 </Button>
               ) : (
@@ -932,15 +951,16 @@ export default function AIProvider({
               )}
               <div className="ml-auto flex gap-2">
                 <Button
-                  variant="outline"
-                  className={`${adminOutlineButtonClass} h-9 min-w-[84px] px-4`}
+                  variant="secondary"
+                  className="min-w-[84px] justify-center px-4"
                   onClick={closeProviderDialog}
                   disabled={isSaving || externalSaving}
                 >
                   取消
                 </Button>
                 <Button
-                  className={`${adminPrimaryButtonClass} h-9 min-w-[84px] px-4`}
+                  variant="primary"
+                  className="min-w-[84px] justify-center px-4"
                   onClick={applyProviderForm}
                   disabled={isBusy}
                 >
@@ -954,13 +974,14 @@ export default function AIProvider({
         {editingItem && formItem ? (
           <>
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 基础信息
               </h3>
               <AdminKVField label="显示名称" htmlFor="provider-display-name">
                 <Input
                   id="provider-display-name"
-                  className={adminInputClass}
+                  aria-label="显示名称"
+                  className="w-full"
                   autoComplete="off"
                   value={providerForm.name}
                   disabled={isBusy || editingItem.provider === "openai"}
@@ -968,28 +989,30 @@ export default function AIProvider({
                 />
               </AdminKVField>
               <AdminKVField label="API Key" htmlFor="provider-api-key">
-                <Input
+                <SensitiveInput
+                  key={editingItem.id}
                   id="provider-api-key"
-                  className={`${adminInputClass} data-text`}
-                  type="password"
+                  aria-label="API Key"
+                  className="data-text w-full"
                   autoComplete="new-password"
                   spellCheck={false}
                   value={providerForm.apiKey}
                   disabled={isBusy}
-                  onChange={(event) => updateProviderFormField("apiKey", event.target.value)}
+                  onValueChange={(value) => updateProviderFormField("apiKey", value)}
                   placeholder={editingItem.keyConfigured ? "已配置（留空保持不变）" : "sk-…"}
                 />
               </AdminKVField>
             </section>
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 接入参数
               </h3>
               <AdminKVField label="Base URL" htmlFor="provider-base-url">
                 <Input
                   id="provider-base-url"
-                  className={adminInputClass}
+                  aria-label="Base URL"
+                  className="w-full"
                   type="url"
                   autoComplete="off"
                   inputMode="url"
@@ -1004,15 +1027,17 @@ export default function AIProvider({
                   <div className="flex min-h-9 items-center gap-2.5">
                     <Switch
                       id="provider-allow-private"
+                      aria-label="允许访问内网 / 环回地址"
+                      size="base"
                       checked={providerForm.allowPrivateBaseURL}
                       disabled={isBusy}
                       onCheckedChange={updateProviderAllowPrivateForm}
                     />
-                    <span className="text-sm text-[var(--label-1)]">
+                    <span className="text-sm text-kumo-default">
                       允许访问内网 / 环回地址
                     </span>
                   </div>
-                  <p className={`text-xs leading-relaxed ${adminMutedTextClass}`}>
+                  <p className={adminHelpTextClass}>
                     默认禁止指向私网、环回、链路本地等地址，以防借 API Key 探测内网。自建内网 LLM
                     网关（如 10.x 上的 vLLM / ollama）需显式开启。
                   </p>
@@ -1022,7 +1047,8 @@ export default function AIProvider({
                 <div className="space-y-1.5">
                   <Input
                     id="provider-model"
-                    className={`${adminInputClass} data-text`}
+                    aria-label="模型"
+                    className="data-text w-full"
                     list="provider-models"
                     autoComplete="off"
                     spellCheck={false}
@@ -1035,7 +1061,7 @@ export default function AIProvider({
                       <option key={model} value={model} />
                     ))}
                   </datalist>
-                  <p className={`text-xs leading-relaxed ${adminMutedTextClass}`}>
+                  <p className={adminHelpTextClass}>
                     {editingItem.models.length > 0
                       ? `已缓存 ${editingItem.models.length} 个模型候选`
                       : "尚未获取模型列表"}
@@ -1045,42 +1071,28 @@ export default function AIProvider({
             </section>
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 连接验证
               </h3>
               <div className="flex flex-wrap gap-2">
                 <Button
-                  variant="outline"
-                  className={adminActionButtonClass}
+                  variant="secondary"
+                  loading={fetchingModelsId === editingItem.id}
                   onClick={() => handleFetchModels(formItem)}
                   disabled={isBusy}
                 >
-                  {fetchingModelsId === editingItem.id ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      获取中…
-                    </>
-                  ) : (
-                    "获取模型列表"
-                  )}
+                  {fetchingModelsId === editingItem.id ? "获取中…" : "获取模型列表"}
                 </Button>
                 <Button
-                  variant="outline"
-                  className={adminActionButtonClass}
+                  variant="secondary"
+                  loading={testingId === editingItem.id}
                   onClick={() => handleTest(formItem)}
                   disabled={isBusy}
                 >
-                  {testingId === editingItem.id ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      验证中…
-                    </>
-                  ) : (
-                    "测试连接"
-                  )}
+                  {testingId === editingItem.id ? "验证中…" : "测试连接"}
                 </Button>
               </div>
-              <p className={`text-xs leading-relaxed ${adminMutedTextClass}`}>
+              <p className={adminHelpTextClass}>
                 验证与获取模型使用当前抽屉内的端点与密钥；端点改动需先完成并保存后再验证存储密钥。
               </p>
             </section>

@@ -15,7 +15,7 @@
       content="#0c0d10"
       id="theme-color-dark"
     />
-    
+    <meta name="color-scheme" content="light dark" />
     <meta name="cm-api-base" content="" />
     <title>CyberMonitor</title>
     <link rel="icon" id="site-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5dff'/%3E%3Cpath d='M18 40L28 24l8 10 10-14' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
@@ -116,6 +116,11 @@
       </header>
 
       <main id="public-main-content">
+      <div id="connection-banner" class="connection-banner" role="status" aria-live="polite" hidden>
+        <span class="connection-banner-dot" aria-hidden="true"></span>
+        <span class="connection-banner-text" id="connection-banner-text"></span>
+        <button id="connection-banner-retry" class="connection-banner-btn" type="button" data-i18n="retryNow">立即重试</button>
+      </div>
       <section class="stats-grid">
         <button class="stat-card stat-filter-button" type="button" data-filter="all" aria-pressed="true">
           <div class="stat-label" data-i18n="statTotal">服务器总数</div>
@@ -153,6 +158,9 @@
               class="fleet-search-input"
               type="search"
               autocomplete="off"
+              autocapitalize="none"
+              autocorrect="off"
+              enterkeyhint="search"
               spellcheck="false"
               placeholder="搜索节点..."
               aria-label="搜索节点"

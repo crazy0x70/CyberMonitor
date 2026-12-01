@@ -35,7 +35,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["浅色主题", "Light theme"],
   ["深色主题", "Dark theme"],
   ["界面语言", "Language"],
-  ["简体中文", "Simplified Chinese"],
   ["界面语言已更新", "Language updated"],
   ["界面语言更新失败", "Failed to update language"],
   ["正在加载页面…", "Loading page..."],
@@ -647,7 +646,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["尚未配置 Agent 对接地址：", "No Agent endpoint configured: "],
   ["请在", "Fill it in under "],
   ["中填写。", "."],
-  ["已使用当前访问地址", "Using the current access address "],
+  ["已使用当前访问地址", "Using the current access address"],
   ["；如果 Agent 无法访问该地址，请在", "; if the Agent cannot reach it, fill it in under "],
   ["该地址仅本机可访问，其他机器无法通过它接入。", "This address is only reachable from this machine, so other machines cannot connect through it."],
   ["在 C&R 视图显示", "Show in C&R view"],
@@ -1010,6 +1009,143 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["基础 URL 不允许包含查询参数或锚点", "Base URL cannot contain query parameters or fragments"],
   ["邮件地址无效", "Invalid email address"],
   ["邮件地址仅支持纯邮箱格式", "Email address must be a plain email address"],
+  // 本轮产品审查新增：登录错误本地化、锁定保护、后台路径引导、配置导入恢复、升级状态与草稿保护
+  ["存在校验错误", "Has validation errors"],
+  ["账号格式无效，请检查后重试。", "Invalid username format. Check and try again."],
+  ["密码登录已关闭，请使用 OAuth / OIDC 登录。", "Password login is disabled. Sign in with OAuth / OIDC."],
+  ["生成登录会话失败，请稍后重试。", "Failed to create login session. Try again later."],
+  ["配置指标阈值、适用范围与通知方式。", "Configure metric thresholds, scope, and notifications."],
+  ["规则有未保存修改，请点击「完成」或「取消」。", "Rule has unsaved changes. Click Done or Cancel."],
+  ["没有匹配的日志", "No matching logs"],
+  ["请调整搜索关键词或日志级别筛选条件。", "Adjust the search keyword or log level filter."],
+  ["清除筛选", "Clear filters"],
+  ["复制日志", "Copy log"],
+  ["日志已复制", "Log copied"],
+  ["复制失败，请手动选择后复制", "Copy failed. Please select and copy manually."],
+  ["tls（465）", "tls (465)"],
+  ["后台路径不能为空。", "Admin path cannot be empty."],
+  ["后台路径不能包含空格、?、# 或 ..。", "Admin path cannot contain spaces, ?, #, or ..."],
+  ["后台路径不能为根路径 /。", "Admin path cannot be the root path /."],
+  ["启用 GitHub OAuth 时必须填写 Client ID。", "Client ID is required when GitHub OAuth is enabled."],
+  ["启用 GitHub OAuth 时必须填写 Client Secret。", "Client Secret is required when GitHub OAuth is enabled."],
+  [
+    "启用 GitHub OAuth 时至少填写一个允许的用户名、邮箱或邮箱域名。",
+    "Specify at least one allowed username, email, or email domain for GitHub OAuth.",
+  ],
+  [
+    "启用自定义 OIDC 时 Issuer URL 需为有效的 http:// 或 https:// 地址。",
+    "Issuer URL must be a valid http:// or https:// URL when custom OIDC is enabled.",
+  ],
+  ["启用自定义 OIDC 时必须填写 Client ID。", "Client ID is required when custom OIDC is enabled."],
+  ["启用自定义 OIDC 时必须填写 Client Secret。", "Client Secret is required when custom OIDC is enabled."],
+  [
+    "启用自定义 OIDC 时至少填写一个允许的 Subject、邮箱或邮箱域名。",
+    "Specify at least one allowed subject, email, or email domain for custom OIDC.",
+  ],
+  [
+    "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，请至少保留一种登录方式。",
+    "Password login is disabled and no OAuth / OIDC provider is enabled. Keep at least one sign-in method.",
+  ],
+  [
+    "修改后旧入口地址会立即失效，保存后页面将自动跳转到新地址；如使用反向代理请同步更新。",
+    "The old entry path stops working immediately and this page redirects to the new path after saving. Update any reverse proxy rules accordingly.",
+  ],
+  [
+    "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，请至少保留一种可用登录方式后才能保存。",
+    "Password login is disabled and no OAuth / OIDC provider is enabled. Keep at least one working sign-in method before saving.",
+  ],
+  [
+    "已关闭密码登录，但当前启用的 OAuth / OIDC 尚未填写完整（需要 Client ID、允许列表等），补全前无法保存。",
+    "Password login is disabled, but the enabled OAuth / OIDC provider is incomplete (Client ID, allowlist, etc. required) and cannot be saved yet.",
+  ],
+  [
+    "关闭密码登录后，建议先在无痕窗口验证 OAuth / OIDC 登录可用，再退出当前会话。",
+    "After disabling password login, verify OAuth / OIDC sign-in in a private window before signing out of this session.",
+  ],
+  [
+    "当前 Agent 对接地址指向本机回环地址（如 localhost / 127.0.0.1），仅本机 Agent 可达；接入远程服务器前请填写公网或内网可达的域名 / IP。",
+    "The configured Agent endpoint points to a loopback address (such as localhost / 127.0.0.1) and is only reachable locally. Enter a reachable public or LAN domain/IP before connecting remote servers.",
+  ],
+  [
+    "当前未设置 Agent 对接地址，默认推断地址为本机回环地址；接入远程服务器前请填写公网或内网可达的域名 / IP。",
+    "No Agent endpoint is configured and the inferred address is a loopback address. Enter a reachable public or LAN domain/IP before connecting remote servers.",
+  ],
+  [
+    "同实例恢复会保留原有密钥；迁移到新实例时需重新填写通知渠道、OAuth 与 AI 密钥",
+    "Restoring on the same instance preserves existing secrets; migrating to a fresh instance requires re-entering channel, OAuth, and AI secrets.",
+  ],
+  ["确认导入配置？", "Confirm configuration import?"],
+  [
+    "当前环境凭证与 Agent 运行时任务会保留；导出文件不含敏感密钥，迁移到新实例后缺失密钥的通知渠道与 OAuth 登录会被自动停用，需重新补全。",
+    "Current environment credentials and Agent runtime tasks are preserved. Exported files exclude secrets, so channels and OAuth providers missing secrets on a fresh instance are auto-disabled and must be re-entered.",
+  ],
+  ["导入完成，以下密钥需要重新补全：", "Import completed. Re-enter the following missing secrets:"],
+  ["以下 OAuth / OIDC 登录缺少 Client Secret（已自动停用）：", "OAuth / OIDC provider(s) missing Client Secret (auto-disabled): "],
+  ["知道了", "Got it"],
+  ["前往渠道设置", "Go to Channels"],
+  ["前往安全设置", "Go to Security"],
+  ["前往运维助手", "Go to Ops Assistant"],
+  ["后台路径将变更为", "The admin path will change to"],
+  [
+    "，原路径会立即失效，保存后页面将自动跳转到新地址。",
+    ". The previous path will stop working immediately and this page will redirect automatically.",
+  ],
+  [
+    "密码登录将被关闭；请先在无痕窗口确认 OAuth / OIDC 登录可用，以免锁出管理后台。",
+    "Password login will be disabled. Verify OAuth / OIDC sign-in in a private window first to avoid being locked out.",
+  ],
+  ["尚未启用任何通知渠道：", "No notification channels enabled: "],
+  [
+    "所有告警都不会发出。请点击「添加渠道」添加并启用通知渠道。",
+    "No alerts will be sent. Click \"Add channel\" to add and enable a notification channel.",
+  ],
+  [
+    "所有告警都不会发出。请先补全下方标注「缺少必填项」的渠道并启用。",
+    "No alerts will be sent. Complete the channels marked \"Missing required fields\" below and enable them.",
+  ],
+  [
+    "所有告警都不会发出。请开启下方至少一个通知渠道。",
+    "No alerts will be sent. Enable at least one notification channel below.",
+  ],
+  [
+    "所有告警都不会发出。请先补全下方标注「缺少必填项」的渠道后重新保存。",
+    "No alerts will be sent. Complete the channels marked \"Missing required fields\" below and save again.",
+  ],
+  [
+    "请点击下方对应渠道补全后保存。",
+    " Click the affected channels below to complete them and save.",
+  ],
+  ["填写分组名称与可选标签，点击「添加」加入分组列表。", "Enter a group name and optional tags, then click Add to append to the group list."],
+  ["添加", "Add"],
+  ["标签 · 所属分组", "Tag · Group"],
+  ["等待更新", "Queued"],
+  ["重启中", "Restarting"],
+  ["已更新", "Updated"],
+  ["更新失败", "Update failed"],
+  ["已复制", "Copied"],
+  ["更新状态", "Update status"],
+  [
+    "服务端节点配置已更新，当前未保存修改已保留。可点击顶部「放弃修改并重新加载」恢复编辑。",
+    "Node settings were updated on the server while your unsaved changes were kept. Click \"Discard and reload\" at the top to resume editing.",
+  ],
+  [
+    "服务端节点配置已在别处更新，为避免覆盖最新配置已暂锁保存。请重新加载最新配置后再编辑。",
+    "This node's settings were updated elsewhere, so saving is paused to avoid overwriting them. Reload the latest configuration before editing.",
+  ],
+  ["放弃修改并重新加载", "Discard and reload"],
+  [
+    "当前对接地址指向本机回环地址，其他机器无法通过它接入；请前往",
+    "The current endpoint points to a loopback address, so other machines cannot connect through it. Open ",
+  ],
+  ["设置公网或内网可达地址。", " to set a reachable public or LAN address."],
+  [
+    "尚未配置 Agent Token，下方命令中的 Token 为占位符；请先在",
+    "Agent token is not configured yet, so the command below uses a placeholder. Set it in ",
+  ],
+  ["中设置后直接复制使用。", " first before copying."],
+  ["探测目标有未保存修改，请点击「完成」或「取消」。", "Probe target has unsaved changes. Click Done or Cancel."],
+  ["服务商配置有未保存修改，请点击「完成」或「取消」。", "Provider settings have unsaved changes. Click Done or Cancel."],
+  ["服务商类型：", "Provider type:"],
 ] as const;
 
 const zhToEn = new Map<string, string>(ADMIN_ZH_TO_EN_ENTRIES);
@@ -1969,6 +2105,56 @@ const ADMIN_TEXT_PATTERNS: Array<{
     en: /^Invalid (\S+)$/,
     toZh: (match) => `${match[1]} 无效`,
   },
+  {
+    zh: /^告警\s+(\d+)$/,
+    toEn: (match) => `Alerting ${match[1]}`,
+    en: /^Alerting\s+(\d+)$/,
+    toZh: (match) => `告警 ${match[1]}`,
+  },
+  {
+    zh: /^正常\s+(\d+)$/,
+    toEn: (match) => `OK ${match[1]}`,
+    en: /^OK\s+(\d+)$/,
+    toZh: (match) => `正常 ${match[1]}`,
+  },
+  {
+    zh: /^当前匹配\s+(\d+)\s+\/\s+(\d+)\s+条$/,
+    toEn: (match) => `Showing ${match[1]} / ${match[2]} matching logs`,
+    en: /^Showing\s+(\d+)\s+\/\s+(\d+)\s+matching logs$/,
+    toZh: (match) => `当前匹配 ${match[1]} / ${match[2]} 条`,
+  },
+  {
+    zh: /^后台路径已更新为\s+(.+)，正在跳转至新地址…$/,
+    toEn: (match) => `Admin path updated to ${match[1]}, redirecting...`,
+    en: /^Admin path updated to\s+(.+),\s+redirecting\.\.\.$/,
+    toZh: (match) => `后台路径已更新为 ${match[1]}，正在跳转至新地址…`,
+  },
+  {
+    zh: /^(\d+)\s+个通知渠道缺少密钥（已自动停用）$/,
+    toEn: (match) => `${match[1]} notification channel(s) missing secrets (auto-disabled)`,
+    en: /^(\d+)\s+notification channel\(s\) missing secrets \(auto-disabled\)$/,
+    toZh: (match) => `${match[1]} 个通知渠道缺少密钥（已自动停用）`,
+  },
+  {
+    zh: /^(\d+)\s+个 AI 服务商缺少 API Key$/,
+    toEn: (match) => `${match[1]} AI provider(s) missing an API key`,
+    en: /^(\d+)\s+AI provider\(s\) missing an API key$/,
+    toZh: (match) => `${match[1]} 个 AI 服务商缺少 API Key`,
+  },
+  {
+    zh: /^更新中\s+(\d+)\/(\d+)$/,
+    toEn: (match) => `Updating ${match[1]}/${match[2]}`,
+    en: /^Updating\s+(\d+)\/(\d+)$/,
+    toZh: (match) => `更新中 ${match[1]}/${match[2]}`,
+  },
+  {
+    zh: /^告警规则已保存，节点设置保存失败：(.+)$/,
+    toEn: (match) =>
+      `Alert rules saved, but saving node settings failed: ${translateSegment(match[1], "en-US")}`,
+    en: /^Alert rules saved, but saving node settings failed:\s*(.+)$/,
+    toZh: (match) =>
+      `告警规则已保存，节点设置保存失败：${translateSegment(match[1], "zh-CN")}`,
+  },
 ];
 
 export function normalizeAdminLocale(value?: string | null): AdminLocale {
@@ -2073,7 +2259,7 @@ function translateExact(value: string, locale: AdminLocale) {
   }
   const translated = translateSegment(trimmed, locale);
   if (translated !== trimmed) {
-    return value.replace(trimmed, translated);
+    return value.replace(trimmed, () => translated);
   }
   // 复合 toast 用「；」拼接多个独立句子：逐段翻译后重组。
   const listSeparator = locale === "en-US" ? "；" : "; ";
@@ -2083,7 +2269,7 @@ function translateExact(value: string, locale: AdminLocale) {
       .map((segment) => translateSegment(segment.trim(), locale))
       .join(locale === "en-US" ? "; " : "；");
     if (translatedList !== trimmed) {
-      return value.replace(trimmed, translatedList);
+      return value.replace(trimmed, () => translatedList);
     }
   }
   return value;
@@ -2097,7 +2283,6 @@ function shouldSkipElement(element: Element | null) {
   return (
     tag === "SCRIPT" ||
     tag === "STYLE" ||
-
     element.closest("[data-admin-i18n-skip]") != null
   );
 }
@@ -2112,7 +2297,10 @@ function shouldSkipTextNodeElement(element: HTMLElement | null): boolean {
     tag === "STYLE" ||
     tag === "TEXTAREA" ||
     tag === "INPUT" ||
-    element.closest("[data-admin-i18n-skip]") != null
+    tag === "CODE" ||
+    tag === "PRE" ||
+    element.isContentEditable ||
+    element.closest("[data-admin-i18n-skip], code, pre") != null
   );
 }
 
@@ -2123,6 +2311,72 @@ type OriginalTranslationRecord = {
 
 const originalTextNodeValues = new WeakMap<Text, OriginalTranslationRecord>();
 const originalAttributeValues = new WeakMap<Element, Map<string, OriginalTranslationRecord>>();
+const TRANSLATABLE_ATTRIBUTES = ["placeholder", "aria-label", "title"] as const;
+
+function translateTextNode(node: Text, locale: AdminLocale) {
+  if (!node.isConnected || shouldSkipTextNodeElement(node.parentElement)) {
+    return;
+  }
+  const current = node.nodeValue || "";
+  const record = originalTextNodeValues.get(node);
+  if (locale === "zh-CN") {
+    if (record) {
+      if (current === record.translated) {
+        node.nodeValue = record.original;
+      }
+      originalTextNodeValues.delete(node);
+    }
+    return;
+  }
+  if (record && current === record.translated) {
+    return;
+  }
+  const next = translateExact(current, locale);
+  if (next !== current) {
+    originalTextNodeValues.set(node, { original: current, translated: next });
+    node.nodeValue = next;
+  } else if (record) {
+    originalTextNodeValues.delete(node);
+  }
+}
+
+function translateElementAttributes(element: Element, locale: AdminLocale) {
+  if (!element.isConnected || shouldSkipElement(element)) {
+    return;
+  }
+  let attrMap = originalAttributeValues.get(element);
+  for (const attribute of TRANSLATABLE_ATTRIBUTES) {
+    const current = element.getAttribute(attribute);
+    if (!current) {
+      attrMap?.delete(attribute);
+      continue;
+    }
+    const record = attrMap?.get(attribute);
+    if (locale === "zh-CN") {
+      if (record) {
+        if (current === record.translated) {
+          element.setAttribute(attribute, record.original);
+        }
+        attrMap?.delete(attribute);
+      }
+      continue;
+    }
+    if (record && current === record.translated) {
+      continue;
+    }
+    const next = translateExact(current, locale);
+    if (next !== current) {
+      if (!attrMap) {
+        attrMap = new Map<string, OriginalTranslationRecord>();
+        originalAttributeValues.set(element, attrMap);
+      }
+      attrMap.set(attribute, { original: current, translated: next });
+      element.setAttribute(attribute, next);
+    } else if (record) {
+      attrMap?.delete(attribute);
+    }
+  }
+}
 
 export function translateAdminDOM(root: ParentNode | null, locale: AdminLocale) {
   if (!root) {
@@ -2140,65 +2394,55 @@ export function translateAdminDOM(root: ParentNode | null, locale: AdminLocale) 
   while (walker.nextNode()) {
     textNodes.push(walker.currentNode as Text);
   }
-  textNodes.forEach((node) => {
-    const current = node.nodeValue || "";
-    const record = originalTextNodeValues.get(node);
-    if (locale === "zh-CN") {
-      if (record) {
-        if (current === record.translated) {
-          node.nodeValue = record.original;
-        }
-        originalTextNodeValues.delete(node);
-      }
-      return;
-    }
-    if (record && current === record.translated) {
-      return;
-    }
-    const next = translateExact(current, locale);
-    if (next !== current) {
-      originalTextNodeValues.set(node, { original: current, translated: next });
-      node.nodeValue = next;
-    } else if (record) {
-      originalTextNodeValues.delete(node);
-    }
-  });
+  for (const node of textNodes) {
+    translateTextNode(node, locale);
+  }
 
+  if (root instanceof Element) {
+    translateElementAttributes(root, locale);
+  }
   root.querySelectorAll?.("[placeholder], [aria-label], [title]").forEach((element) => {
-    if (shouldSkipElement(element)) {
-      return;
-    }
-    let attrMap = originalAttributeValues.get(element);
-    ["placeholder", "aria-label", "title"].forEach((attribute) => {
-      const current = element.getAttribute(attribute);
-      if (!current) {
-        attrMap?.delete(attribute);
-        return;
-      }
-      const record = attrMap?.get(attribute);
-      if (locale === "zh-CN") {
-        if (record) {
-          if (current === record.translated) {
-            element.setAttribute(attribute, record.original);
-          }
-          attrMap?.delete(attribute);
-        }
-        return;
-      }
-      if (record && current === record.translated) {
-        return;
-      }
-      const next = translateExact(current, locale);
-      if (next !== current) {
-        if (!attrMap) {
-          attrMap = new Map<string, OriginalTranslationRecord>();
-          originalAttributeValues.set(element, attrMap);
-        }
-        attrMap.set(attribute, { original: current, translated: next });
-        element.setAttribute(attribute, next);
-      } else if (record) {
-        attrMap?.delete(attribute);
-      }
-    });
+    translateElementAttributes(element, locale);
   });
+}
+
+// 增量翻译 MutationObserver 收集到的变动节点，避免 1s WS 推送或输入时反复全量扫描 document.body。
+export function translateAdminMutations(records: readonly MutationRecord[], locale: AdminLocale) {
+  const subtrees = new Set<Element>();
+  const textNodes = new Set<Text>();
+  const attrElements = new Set<Element>();
+
+  for (const record of records) {
+    if (record.type === "characterData") {
+      if (record.target instanceof Text) {
+        textNodes.add(record.target);
+      }
+    } else if (record.type === "attributes") {
+      if (record.target instanceof Element) {
+        attrElements.add(record.target);
+      }
+    } else if (record.type === "childList") {
+      record.addedNodes.forEach((node) => {
+        if (node instanceof Text) {
+          textNodes.add(node);
+        } else if (node instanceof Element) {
+          subtrees.add(node);
+        }
+      });
+    }
+  }
+
+  for (const subtree of subtrees) {
+    if (subtree.isConnected) {
+      translateAdminDOM(subtree, locale);
+    }
+  }
+  for (const textNode of textNodes) {
+    translateTextNode(textNode, locale);
+  }
+  for (const element of attrElements) {
+    if (!subtrees.has(element)) {
+      translateElementAttributes(element, locale);
+    }
+  }
 }

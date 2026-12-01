@@ -5,13 +5,14 @@ package server
 // 每个渠道类型一个 Notifier 实现（notify_telegram.go、notify_feishu.go、
 // notify_bark.go、notify_slack.go、notify_dingtalk.go、notify_wecom.go、
 // notify_email.go），由 newNotifier 按 NotifyChannel.Type 构造。所有 HTTP 渠道在
-// 生产环境默认走 sharedWebhookClient（SSRF 防护、不跟随重定向），出站 URL 先经
-// validateWebhookURL 静态校验；邮件渠道默认复用 restrictedCallbackDialContext
+// 生产环境默认走 notifyHTTPClient（SSRF 防护、不跟随重定向），出站 URL 先经
+// validateWebhookURL 静态校验；邮件渠道默认校验 host 并复用 restrictedCallbackDialContext
 // 受限拨号器。
 //
 // 渠道 Config["allow_private"] == "true" 时改用 allow-private 版客户端与校验：
 // 放行私网/环回目标（涵盖 fake-ip 代理把 api.day.app 等解析到 198.18.0.0/15
-// 的场景，以及 Bark/Telegram 自建服务与内网 SMTP），默认关闭时行为不变。
+// 的场景，以及 Bark/Telegram 自建服务与内网 SMTP），但依然禁止跟随 HTTP 重定向，
+// 默认关闭时行为不变。
 
 import (
 	"bytes"
@@ -20,32 +21,72 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
-// notifySendTimeout 是单次渠道发送的外层时限（文档定稿 15s）；HTTP 请求本身
-// 仍受 sharedWebhookClient 的客户端级超时约束。
-const notifySendTimeout = 15 * time.Second
+const (
+	// notifySendTimeout 是单次渠道发送的外层时限（文档定稿 15s）。
+	notifySendTimeout = 15 * time.Second
+	// notifyHTTPTimeout 是单次出站 webhook/API HTTP 请求超时。
+	notifyHTTPTimeout = 10 * time.Second
+	// notifyDispatchConcurrency 限制单批次并发投递的渠道数。
+	notifyDispatchConcurrency = 4
+	// notifyGlobalDispatchLimit 限制进程级同时在途的渠道发送总数，避免持续故障下连接与 goroutine 堆积。
+	notifyGlobalDispatchLimit = 16
+)
 
 // notifyPrivateTargetHint 在拒绝内网目标时随错误一并返回，指引管理员按渠道开启
 // “允许内网地址”（fake-ip 代理与内网自建服务都需要它）。
 const notifyPrivateTargetHint = "如果服务器使用 Clash/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”"
 
-// 测试接缝（生产实现见默认值）：notifySendHTTP 绑定 SSRF 防护客户端；
+var (
+	notifyGlobalSendSem = make(chan struct{}, notifyGlobalDispatchLimit)
+
+	notifyHTTPClient = sync.OnceValue(func() *http.Client {
+		return newNotifyHTTPClient(false)
+	})
+	notifyHTTPClientAllowPrivate = sync.OnceValue(func() *http.Client {
+		return newNotifyHTTPClient(true)
+	})
+)
+
+func newNotifyHTTPClient(allowPrivate bool) *http.Client {
+	dialContext := restrictedCallbackDialContext(defaultCallbackResolver, defaultCallbackDialer)
+	if allowPrivate {
+		dialContext = defaultCallbackDialer
+	}
+	return &http.Client{
+		Timeout: notifyHTTPTimeout,
+		Transport: &http.Transport{
+			DialContext:           dialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 8 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			IdleConnTimeout:       60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// 测试接缝（生产实现见默认值）：notifySendHTTP 绑定 SSRF 防护、禁止重定向的客户端；
 // notifyValidateWebhookURL 绑定静态 webhook/端点校验。测试替换后可指向本地
 // httptest.Server（绕开私网地址拒绝），仅影响渠道发送路径。
 // AllowPrivate 版是渠道开启“允许内网地址”后的对应实现；未开启的渠道仍只走
 // 受限版，保证现有测试只需替换受限版接缝。
 var (
 	notifySendHTTP = func(req *http.Request) (*http.Response, error) {
-		return sharedWebhookClient().Do(req)
+		return notifyHTTPClient().Do(req)
 	}
 	notifySendHTTPAllowPrivate = func(req *http.Request) (*http.Response, error) {
-		return sharedWebhookClientAllowPrivate().Do(req)
+		return notifyHTTPClientAllowPrivate().Do(req)
 	}
 	notifyValidateWebhookURL             = validateWebhookURL
 	notifyValidateWebhookURLAllowPrivate = validateWebhookURLAllowPrivate
@@ -86,6 +127,48 @@ func validateNotifyBaseURL(raw string, allowPrivate bool) error {
 		return errors.New("基础 URL 不允许包含查询参数或锚点")
 	}
 	return nil
+}
+
+// validateNotifyHost 静态校验非 URL 的主机名/IP 目标（如 SMTP host）：
+// 剥离 IPv6 方括号，拒绝空白/控制字符/URL 分隔符/百分号 zone/歧义 IPv4，
+// 并在未开启 allowPrivate 时拒绝 localhost 与私网/环回/保留 IP 字面量。
+func validateNotifyHost(raw string, allowPrivate bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("目标主机不能为空")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n/?#@\\") || strings.ContainsFunc(trimmed, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}) {
+		return "", errors.New("目标主机格式无效")
+	}
+	unbracketed := trimmed
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+			return "", errors.New("目标主机格式无效")
+		}
+		unbracketed = trimmed[1 : len(trimmed)-1]
+		if net.ParseIP(unbracketed) == nil {
+			return "", errors.New("目标主机格式无效")
+		}
+	}
+	canon := canonicalCallbackHost(unbracketed)
+	if canon == "" || strings.Contains(canon, "%") || isAmbiguousIPv4LiteralHost(canon) {
+		return "", errors.New("目标主机格式无效")
+	}
+	ip := net.ParseIP(canon)
+	if ip == nil && strings.Contains(unbracketed, ":") {
+		return "", errors.New("目标主机不应包含端口或冒号")
+	}
+	if !allowPrivate {
+		if canon == "localhost" || strings.HasSuffix(canon, ".localhost") {
+			return "", decorateNotifyPrivateTargetError(&privateTargetError{Host: canon})
+		}
+		if ip != nil && isPrivateCallbackIP(ip) {
+			return "", decorateNotifyPrivateTargetError(&privateTargetError{Host: canon, IP: ip})
+		}
+	}
+	return unbracketed, nil
 }
 
 // notifySendHTTPFor 按渠道开关选发送客户端并装饰内网拒绝错误。allowPrivate 由
@@ -149,31 +232,101 @@ func newNotifier(ch NotifyChannel) (Notifier, error) {
 	}
 }
 
-// dispatchChannelNotices 把一批事件按渠道逐个投递：每个渠道只发它尚未送达的
-// 事件（owedAlertEvents），返回渠道 ID → 是否全部成功。日志不输出 token 或
-// webhook 全文（错误文案由各 Notifier 保证脱敏）。
-func dispatchChannelNotices(channels []NotifyChannel, siteTitle string, events []AlertEvent, build func(string, []AlertEvent) string, label string) map[string]bool {
+// dispatchNotifyChannels 把一批待发渠道按有界并发投递（同时受进程级全局信号量约束），
+// 返回渠道 ID → 是否全部成功。buildMessage 返回 (正文, 是否需要发送)；无需发送的渠道
+// 直接记为 true。日志不输出 token 或 webhook 全文（错误文案由各 Notifier 保证脱敏）。
+func dispatchNotifyChannels(
+	channels []NotifyChannel,
+	buildMessage func(channelID string) (text string, needed bool),
+	logFailure func(channelID string, err error),
+) map[string]bool {
 	results := make(map[string]bool, len(channels))
+	type dispatchTask struct {
+		channel NotifyChannel
+		text    string
+	}
+	tasks := make([]dispatchTask, 0, len(channels))
 	for _, channel := range channels {
-		owed := owedAlertEvents(events, channel.ID)
-		if len(owed) == 0 {
+		text, needed := buildMessage(channel.ID)
+		if !needed {
 			results[channel.ID] = true
 			continue
 		}
-		notifier, err := newNotifier(channel)
+		tasks = append(tasks, dispatchTask{channel: channel, text: text})
+	}
+	if len(tasks) == 0 {
+		return results
+	}
+	sendOne := func(task dispatchTask) bool {
+		notifier, err := newNotifier(task.channel)
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
-			err = notifier.Send(ctx, NotifyMessage{Text: build(siteTitle, owed)})
+			select {
+			case notifyGlobalSendSem <- struct{}{}:
+				err = notifier.Send(ctx, NotifyMessage{Text: task.text})
+				<-notifyGlobalSendSem
+			case <-ctx.Done():
+				err = errors.New("通知投递排队超时")
+			}
 			cancel()
 		}
 		if err != nil {
-			log.Printf("%s发送失败（渠道 %s）: %v", label, channel.ID, err)
-			results[channel.ID] = false
-			continue
+			if logFailure != nil {
+				logFailure(task.channel.ID, err)
+			}
+			return false
 		}
-		results[channel.ID] = true
+		return true
+	}
+	if len(tasks) == 1 {
+		results[tasks[0].channel.ID] = sendOne(tasks[0])
+		return results
+	}
+	type dispatchOutcome struct {
+		channelID string
+		ok        bool
+	}
+	workers := min(len(tasks), notifyDispatchConcurrency)
+	jobs := make(chan dispatchTask, len(tasks))
+	outcomes := make(chan dispatchOutcome, len(tasks))
+	for _, task := range tasks {
+		jobs <- task
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for task := range jobs {
+				outcomes <- dispatchOutcome{channelID: task.channel.ID, ok: sendOne(task)}
+			}
+		}()
+	}
+	wg.Wait()
+	close(outcomes)
+	for outcome := range outcomes {
+		results[outcome.channelID] = outcome.ok
 	}
 	return results
+}
+
+// dispatchChannelNotices 把一批离线/恢复事件按渠道投递：每个渠道只发它尚未送达的
+// 事件（owedAlertEvents），返回渠道 ID → 是否全部成功。
+func dispatchChannelNotices(channels []NotifyChannel, siteTitle string, events []AlertEvent, build func(string, []AlertEvent) string, label string) map[string]bool {
+	return dispatchNotifyChannels(
+		channels,
+		func(channelID string) (string, bool) {
+			owed := owedAlertEvents(events, channelID)
+			if len(owed) == 0 {
+				return "", false
+			}
+			return build(siteTitle, owed), true
+		},
+		func(channelID string, err error) {
+			log.Printf("%s发送失败（渠道 %s）: %v", label, channelID, err)
+		},
+	)
 }
 
 func allChannelNoticesOK(results map[string]bool) bool {
@@ -410,6 +563,9 @@ func postNotifyJSON(ctx context.Context, endpoint string, payload any, allowPriv
 	}
 	defer resp.Body.Close()
 	body, _ := readResponseBodyLimited(resp.Body)
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, body, fmt.Errorf("webhook 返回重定向(%d)，已拒绝跟随重定向", resp.StatusCode)
+	}
 	if resp.StatusCode >= 300 {
 		return resp.StatusCode, body, fmt.Errorf("webhook 响应错误: %d %s", resp.StatusCode, sampleNotifyBody(body))
 	}

@@ -16,53 +16,25 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
+import { Badge, Banner, Button, Dialog, Input, LayerCard } from "@cloudflare/kumo";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CaretRightIcon,
+  DotsSixVerticalIcon,
+  PlusIcon,
+  TrashIcon,
+  TreeStructureIcon,
+  WarningCircleIcon,
+} from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminKVField } from "@/components/admin-kv-field";
 import { AdminSaveBar } from "@/components/admin-save-bar";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
-  ArrowDown,
-  ArrowUp,
-  ChevronRight,
-  FolderTree,
-  GripVertical,
-  Plus,
-  Trash2,
-} from "lucide-react";
-import { toast } from "sonner";
-import {
-  adminActionButtonClass,
-  adminCompactActionButtonClass,
-  adminDangerIconButtonClass,
-  adminDialogCancelClass,
-  adminDialogContentClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
-  adminFieldErrorClass,
-  adminInputClass,
-  adminNeutralBadgeClass,
-  adminOutlineButtonClass,
-  adminPageShellClass,
-  adminPrimaryButtonClass,
-  adminSubtleOutlineBadgeClass,
-  adminWideInputClass,
-} from "@/lib/admin-ui";
+import { toast } from "@/lib/kumo-toast";
+import { adminFieldErrorClass, adminPageShellClass } from "@/lib/admin-ui";
 import { useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
 import { parseSelectionValue, resolveNodeSelections } from "@/lib/admin-format";
 import type { GroupMove, GroupNode, NodeView, SettingsView } from "@/lib/admin-types";
@@ -523,8 +495,16 @@ export default function GroupManagement({
   };
 
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [deleteGroupOpen, setDeleteGroupOpen] = useState(false);
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
+  // 新建分组在抽屉草稿中完成输入并点「添加」后再并入列表，避免未输入即报错或 Esc/关闭残留空分组。
+  const [draftNewGroup, setDraftNewGroup] = useState<EditableGroupNode | null>(null);
+  const [newGroupSubmitted, setNewGroupSubmitted] = useState(false);
   const isBusy = isSaving || saving;
+  const hasNewGroupEdits = Boolean(
+    draftNewGroup &&
+      (draftNewGroup.name.trim() || draftNewGroup.children.some((tag) => tag.name.trim())),
+  );
 
   const draftSignature = useMemo(() => serializeEditableTree(draftTree), [draftTree]);
 
@@ -533,15 +513,20 @@ export default function GroupManagement({
   const [absorbedSignature, absorbSourceSignature, discard] = useDraftReconcile({
     draftSignature,
     nextSourceSignature: incomingSignature,
-    isBusy,
+    isBusy: isBusy || hasNewGroupEdits,
     resetDraft: () => {
       setDraftTree(incomingTree);
       rebaseSelectionBaseline(incomingTree);
+      setEditingGroupId(null);
+      setDeleteGroupOpen(false);
+      setEditingTagId(null);
+      setDraftNewGroup(null);
+      setNewGroupSubmitted(false);
     },
     warningText: "服务端分组配置已更新，当前未保存修改已保留。",
   });
   const isDirty = absorbedSignature !== draftSignature;
-  useDirtyNotification(onDirtyChange, isDirty);
+  useDirtyNotification(onDirtyChange, isDirty || hasNewGroupEdits);
 
   // 草稿内容与服务端树一致（初始加载、重置回写、内容收敛）时重建基线，
   // 让后续改名 / 拖拽继续以正确的原始 selection 计算 group_moves。
@@ -764,6 +749,9 @@ export default function GroupManagement({
   };
 
   const openLedgerRow = (row: GroupLedgerRow) => {
+    setDraftNewGroup(null);
+    setNewGroupSubmitted(false);
+    setDeleteGroupOpen(false);
     if (row.kind === "group") {
       setEditingGroupId(row.id);
       setEditingTagId(null);
@@ -841,10 +829,63 @@ export default function GroupManagement({
   };
 
   const addGroup = () => {
-    const group = createEmptyEditableGroup();
-    updateDraftTree((current) => [...current, group]);
-    setEditingGroupId(group.id);
+    if (isBusy) {
+      return;
+    }
+    setEditingGroupId(null);
     setEditingTagId(null);
+    setNewGroupSubmitted(false);
+    setDraftNewGroup(createEmptyEditableGroup());
+  };
+
+  const closeNewGroupDrawer = () => {
+    setDraftNewGroup(null);
+    setNewGroupSubmitted(false);
+  };
+
+  const newGroupValidation = useMemo(() => {
+    if (!draftNewGroup) {
+      return { groupError: "", tagErrors: {} as Record<number, string>, firstInvalidId: "" };
+    }
+    const candidateIndex = draftTree.length;
+    const analysis = analyzeDraftTree([...draftTree, draftNewGroup]);
+    const groupError = analysis.validationLookup.groupErrors[String(candidateIndex)] || "";
+    const tagErrors: Record<number, string> = {};
+    let firstInvalidId = groupError ? "new-group-name" : "";
+    draftNewGroup.children.forEach((_, tagIndex) => {
+      const error = analysis.validationLookup.tagErrors[`${candidateIndex}-${tagIndex}`] || "";
+      if (error) {
+        tagErrors[tagIndex] = error;
+        if (!firstInvalidId) {
+          firstInvalidId = `new-group-tag-${tagIndex}`;
+        }
+      }
+    });
+    return { groupError, tagErrors, firstInvalidId };
+  }, [draftNewGroup, draftTree]);
+
+  const confirmNewGroup = () => {
+    if (isBusy || !draftNewGroup) {
+      return;
+    }
+    if (newGroupValidation.firstInvalidId) {
+      setNewGroupSubmitted(true);
+      const element = document.getElementById(newGroupValidation.firstInvalidId);
+      if (element instanceof HTMLElement) {
+        element.focus();
+      }
+      return;
+    }
+    const committed: EditableGroupNode = {
+      ...draftNewGroup,
+      name: draftNewGroup.name.trim(),
+      children: draftNewGroup.children.map((tag) => ({
+        ...tag,
+        name: tag.name.trim(),
+      })),
+    };
+    updateDraftTree((current) => [...current, committed]);
+    closeNewGroupDrawer();
   };
 
   const addTag = (groupIndex: number) => {
@@ -853,11 +894,16 @@ export default function GroupManagement({
 
   const removeGroup = (groupIndex: number) => {
     updateDraftTree((current) => removeItemAt(current, groupIndex));
+    setDeleteGroupOpen(false);
     setEditingGroupId(null);
   };
 
   const removeTag = (groupIndex: number, tagIndex: number) => {
+    const removedTagId = draftTree[groupIndex]?.children?.[tagIndex]?.id;
     updateDraftTags(groupIndex, (children) => removeItemAt(children, tagIndex));
+    if (removedTagId && editingTagId === removedTagId) {
+      setEditingTagId(null);
+    }
   };
 
   const moveGroup = (groupIndex: number, offset: -1 | 1) => {
@@ -935,12 +981,12 @@ export default function GroupManagement({
           <>
             {/* A-12 / 0.1.2：保存入口与「有未保存的修改」徽标移入浮动保存条，页头只留「新建分组」。 */}
             <Button
-              variant="outline"
-              className={`${adminActionButtonClass} h-9 min-w-[140px] flex-1 gap-1.5 px-4 font-medium sm:flex-none`}
+              variant="secondary"
+              icon={PlusIcon}
+              className="min-w-[140px] flex-1 justify-center sm:flex-none"
               onClick={addGroup}
               disabled={isBusy}
             >
-              <Plus className="h-4 w-4" aria-hidden="true" />
               新建分组
             </Button>
           </>
@@ -948,18 +994,15 @@ export default function GroupManagement({
       />
 
       {/* A-03 / F1 第 1 条：删除顶部「分组 / 标签 / 节点归属」统计卡。 */}
-      <AdminPanel
-        title="分组列表"
-        icon={<FolderTree className="h-4 w-4 text-[var(--label-3)]" />}
-      >
+      <AdminPanel title="分组列表">
         {generalValidationMessage ? (
           <div className="pb-4">
-            <div
-              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[13px] font-medium leading-5 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
-              aria-live="polite"
-            >
-              {generalValidationMessage}
-            </div>
+            <Banner
+              variant="error"
+              size="sm"
+              icon={<WarningCircleIcon weight="fill" />}
+              description={<span aria-live="polite">{generalValidationMessage}</span>}
+            />
           </div>
         ) : null}
         <DndContext
@@ -970,26 +1013,25 @@ export default function GroupManagement({
           onDragCancel={() => applyDropIndicator(null)}
         >
           <SortableContext items={ledgerRows.map((row) => row.id)} strategy={verticalListSortingStrategy}>
-            {/* A-09 第 1 条同款卡片；不加 overflow-hidden，避免拖拽平移时被卡片裁切。
+            {/* A-09 第 1 条同款卡片；保留 overflow-visible，避免拖拽平移时被卡片裁切。
                 role="tree" 只在真有分组行时挂上：空态里含按钮（AdminEmptyState），
                 放进 tree 会违反 aria-required-children（tree 的直接子元素必须是 treeitem/group）。 */}
-            <div
+            <LayerCard
               {...(ledgerRows.length > 0
                 ? { role: "tree", "aria-label": "分组列表" }
                 : {})}
-              className="rounded-[var(--r-lg)] border border-[var(--hairline)] bg-[var(--surface-raised)] shadow-[var(--shadow-1)]"
+              className="overflow-visible"
             >
               {ledgerRows.length === 0 ? (
-                <div className="rounded-[var(--r-lg)] px-5 py-12">
+                <div className="rounded-lg px-5 py-12">
                   {/* E-11 / A-16 / 0.1.2：空态用 AdminEmptyState，主按钮复用页头「新建分组」
                       同一个 onClick（addGroup），不新增逻辑。 */}
                   <AdminEmptyState
-                    icon={<FolderTree aria-hidden="true" />}
+                    icon={<TreeStructureIcon aria-hidden="true" />}
                     title="还没有分组"
                     description="创建分组后，可在节点管理中为节点指定分组归属，展示页将按分组筛选节点。"
                     action={
-                      <Button className={adminPrimaryButtonClass} onClick={addGroup} disabled={isBusy}>
-                        <Plus className="h-4 w-4" aria-hidden="true" />
+                      <Button variant="primary" icon={PlusIcon} onClick={addGroup} disabled={isBusy}>
                         新建分组
                       </Button>
                     }
@@ -1006,7 +1048,7 @@ export default function GroupManagement({
                   />
                 ))
               )}
-            </div>
+            </LayerCard>
           </SortableContext>
         </DndContext>
       </AdminPanel>
@@ -1027,6 +1069,7 @@ export default function GroupManagement({
           open
           onOpenChange={(open) => {
             if (!open) {
+              setDeleteGroupOpen(false);
               setEditingGroupId(null);
             }
           }}
@@ -1040,38 +1083,53 @@ export default function GroupManagement({
           description={`分组 · 第 ${editingGroupIndex + 1} 位 / 共 ${draftTree.length} 个`}
           footer={
             <div className="flex items-center justify-between gap-2">
-              <AlertDialog>
-                <AlertDialogTrigger
-                  className={cn(
-                    adminDangerIconButtonClass,
-                    "focus-visible:border-[var(--primary-border)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]",
+              <Dialog.Root
+                role="alertdialog"
+                open={deleteGroupOpen}
+                onOpenChange={setDeleteGroupOpen}
+              >
+                <Dialog.Trigger
+                  render={(props) => (
+                    <Button
+                      {...props}
+                      variant="secondary-destructive"
+                      shape="square"
+                      icon={TrashIcon}
+                      disabled={isBusy}
+                      type="button"
+                      aria-label="删除分组"
+                    />
                   )}
-                  disabled={isBusy}
-                  type="button"
-                  aria-label="删除分组"
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                </AlertDialogTrigger>
-                <AlertDialogContent className={adminDialogContentClass} variant="danger">
-                  <AlertDialogHeader className={adminDialogHeaderClass}>
-                    <AlertDialogTitle>确认删除分组？</AlertDialogTitle>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter className={adminDialogFooterClass}>
-                    <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                    <AlertDialogAction
-                      className={adminDialogDangerActionClass}
+                />
+                <Dialog className="p-6">
+                  <Dialog.Title className="text-base font-semibold text-kumo-default">
+                    确认删除分组？
+                  </Dialog.Title>
+                  <div className="mt-6 flex items-center justify-end gap-2">
+                    <Dialog.Close
+                      render={(props) => (
+                        <Button variant="secondary" {...props}>
+                          取消
+                        </Button>
+                      )}
+                    />
+                    <Button
+                      variant="destructive"
                       disabled={isBusy}
                       onClick={() => removeGroup(editingGroupIndex)}
                     >
                       确认删除
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+                    </Button>
+                  </div>
+                </Dialog>
+              </Dialog.Root>
               <Button
-                variant="outline"
-                className={cn(adminOutlineButtonClass, "min-w-[84px] px-4")}
-                onClick={() => setEditingGroupId(null)}
+                variant="secondary"
+                className="min-w-[84px] justify-center"
+                onClick={() => {
+                  setDeleteGroupOpen(false);
+                  setEditingGroupId(null);
+                }}
                 disabled={isBusy}
               >
                 关闭
@@ -1080,7 +1138,7 @@ export default function GroupManagement({
           }
         >
           <section>
-            <h3 className="text-sm font-semibold text-[var(--label-1)]">
+            <h3 className="text-sm font-semibold text-kumo-default">
               分组信息
             </h3>
             <AdminKVField label="名称" htmlFor={`group-name-${editingGroupIndex}`}>
@@ -1088,10 +1146,15 @@ export default function GroupManagement({
                 <Input
                   id={`group-name-${editingGroupIndex}`}
                   name={`group-name-${editingGroupIndex}`}
+                  aria-label="分组名称"
                   autoComplete="off"
                   value={editingGroup.name}
                   placeholder="例如：美国、香港、日本…"
-                  className={`${adminWideInputClass} w-full`}
+                  className={cn(
+                    "w-full max-w-xl",
+                    Boolean(validationLookup.groupErrors[String(editingGroupIndex)]) &&
+                      "!ring-kumo-danger focus:ring-kumo-danger/50",
+                  )}
                   aria-invalid={Boolean(validationLookup.groupErrors[String(editingGroupIndex)])}
                   aria-describedby={
                     validationLookup.groupErrors[String(editingGroupIndex)]
@@ -1113,41 +1176,39 @@ export default function GroupManagement({
               </div>
             </AdminKVField>
             <AdminKVField label="类型">
-              <Badge variant="outline" className={adminSubtleOutlineBadgeClass}>
+              <Badge variant="outline">
                 分组
               </Badge>
             </AdminKVField>
             <AdminKVField label="上级分组">
-              <span className="text-sm text-[var(--label-3)]">—（顶级）</span>
+              <span className="text-sm text-kumo-subtle">—（顶级）</span>
             </AdminKVField>
             <AdminKVField label="节点归属">
-              <span className="text-sm tabular-nums text-[var(--label-1)]">
+              <span className="text-sm tabular-nums text-kumo-default">
                 {`${editingGroupUsage} 个节点`}
               </span>
             </AdminKVField>
             <AdminKVField label="排序">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm tabular-nums text-[var(--label-1)]">
+                <span className="text-sm tabular-nums text-kumo-default">
                   {`第 ${editingGroupIndex + 1} / ${draftTree.length} 位`}
                 </span>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
-                  className={compactOutlineActionClass}
+                  icon={ArrowUpIcon}
                   onClick={() => moveGroup(editingGroupIndex, -1)}
                   disabled={isBusy || editingGroupIndex === 0}
                 >
-                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
                   上移
                 </Button>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
-                  className={compactOutlineActionClass}
+                  icon={ArrowDownIcon}
                   onClick={() => moveGroup(editingGroupIndex, 1)}
                   disabled={isBusy || editingGroupIndex === draftTree.length - 1}
                 >
-                  <ArrowDown className="h-4 w-4" aria-hidden="true" />
                   下移
                 </Button>
               </div>
@@ -1155,17 +1216,18 @@ export default function GroupManagement({
           </section>
 
           <section>
-            <h3 className="text-sm font-semibold text-[var(--label-1)]">
+            <h3 className="text-sm font-semibold text-kumo-default">
               标签
             </h3>
             {(editingGroup.children || []).length === 0 ? (
-              <p className="rounded-xl border border-dashed border-[var(--separator-opaque)] px-4 py-6 text-center text-[13px] leading-relaxed text-[var(--label-2)]">
+              <p className="rounded-lg border border-dashed border-kumo-line px-4 py-6 text-center text-[13px] leading-relaxed text-kumo-subtle">
                 暂无标签
               </p>
             ) : (
-              <div className="divide-y divide-[var(--separator)]">
+              <div className="divide-y divide-kumo-hairline">
                 {(editingGroup.children || []).map((tag, tagIndex) => {
                   const tagUsageCount = resolveTagUsageCount(tag.id);
+                  const tagError = validationLookup.tagErrors[`${editingGroupIndex}-${tagIndex}`];
 
                   return (
                     <div key={tag.id} className="flex items-start gap-2.5 py-3 first:pt-0 last:pb-0">
@@ -1173,15 +1235,17 @@ export default function GroupManagement({
                         <Input
                           id={`group-tag-name-${editingGroupIndex}-${tagIndex}`}
                           name={`group-tag-name-${editingGroupIndex}-${tagIndex}`}
+                          aria-label="标签"
                           autoComplete="off"
                           value={tag.name}
                           placeholder="例如：CN2、BGP、GIA…"
-                          className={`${adminInputClass} w-full`}
-                          aria-invalid={Boolean(
-                            validationLookup.tagErrors[`${editingGroupIndex}-${tagIndex}`],
+                          className={cn(
+                            "w-full",
+                            Boolean(tagError) && "!ring-kumo-danger focus:ring-kumo-danger/50",
                           )}
+                          aria-invalid={Boolean(tagError)}
                           aria-describedby={
-                            validationLookup.tagErrors[`${editingGroupIndex}-${tagIndex}`]
+                            tagError
                               ? `group-tag-name-${editingGroupIndex}-${tagIndex}-error`
                               : undefined
                           }
@@ -1190,34 +1254,32 @@ export default function GroupManagement({
                             updateTagName(editingGroupIndex, tagIndex, event.target.value)
                           }
                         />
-                        {validationLookup.tagErrors[`${editingGroupIndex}-${tagIndex}`] ? (
+                        {tagError ? (
                           <p
                             id={`group-tag-name-${editingGroupIndex}-${tagIndex}-error`}
                             className={adminFieldErrorClass}
                             aria-live="polite"
                           >
-                            {validationLookup.tagErrors[`${editingGroupIndex}-${tagIndex}`]}
+                            {tagError}
                           </p>
                         ) : null}
                       </div>
 
                       <Badge
                         variant="outline"
-                        className={`${adminSubtleOutlineBadgeClass} mt-2 shrink-0 tabular-nums`}
+                        className="mt-1.5 shrink-0 tabular-nums"
                       >
                         {`${tagUsageCount} 个节点`}
                       </Badge>
 
                       <Button
-                        variant="ghost"
-                        size="icon"
-                        className={adminDangerIconButtonClass}
+                        variant="secondary-destructive"
+                        shape="square"
+                        icon={TrashIcon}
                         onClick={() => removeTag(editingGroupIndex, tagIndex)}
                         disabled={isBusy}
                         aria-label="删除标签"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </Button>
+                      />
                     </div>
                   );
                 })}
@@ -1225,13 +1287,197 @@ export default function GroupManagement({
             )}
             <div>
               <Button
-                variant="outline"
+                variant="secondary"
                 size="sm"
-                className={compactOutlineActionClass}
+                icon={PlusIcon}
                 onClick={() => addTag(editingGroupIndex)}
                 disabled={isBusy}
               >
-                <Plus className="h-4 w-4" aria-hidden="true" />
+                添加标签
+              </Button>
+            </div>
+          </section>
+        </AdminDrawer>
+      ) : null}
+
+      {draftNewGroup ? (
+        <AdminDrawer
+          open
+          onOpenChange={(open) => {
+            if (!open && !isBusy) {
+              closeNewGroupDrawer();
+            }
+          }}
+          title={
+            <span data-admin-i18n-skip={draftNewGroup.name.trim() ? true : undefined}>
+              {draftNewGroup.name.trim() || "新建分组"}
+            </span>
+          }
+          description="填写分组名称与可选标签，点击「添加」加入分组列表。"
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                className="min-w-[84px] justify-center"
+                onClick={closeNewGroupDrawer}
+                disabled={isBusy}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                className="min-w-[84px] justify-center"
+                onClick={confirmNewGroup}
+                disabled={isBusy}
+              >
+                添加
+              </Button>
+            </div>
+          }
+        >
+          <section>
+            <h3 className="text-sm font-semibold text-kumo-default">分组信息</h3>
+            <AdminKVField label="名称" htmlFor="new-group-name">
+              <div className="space-y-1.5">
+                <Input
+                  id="new-group-name"
+                  name="new-group-name"
+                  aria-label="分组名称"
+                  autoComplete="off"
+                  autoFocus
+                  value={draftNewGroup.name}
+                  placeholder="例如：美国、香港、日本…"
+                  className={cn(
+                    "w-full max-w-xl",
+                    Boolean(newGroupSubmitted && newGroupValidation.groupError) &&
+                      "!ring-kumo-danger focus:ring-kumo-danger/50",
+                  )}
+                  aria-invalid={Boolean(newGroupSubmitted && newGroupValidation.groupError)}
+                  aria-describedby={
+                    newGroupSubmitted && newGroupValidation.groupError
+                      ? "new-group-name-error"
+                      : undefined
+                  }
+                  disabled={isBusy}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDraftNewGroup((current) =>
+                      current ? { ...current, name: value } : current,
+                    );
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      confirmNewGroup();
+                    }
+                  }}
+                />
+                {newGroupSubmitted && newGroupValidation.groupError ? (
+                  <p id="new-group-name-error" className={adminFieldErrorClass} aria-live="polite">
+                    {newGroupValidation.groupError}
+                  </p>
+                ) : null}
+              </div>
+            </AdminKVField>
+          </section>
+
+          <section>
+            <h3 className="text-sm font-semibold text-kumo-default">标签</h3>
+            {draftNewGroup.children.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-kumo-line px-4 py-6 text-center text-[13px] leading-relaxed text-kumo-subtle">
+                暂无标签
+              </p>
+            ) : (
+              <div className="divide-y divide-kumo-hairline">
+                {draftNewGroup.children.map((tag, tagIndex) => {
+                  const tagError = newGroupSubmitted ? newGroupValidation.tagErrors[tagIndex] : "";
+                  return (
+                    <div key={tag.id} className="flex items-start gap-2.5 py-3 first:pt-0 last:pb-0">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <Input
+                          id={`new-group-tag-${tagIndex}`}
+                          name={`new-group-tag-${tagIndex}`}
+                          aria-label="标签"
+                          autoComplete="off"
+                          value={tag.name}
+                          placeholder="例如：CN2、BGP、GIA…"
+                          className={cn(
+                            "w-full",
+                            Boolean(tagError) && "!ring-kumo-danger focus:ring-kumo-danger/50",
+                          )}
+                          aria-invalid={Boolean(tagError)}
+                          aria-describedby={
+                            tagError ? `new-group-tag-${tagIndex}-error` : undefined
+                          }
+                          disabled={isBusy}
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setDraftNewGroup((current) =>
+                              current
+                                ? {
+                                    ...current,
+                                    children: updateItemAt(current.children, tagIndex, (item) => ({
+                                      ...item,
+                                      name: value,
+                                    })),
+                                  }
+                                : current,
+                            );
+                          }}
+                        />
+                        {tagError ? (
+                          <p
+                            id={`new-group-tag-${tagIndex}-error`}
+                            className={adminFieldErrorClass}
+                            aria-live="polite"
+                          >
+                            {tagError}
+                          </p>
+                        ) : null}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary-destructive"
+                        shape="square"
+                        icon={TrashIcon}
+                        onClick={() =>
+                          setDraftNewGroup((current) =>
+                            current
+                              ? {
+                                  ...current,
+                                  children: removeItemAt(current.children, tagIndex),
+                                }
+                              : current,
+                          )
+                        }
+                        disabled={isBusy}
+                        aria-label="删除标签"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                icon={PlusIcon}
+                onClick={() =>
+                  setDraftNewGroup((current) =>
+                    current
+                      ? {
+                          ...current,
+                          children: [...current.children, createEmptyEditableTag()],
+                        }
+                      : current,
+                  )
+                }
+                disabled={isBusy}
+              >
                 添加标签
               </Button>
             </div>
@@ -1254,25 +1500,30 @@ export default function GroupManagement({
               {String(editingTag.name || "").trim() || "未命名标签"}
             </span>
           }
-          description={`标签 · 所属分组 ${
-            String(editingTagGroup.name || "").trim() || "未命名分组"
-          }`}
+          description={
+            <span className="inline-flex items-center gap-1">
+              <span>标签 · 所属分组</span>
+              <span
+                data-admin-i18n-skip={String(editingTagGroup.name || "").trim() ? true : undefined}
+              >
+                {String(editingTagGroup.name || "").trim() || "未命名分组"}
+              </span>
+            </span>
+          }
           footer={
             <div className="flex items-center justify-between gap-2">
               <Button
-                variant="ghost"
-                size="icon"
-                className={adminDangerIconButtonClass}
+                variant="secondary-destructive"
+                shape="square"
+                icon={TrashIcon}
                 disabled={isBusy}
                 type="button"
                 aria-label="删除标签"
                 onClick={() => removeTag(editingTagGroupIndex, editingTagIndex)}
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-              </Button>
+              />
               <Button
-                variant="outline"
-                className={cn(adminOutlineButtonClass, "min-w-[84px] px-4")}
+                variant="secondary"
+                className="min-w-[84px] justify-center"
                 onClick={() => setEditingTagId(null)}
                 disabled={isBusy}
               >
@@ -1282,7 +1533,7 @@ export default function GroupManagement({
           }
         >
           <section>
-            <h3 className="text-sm font-semibold text-[var(--label-1)]">
+            <h3 className="text-sm font-semibold text-kumo-default">
               标签信息
             </h3>
             <AdminKVField label="名称" htmlFor={`group-tag-name-${editingTagGroupIndex}-${editingTagIndex}`}>
@@ -1290,10 +1541,15 @@ export default function GroupManagement({
                 <Input
                   id={`group-tag-name-${editingTagGroupIndex}-${editingTagIndex}`}
                   name={`group-tag-name-${editingTagGroupIndex}-${editingTagIndex}`}
+                  aria-label="标签"
                   autoComplete="off"
                   value={editingTag.name}
                   placeholder="例如：CN2、BGP、GIA…"
-                  className={`${adminWideInputClass} w-full`}
+                  className={cn(
+                    "w-full max-w-xl",
+                    Boolean(validationLookup.tagErrors[`${editingTagGroupIndex}-${editingTagIndex}`]) &&
+                      "!ring-kumo-danger focus:ring-kumo-danger/50",
+                  )}
                   aria-invalid={Boolean(
                     validationLookup.tagErrors[`${editingTagGroupIndex}-${editingTagIndex}`],
                   )}
@@ -1319,46 +1575,44 @@ export default function GroupManagement({
               </div>
             </AdminKVField>
             <AdminKVField label="类型">
-              <Badge variant="secondary" className={adminNeutralBadgeClass}>
+              <Badge variant="secondary">
                 标签
               </Badge>
             </AdminKVField>
             <AdminKVField label="上级分组">
               <span
-                className="text-sm text-[var(--label-1)]"
+                className="text-sm text-kumo-default"
                 data-admin-i18n-skip={String(editingTagGroup.name || "").trim() ? true : undefined}
               >
                 {String(editingTagGroup.name || "").trim() || "未命名分组"}
               </span>
             </AdminKVField>
             <AdminKVField label="节点归属">
-              <span className="text-sm tabular-nums text-[var(--label-1)]">
+              <span className="text-sm tabular-nums text-kumo-default">
                 {`${editingTagUsage} 个节点`}
               </span>
             </AdminKVField>
             <AdminKVField label="排序">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm tabular-nums text-[var(--label-1)]">
+                <span className="text-sm tabular-nums text-kumo-default">
                   {`第 ${editingTagIndex + 1} / ${(editingTagGroup.children || []).length} 位`}
                 </span>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
-                  className={compactOutlineActionClass}
+                  icon={ArrowUpIcon}
                   onClick={() => moveTag(editingTagGroupIndex, editingTagIndex, -1)}
                   disabled={isBusy || editingTagIndex === 0}
                 >
-                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
                   上移
                 </Button>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
-                  className={compactOutlineActionClass}
+                  icon={ArrowDownIcon}
                   onClick={() => moveTag(editingTagGroupIndex, editingTagIndex, 1)}
                   disabled={isBusy || editingTagIndex === (editingTagGroup.children || []).length - 1}
                 >
-                  <ArrowDown className="h-4 w-4" aria-hidden="true" />
                   下移
                 </Button>
               </div>
@@ -1371,12 +1625,12 @@ export default function GroupManagement({
 }
 
 // F1 拖拽树形列表的一行（分组行 / 标签行）：
-// - 左侧 GripVertical 拖拽柄（16px，--label-4，悬停 --label-2），PointerSensor 与
+// - 左侧 DotsSixVerticalIcon 拖拽柄（16px），PointerSensor 与
 //   KeyboardSensor（空格拿起 / 方向键移动 / 空格放下）共用该柄；
-// - 分组行：分组名 15px/600 + 右侧「N 个标签 · M 个节点」（13px --label-3）+ ›；
+// - 分组行：分组名 15px/600 + 右侧「N 个标签 · M 个节点」+ ›；
 // - 标签行：缩进 28px，名称 14px/400，右侧「M 个节点」+ ›；
-// - 点击行主体打开现有编辑抽屉；拖拽中该行 --shadow-3 + scale(1.02)；
-//   落点在行上/下沿渲染 2px --accent 横线。
+// - 点击行主体打开现有编辑抽屉；拖拽中该行 shadow-lg + scale(1.02)；
+//   落点在行上/下沿渲染 2px bg-kumo-brand 横线。
 function GroupLedgerItem({
   row,
   disabled,
@@ -1406,17 +1660,16 @@ function GroupLedgerItem({
           : undefined
       }
       className={cn(
-        "group/row relative flex select-none items-center border-b border-[var(--hairline)] pr-3 last:border-b-0",
+        "group/row relative flex select-none items-center border-b border-kumo-hairline pr-3 last:border-b-0",
         isGroup ? "pl-2" : "pl-7",
-        isDragging &&
-          "rounded-[var(--r-lg)] bg-[var(--surface-raised)] shadow-[var(--shadow-3)]",
+        isDragging && "rounded-lg bg-kumo-base shadow-lg ring ring-kumo-line",
       )}
     >
       {dropEdge ? (
         <span
           aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-x-0 z-30 h-0.5 bg-[var(--accent)]",
+            "pointer-events-none absolute inset-x-0 z-30 h-0.5 bg-kumo-brand",
             dropEdge === "top" ? "top-0" : "bottom-0",
           )}
         />
@@ -1429,11 +1682,11 @@ function GroupLedgerItem({
         aria-label="拖拽排序"
         onClick={(event) => event.stopPropagation()}
         className={cn(
-          "flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-[var(--label-4)] outline-none transition-colors duration-150 hover:text-[var(--label-2)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]",
-          isDragging && "cursor-grabbing text-[var(--label-2)]",
+          "flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-kumo-inactive outline-none transition-colors duration-150 hover:text-kumo-subtle focus-visible:ring-2 focus-visible:ring-kumo-brand",
+          isDragging && "cursor-grabbing text-kumo-subtle",
         )}
       >
-        <GripVertical className="size-4" aria-hidden="true" />
+        <DotsSixVerticalIcon className="size-4" aria-hidden="true" />
       </button>
       <div
         role="button"
@@ -1447,33 +1700,31 @@ function GroupLedgerItem({
         }}
         className={cn(
           "flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-1 pl-2 outline-none",
-          "hover:bg-[rgba(0,0,0,0.025)] hover:dark:bg-[rgba(255,255,255,0.05)]",
-          "focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]",
+          "hover:bg-kumo-tint",
+          "focus-visible:ring-2 focus-visible:ring-kumo-brand",
         )}
       >
         <span
           className={cn(
             "min-w-0 truncate",
             isGroup
-              ? "text-[15px] font-semibold text-[var(--label-1)]"
-              : "text-sm font-normal text-[var(--label-2)]",
+              ? "text-[15px] font-semibold text-kumo-default"
+              : "text-sm font-normal text-kumo-subtle",
           )}
           data-admin-i18n-skip={rawName ? true : undefined}
         >
           {rawName || (isGroup ? "未命名分组" : "未命名标签")}
         </span>
-        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-3 text-[13px] tabular-nums text-[var(--label-3)]">
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-3 text-[13px] tabular-nums text-kumo-subtle">
           {isGroup
             ? `${row.tagCount} 个标签 · ${row.nodeCount} 个节点`
             : `${row.nodeCount} 个节点`}
         </span>
-        <ChevronRight
+        <CaretRightIcon
           aria-hidden="true"
-          className="h-4 w-4 shrink-0 text-[var(--label-4)] transition-[transform,translate,color] duration-150 group-hover/row:translate-x-0.5 group-hover/row:text-[var(--label-2)]"
+          className="h-4 w-4 shrink-0 text-kumo-inactive transition-[transform,translate,color] duration-150 group-hover/row:translate-x-0.5 group-hover/row:text-kumo-subtle"
         />
       </div>
     </div>
   );
 }
-
-const compactOutlineActionClass = `${adminCompactActionButtonClass} gap-1.5 text-[13px]`;

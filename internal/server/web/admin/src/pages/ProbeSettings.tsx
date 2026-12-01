@@ -7,27 +7,21 @@ import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminKVField } from "@/components/admin-kv-field";
 import { AdminSaveBar } from "@/components/admin-save-bar";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
+  Badge,
+  Banner,
+  Button,
+  Dialog,
+  Input,
   Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Plus, Radio, Trash2 } from "lucide-react";
-import { toast } from "sonner";
+  Tabs,
+} from "@cloudflare/kumo";
+import {
+  BroadcastIcon,
+  PlusIcon,
+  TrashIcon,
+  WarningIcon,
+} from "@phosphor-icons/react";
+import { toast } from "@/lib/kumo-toast";
 import { useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
 import { flattenGroupTree, resolveNodeId, resolveNodeName } from "@/lib/admin-format";
 import { RuleMultiSelect } from "@/components/alert-rule-drawer";
@@ -41,27 +35,10 @@ import {
   type TestCatalogItem,
 } from "@/lib/admin-types";
 import {
-  adminActionButtonClass,
-  adminDialogCancelClass,
-  adminDangerOutlineButtonClass,
-  adminDialogContentClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
-  adminDirtyBadgeClass,
+  adminDrawerSectionTitleClass,
   adminFieldErrorClass,
   adminHelpTextClass,
-  adminInputClass,
-  adminNeutralBadgeClass,
   adminPageShellClass,
-  adminPrimaryButtonClass,
-  adminOutlineButtonClass,
-  adminSegmentedItemActiveClass,
-  adminSegmentedItemClass,
-  adminSegmentedItemInactiveClass,
-  adminSegmentedTrackClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
 } from "@/lib/admin-ui";
 import { cn } from "@/lib/utils";
 
@@ -507,7 +484,10 @@ function buildProbeTableColumns(
     key: "name",
     label: "名称",
     render: (draft) => (
-      <span className="text-sm font-medium text-[var(--label-1)]">
+      <span
+        className="text-sm font-medium text-kumo-default"
+        data-admin-i18n-skip={draft.item.name ? true : undefined}
+      >
         {draft.item.name || "未命名探测目标"}
       </span>
     ),
@@ -517,7 +497,7 @@ function buildProbeTableColumns(
     label: "目标地址",
     mono: true,
     render: (draft) => (
-      <span className="text-[13px] text-[var(--label-1)]">
+      <span className="text-[13px] text-kumo-default" data-admin-i18n-skip="">
         {formatProbeTarget(draft.item)}
       </span>
     ),
@@ -526,7 +506,7 @@ function buildProbeTableColumns(
     key: "type",
     label: "协议",
     render: (draft) => (
-      <Badge variant="secondary" className={`${adminNeutralBadgeClass} tracking-wide`}>
+      <Badge variant="secondary" className="tracking-wide">
         {resolveProbeType(draft.item).toUpperCase()}
       </Badge>
     ),
@@ -537,14 +517,14 @@ function buildProbeTableColumns(
     render: (draft) => {
       const delivery = formatProbeDelivery(draft.item);
       if (delivery) {
-        return <span className="text-[13px] text-[var(--label-2)]">{delivery}</span>;
+        return <span className="text-[13px] text-kumo-subtle">{delivery}</span>;
       }
       // 没有下发范围：节点抽屉里手动选过它仍会探测；一点都没有则不会产生数据。
       const manualNodes = countManualProbeNodes(nodes, draft.item.id);
       if (manualNodes > 0) {
         return (
           <span
-            className="text-[13px] text-[var(--label-2)]"
+            className="text-[13px] text-kumo-subtle"
             title="由节点抽屉手动选择，未设置下发范围"
           >
             {`${manualNodes} 个节点（手动）`}
@@ -553,7 +533,7 @@ function buildProbeTableColumns(
       }
       return (
         <span
-          className="text-[13px] font-medium text-[var(--warn-text)]"
+          className="text-[13px] font-medium text-kumo-warning"
           title="未下发到任何节点，不会产生探测数据"
         >
           未下发
@@ -566,7 +546,7 @@ function buildProbeTableColumns(
     label: "间隔",
     width: "20%",
     render: (draft) => (
-      <span className="tabular-nums text-[var(--label-2)]">{formatProbeInterval(draft.item)}</span>
+      <span className="tabular-nums text-kumo-subtle">{formatProbeInterval(draft.item)}</span>
     ),
   },
   ];
@@ -596,12 +576,14 @@ export default function ProbeSettings({
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [pendingDeleteUid, setPendingDeleteUid] = useState<string | null>(null);
   const [formState, setFormState] = useState<ProbeFormState>(() => toFormState());
+  const drawerBaselineRef = useRef(JSON.stringify(toFormState()));
   const [formError, setFormError] = useState<{ field: ProbeField; message: string } | null>(null);
   const currentDraftSignature = useMemo(
     () => serializeCatalog(drafts.map((draft) => draft.item)),
     [drafts],
   );
   const isBusy = isSaving || saving;
+  const isDrawerDirty = isDrawerOpen && JSON.stringify(formState) !== drawerBaselineRef.current;
 
   // P1：没有下发范围、也没有节点手动选择的目标不会产生任何探测数据——列表列与
   // 卡片顶部提示都基于这份实时节点数据（App 传入，不另起轮询）。
@@ -619,13 +601,18 @@ export default function ProbeSettings({
   const [sourceSignature, absorbSourceSignature, discardDraft] = useDraftReconcile({
     draftSignature: currentDraftSignature,
     nextSourceSignature: normalizedCatalogSignature,
-    isBusy,
-    resetDraft: () => setDrafts(normalizedCatalog.map(attachUid)),
+    isBusy: isBusy || isDrawerDirty,
+    resetDraft: () => {
+      setDrafts(normalizedCatalog.map(attachUid));
+      setIsDrawerOpen(false);
+      setEditingUid(null);
+      setFormError(null);
+    },
     warningText: "服务端探测配置已更新，当前未保存修改已保留。",
   });
   // A-03：isDirty 由「草稿签名 ≠ 已吸收的服务端签名」派生——改回原值后保存条自动消失。
   const isDirty = sourceSignature !== currentDraftSignature;
-  useDirtyNotification(onDirtyChange, isDirty);
+  useDirtyNotification(onDirtyChange, isDirty || isDrawerDirty);
 
   // 全量替换保存语义下的并发闸门（对齐 ServerManagement 的
   // sourceConflict 模式）：草稿 dirty 期间服务端目录更新过，直接保存会
@@ -645,6 +632,7 @@ export default function ProbeSettings({
   const discardLocalChanges = () => {
     setDrafts(normalizedCatalog.map(attachUid));
     setSourceConflict(false);
+    closeDrawer();
     toast.info("已放弃本地修改，已重置为服务端当前配置。");
   };
 
@@ -653,14 +641,17 @@ export default function ProbeSettings({
   const discardDraftChanges = () => {
     discardDraft();
     setSourceConflict(false);
+    closeDrawer();
   };
 
   const openDrawer = (draft?: ProbeDraft) => {
     if (isBusy) {
       return;
     }
+    const nextForm = toFormState(draft?.item);
+    drawerBaselineRef.current = JSON.stringify(nextForm);
     setEditingUid(draft ? draft.uid : null);
-    setFormState(toFormState(draft?.item));
+    setFormState(nextForm);
     setFormError(null);
     setIsDrawerOpen(true);
   };
@@ -807,11 +798,11 @@ export default function ProbeSettings({
           <>
             {sourceConflict ? (
               <>
-                <span className={adminDirtyBadgeClass}>服务端配置已更新，保存已被阻止</span>
+                <Badge variant="warning">服务端配置已更新，保存已被阻止</Badge>
                 {/* 0.1.2 裁定：「放弃本地修改」保持页头原位、原逻辑，不搬进浮动保存条。 */}
                 <Button
-                  variant="outline"
-                  className={`${adminActionButtonClass} h-9 flex-1 px-4 font-medium sm:flex-none`}
+                  variant="secondary"
+                  className="w-full justify-center sm:w-auto"
                   onClick={discardLocalChanges}
                   disabled={isBusy}
                 >
@@ -821,34 +812,28 @@ export default function ProbeSettings({
             ) : null}
             {/* A-12 / 0.1.2：保存入口与「有未保存的修改」徽标移入浮动保存条，页头只留「新增探测目标」。 */}
             <Button
-              variant="outline"
-              className={`${adminActionButtonClass} h-9 min-w-[140px] flex-1 gap-1.5 px-4 font-medium sm:flex-none`}
+              variant="secondary"
+              icon={<PlusIcon className="size-4" aria-hidden="true" />}
+              className="w-full min-w-[140px] justify-center sm:w-auto"
               onClick={() => openDrawer()}
               disabled={isBusy}
             >
-              <Plus className="h-4 w-4" aria-hidden="true" />
               新增探测目标
             </Button>
           </>
         }
       />
 
-      <AdminPanel
-        title="目标列表"
-        icon={<Radio className="h-4 w-4 text-[var(--label-3)]" />}
-      >
+      <AdminPanel title="目标列表">
         {undeliveredProbeCount > 0 ? (
-          <div
+          <Banner
             role="status"
-            className="mb-3 rounded-[var(--r-sm)] bg-[var(--warn-tint)] px-3 py-2 text-[13px] leading-relaxed text-[var(--label-2)]"
-          >
-            <p className="font-medium text-[var(--warn-text)]">
-              {`${undeliveredProbeCount} 个探测目标未下发到任何节点，不会产生探测数据。`}
-            </p>
-            <p className="mt-1">
-              打开目标后，在「下发范围」选择「全部节点」或指定节点/分组即可生效。
-            </p>
-          </div>
+            variant="alert"
+            icon={<WarningIcon weight="fill" className="size-4" aria-hidden="true" />}
+            title={`${undeliveredProbeCount} 个探测目标未下发到任何节点，不会产生探测数据。`}
+            description="打开目标后，在「下发范围」选择「全部节点」或指定节点/分组即可生效。"
+            className="mb-3"
+          />
         ) : null}
         <AdminDataTable
           ariaLabel="探测目标"
@@ -860,16 +845,16 @@ export default function ProbeSettings({
             // E-11 / A-16 / 0.1.2：空态用 AdminEmptyState，主按钮复用页头「新增探测目标」
             // 同一个 onClick（openDrawer()），不新增逻辑。
             <AdminEmptyState
-              icon={<Radio aria-hidden="true" />}
+              icon={<BroadcastIcon aria-hidden="true" />}
               title="暂无探测目标"
               description="添加探测目标后，展示页节点详情中将显示到各目标的延迟图表。"
               action={
                 <Button
-                  className={adminPrimaryButtonClass}
+                  variant="primary"
+                  icon={<PlusIcon className="size-4" aria-hidden="true" />}
                   onClick={() => openDrawer()}
                   disabled={isBusy}
                 >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
                   新增探测目标
                 </Button>
               }
@@ -894,21 +879,33 @@ export default function ProbeSettings({
         open={isDrawerOpen}
         onOpenChange={(open) => {
           if (!open) {
+            if (isBusy) {
+              return;
+            }
+            if (isDrawerDirty) {
+              toast.warning("探测目标有未保存修改，请点击「完成」或「取消」。");
+              return;
+            }
             closeDrawer();
           }
         }}
         title={editingUid === null ? "新增探测目标" : "编辑探测目标"}
         description={
-          editingDraft
-            ? `${resolveProbeType(editingDraft.item).toUpperCase()} · ${formatProbeTarget(
+          editingDraft ? (
+            <span className="data-text" data-admin-i18n-skip="">
+              {`${resolveProbeType(editingDraft.item).toUpperCase()} · ${formatProbeTarget(
                 editingDraft.item,
-              )}`
-            : "配置探测目标的基础信息与协议参数。"
+              )}`}
+            </span>
+          ) : (
+            "配置探测目标的基础信息与协议参数。"
+          )
         }
         footer={
           <div className="flex flex-wrap items-center justify-between gap-2">
             {editingUid !== null ? (
-              <AlertDialog
+              <Dialog.Root
+                role="alertdialog"
                 open={pendingDeleteUid !== null}
                 onOpenChange={(open) => {
                   if (!open) {
@@ -920,27 +917,34 @@ export default function ProbeSettings({
                   }
                 }}
               >
-                <AlertDialogTrigger
-                  render={(
+                <Dialog.Trigger
+                  render={(props) => (
                     <Button
+                      {...props}
                       type="button"
-                      variant="destructive"
-                      className={cn(adminDangerOutlineButtonClass, "min-w-[92px] gap-1.5 px-4")}
+                      variant="secondary-destructive"
+                      icon={<TrashIcon className="size-4" aria-hidden="true" />}
+                      className="min-w-[92px] justify-center px-4"
                       disabled={isBusy}
                     >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
                       删除
                     </Button>
                   )}
                 />
-                <AlertDialogContent className={adminDialogContentClass} variant="danger">
-                  <AlertDialogHeader className={adminDialogHeaderClass}>
-                    <AlertDialogTitle>确认删除探测目标？</AlertDialogTitle>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter className={adminDialogFooterClass}>
-                    <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                    <AlertDialogAction
-                      className={adminDialogDangerActionClass}
+                <Dialog className="p-6">
+                  <Dialog.Title className="text-base font-semibold text-kumo-default">
+                    确认删除探测目标？
+                  </Dialog.Title>
+                  <div className="mt-6 flex items-center justify-end gap-2">
+                    <Dialog.Close
+                      render={(props) => (
+                        <Button variant="secondary" {...props}>
+                          取消
+                        </Button>
+                      )}
+                    />
+                    <Button
+                      variant="destructive"
                       disabled={isBusy}
                       onClick={() => {
                         if (pendingDeleteUid !== null) {
@@ -951,18 +955,18 @@ export default function ProbeSettings({
                       }}
                     >
                       确认删除
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+                    </Button>
+                  </div>
+                </Dialog>
+              </Dialog.Root>
             ) : (
               <span />
             )}
             <div className="ml-auto flex gap-2">
               <Button
                 type="button"
-                variant="outline"
-                className={cn(adminOutlineButtonClass, "min-w-[84px] px-4")}
+                variant="secondary"
+                className="min-w-[84px] justify-center px-4"
                 onClick={closeDrawer}
                 disabled={isBusy}
               >
@@ -970,7 +974,8 @@ export default function ProbeSettings({
               </Button>
               <Button
                 type="button"
-                className={cn(adminPrimaryButtonClass, "min-w-[84px] px-4")}
+                variant="primary"
+                className="min-w-[84px] justify-center px-4"
                 onClick={handleDrawerSave}
                 disabled={isBusy}
               >
@@ -981,14 +986,16 @@ export default function ProbeSettings({
         }
       >
         <section>
-          <h3 className="text-sm font-semibold text-[var(--label-1)]">基础信息</h3>
+          <h3 className={adminDrawerSectionTitleClass}>基础信息</h3>
           <AdminKVField label="名称" htmlFor="probe-name">
             <div className="space-y-1.5">
               <Input
                 id="probe-name"
                 name="probe-name"
+                aria-label="名称"
                 autoComplete="off"
-                className={`${adminInputClass} w-full`}
+                className="w-full"
+                variant={formError?.field === "name" ? "error" : "default"}
                 aria-invalid={formError?.field === "name"}
                 aria-describedby={formError?.field === "name" ? "probe-name-error" : undefined}
                 value={formState.name}
@@ -1004,52 +1011,43 @@ export default function ProbeSettings({
             </div>
           </AdminKVField>
           <AdminKVField label="类型">
-            <div className={adminSegmentedTrackClass}>
-              {(["icmp", "tcp"] as const).map((type) => {
-                const active = formState.type === type;
-                return (
-                  <Button
-                    key={type}
-                    type="button"
-                    variant={null}
-                    aria-pressed={active}
-                    className={cn(
-                      adminSegmentedItemClass,
-                      "outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] disabled:opacity-50",
-                      active
-                        ? adminSegmentedItemActiveClass
-                        : adminSegmentedItemInactiveClass,
-                    )}
-                    onClick={() => {
-                      if (isBusy) {
-                        return;
-                      }
-                      setFormState((current) => ({
-                        ...current,
-                        type,
-                        port: type === "tcp" ? current.port : "",
-                      }));
-                    }}
-                    disabled={isBusy}
-                  >
-                    {type.toUpperCase()}
-                  </Button>
-                );
-              })}
-            </div>
+            <Tabs
+              variant="segmented"
+              size="sm"
+              className={cn("w-full", isBusy && "pointer-events-none opacity-50")}
+              listClassName="w-full"
+              tabs={[
+                { value: "icmp", label: "ICMP", className: "flex-1 justify-center" },
+                { value: "tcp", label: "TCP", className: "flex-1 justify-center" },
+              ]}
+              value={formState.type}
+              onValueChange={(nextValue) => {
+                if (isBusy) {
+                  return;
+                }
+                const type: ProbeType = nextValue === "tcp" ? "tcp" : "icmp";
+                setFormState((current) => ({
+                  ...current,
+                  type,
+                  port: type === "tcp" ? current.port : "",
+                }));
+              }}
+            />
           </AdminKVField>
         </section>
 
         <section>
-          <h3 className="text-sm font-semibold text-[var(--label-1)]">目标地址</h3>
+          <h3 className={adminDrawerSectionTitleClass}>目标地址</h3>
           <AdminKVField label="地址" htmlFor="probe-host">
             <div className="space-y-1.5">
               <Input
                 id="probe-host"
                 name="probe-host"
+                aria-label="地址"
                 autoComplete="off"
                 spellCheck={false}
-                className={`${adminInputClass} data-text w-full`}
+                className="data-text w-full"
+                variant={formError?.field === "host" ? "error" : "default"}
                 aria-invalid={formError?.field === "host"}
                 aria-describedby={formError?.field === "host" ? "probe-host-error" : undefined}
                 value={formState.host}
@@ -1067,7 +1065,7 @@ export default function ProbeSettings({
         </section>
 
         <section>
-          <h3 className="text-sm font-semibold text-[var(--label-1)]">
+          <h3 className={adminDrawerSectionTitleClass}>
             {formState.type === "tcp" ? "TCP 参数" : "ICMP 参数"}
           </h3>
           {formState.type === "tcp" ? (
@@ -1076,12 +1074,14 @@ export default function ProbeSettings({
                 <Input
                   id="probe-port"
                   name="probe-port"
+                  aria-label="端口"
                   type="number"
                   min={1}
                   max={MAX_TCP_PORT}
                   autoComplete="off"
                   inputMode="numeric"
-                  className={`${adminInputClass} data-text w-full`}
+                  className="data-text w-full"
+                  variant={formError?.field === "port" ? "error" : "default"}
                   aria-invalid={formError?.field === "port"}
                   aria-describedby={formError?.field === "port" ? "probe-port-error" : undefined}
                   value={formState.port}
@@ -1102,12 +1102,14 @@ export default function ProbeSettings({
               <Input
                 id="probe-interval"
                 name="probe-interval"
+                aria-label="探测间隔（秒）"
                 type="number"
                 min={0}
                 max={MAX_TCP_INTERVAL}
                 autoComplete="off"
                 inputMode="numeric"
-                className={`${adminInputClass} tabular-nums w-full`}
+                className="w-full tabular-nums"
+                variant={formError?.field === "intervalSec" ? "error" : "default"}
                 aria-invalid={formError?.field === "intervalSec"}
                 aria-describedby={
                   formError?.field === "intervalSec" ? "probe-interval-error" : undefined
@@ -1133,13 +1135,16 @@ export default function ProbeSettings({
 
         {/* O-01：下发范围（复用共享规则抽屉的范围选择组件 RuleMultiSelect）。 */}
         <section>
-          <h3 className="text-sm font-semibold text-[var(--label-1)]">下发范围</h3>
+          <h3 className={adminDrawerSectionTitleClass}>下发范围</h3>
           <AdminKVField label="范围" htmlFor="probe-scope">
             <div className="space-y-1.5">
               <Select
+                id="probe-scope"
+                aria-label="范围"
                 value={formState.scopeMode}
+                disabled={isBusy}
                 onValueChange={(next) => {
-                  if (isBusy || !next) {
+                  if (isBusy || next === null) {
                     return;
                   }
                   const mode: ProbeScopeMode =
@@ -1147,28 +1152,28 @@ export default function ProbeSettings({
                   setFormState((current) => ({ ...current, scopeMode: mode }));
                   setFormError((current) => (current?.field === "scope" ? null : current));
                 }}
+                renderValue={(value) =>
+                  value === "all" ? "全部节点" : value === "include" ? "指定范围" : "不下发"
+                }
+                render={(triggerProps) => (
+                  <button
+                    {...triggerProps}
+                    type="button"
+                    aria-invalid={formError?.field === "scope"}
+                    aria-describedby={
+                      formError?.field === "scope" ? "probe-scope-error" : undefined
+                    }
+                  />
+                )}
+                className={cn(
+                  "w-full",
+                  formError?.field === "scope" &&
+                    "!ring-kumo-danger focus:ring-[1.5px] focus:ring-kumo-danger/50",
+                )}
               >
-                <SelectTrigger
-                  id="probe-scope"
-                  size="sm"
-                  disabled={isBusy}
-                  className={`${adminSelectTriggerClass} w-full`}
-                  aria-invalid={formError?.field === "scope"}
-                  aria-describedby={formError?.field === "scope" ? "probe-scope-error" : undefined}
-                >
-                  <SelectValue>
-                    {formState.scopeMode === "all"
-                      ? "全部节点"
-                      : formState.scopeMode === "include"
-                        ? "指定范围"
-                        : "不下发"}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className={adminSelectContentClass}>
-                  <SelectItem value="none">不下发</SelectItem>
-                  <SelectItem value="all">全部节点</SelectItem>
-                  <SelectItem value="include">指定范围</SelectItem>
-                </SelectContent>
+                <Select.Option value="none">不下发</Select.Option>
+                <Select.Option value="all">全部节点</Select.Option>
+                <Select.Option value="include">指定范围</Select.Option>
               </Select>
               {formState.scopeMode === "none" ? (
                 <p className={adminHelpTextClass}>

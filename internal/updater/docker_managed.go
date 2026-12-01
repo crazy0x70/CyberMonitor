@@ -417,12 +417,18 @@ func RunDockerRecreateHelper(ctx context.Context) (err error) {
 	if targetImage == "" {
 		return fmt.Errorf("缺少 helper 目标镜像")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
 	ctx, cancel := context.WithTimeout(ctx, dockerRecreateOverallTimeout)
 	defer cancel()
 	cli, err := newDockerClient(socketPath)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = cli.Close() }()
 	inspect, err := cli.ContainerInspect(ctx, targetContainerID)
 	if err != nil {
 		return fmt.Errorf("读取目标容器信息失败: %w", err)
@@ -472,18 +478,6 @@ func RunDockerRecreateHelper(ctx context.Context) (err error) {
 		if rollbackErr := runRollback(); rollbackErr != nil {
 			err = appendDockerRollbackError(err, rollbackErr)
 		}
-	}()
-	stopSignals := make(chan os.Signal, 1)
-	signal.Notify(stopSignals, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(stopSignals)
-	go func() {
-		sig, ok := <-stopSignals
-		if !ok {
-			return
-		}
-		log.Printf("Docker 更新 helper 收到 %s，执行回滚", sig)
-		_ = runRollback()
-		os.Exit(1)
 	}()
 	if verifyErr := verifyReplacementContainerImage(ctx, cli, created.ID, targetImageID); verifyErr != nil {
 		err = verifyErr
@@ -546,7 +540,9 @@ func RunDockerRecreateHelper(ctx context.Context) (err error) {
 		return err
 	}
 	rollbackReplacement.Store(false)
-	if cleanupErr := cleanupOldContainerAfterReplacement(ctx, cli, inspect.ID); cleanupErr != nil {
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), dockerCleanupTimeout)
+	defer cleanupCancel()
+	if cleanupErr := cleanupOldContainerAfterReplacement(cleanupCtx, cli, inspect.ID); cleanupErr != nil {
 		log.Printf("%v", cleanupErr)
 	}
 	return nil
@@ -575,15 +571,15 @@ func rollbackCreatedContainer(ctx context.Context, cli dockerContainerRollbackCl
 			errs = append(errs, fmt.Errorf("断开替换容器附加网络 %s 失败: %w", networkName, disconnectErr))
 		}
 	}
-	if removeErr := cli.ContainerRemove(ctx, createdID, container.RemoveOptions{Force: true}); removeErr != nil {
+	if removeErr := cli.ContainerRemove(ctx, createdID, container.RemoveOptions{Force: true}); removeErr != nil && !errdefs.IsNotFound(removeErr) {
 		errs = append(errs, fmt.Errorf("删除替换容器失败: %w", removeErr))
 	}
 	if oldRenamed {
-		if startErr := cli.ContainerStart(ctx, oldID, container.StartOptions{}); startErr != nil {
-			errs = append(errs, fmt.Errorf("重启旧容器失败: %w", startErr))
-		}
 		if renameErr := cli.ContainerRename(ctx, oldID, originalName); renameErr != nil {
 			errs = append(errs, fmt.Errorf("恢复旧容器名称失败: %w", renameErr))
+		}
+		if startErr := cli.ContainerStart(ctx, oldID, container.StartOptions{}); startErr != nil {
+			errs = append(errs, fmt.Errorf("重启旧容器失败: %w", startErr))
 		}
 		return errors.Join(errs...)
 	}
@@ -808,11 +804,15 @@ func buildReplacementNetworking(inspect dockertypes.ContainerJSON) (*network.Net
 	if !shouldCloneEndpointConfig(mode) || inspect.NetworkSettings == nil || len(inspect.NetworkSettings.Networks) == 0 {
 		return nil, nil
 	}
+	shortID := strings.TrimSpace(inspect.ID)
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
 	primaryNetworkName := resolvePrimaryNetworkName(mode, inspect.NetworkSettings.Networks)
 	netCfg := &network.NetworkingConfig{}
 	extraNetworks := make(map[string]*network.EndpointSettings)
 	for networkName, endpoint := range inspect.NetworkSettings.Networks {
-		copied := cloneEndpointSettings(endpoint)
+		copied := cloneEndpointSettings(endpoint, shortID)
 		if networkName == primaryNetworkName {
 			netCfg.EndpointsConfig = map[string]*network.EndpointSettings{
 				networkName: copied,
@@ -1013,7 +1013,7 @@ func cloneVolumeMap(input map[string]struct{}) map[string]struct{} {
 	return cloned
 }
 
-func cloneEndpointSettings(input *network.EndpointSettings) *network.EndpointSettings {
+func cloneEndpointSettings(input *network.EndpointSettings, staleContainerShortID string) *network.EndpointSettings {
 	if input == nil {
 		return nil
 	}
@@ -1023,7 +1023,16 @@ func cloneEndpointSettings(input *network.EndpointSettings) *network.EndpointSet
 		GwPriority: input.GwPriority,
 	}
 	if len(input.Aliases) > 0 {
-		cloned.Aliases = append([]string{}, input.Aliases...)
+		aliases := make([]string, 0, len(input.Aliases))
+		for _, alias := range input.Aliases {
+			if staleContainerShortID != "" && alias == staleContainerShortID {
+				continue
+			}
+			aliases = append(aliases, alias)
+		}
+		if len(aliases) > 0 {
+			cloned.Aliases = aliases
+		}
 	}
 	if input.DriverOpts != nil {
 		cloned.DriverOpts = cloneStringMap(input.DriverOpts)

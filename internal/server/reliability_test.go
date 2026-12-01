@@ -1262,5 +1262,44 @@ func TestUpdateNodeStatsClockRollbackAndOutOfOrderDiskDetails(t *testing.T) {
 	}
 }
 
+func TestPublicNodeViewMapsCloudDiskTypeToHDD(t *testing.T) {
+	adminView := NodeView{
+		DiskType: "NVMe",
+		Stats: metrics.NodeStats{
+			NodeID:   "node-cloud-disk",
+			DiskType: "NVMe",
+			DiskDetails: []metrics.DiskDevice{
+				{Name: "PhysicalDrive0", Type: "NVMe", System: true, Total: 1_000_000_000_000},
+				{Name: "Z:", Model: "OpenList · NTFS", Type: "Cloud", Total: 10_000_000_000_000},
+				{Name: "Y:", Model: "Drive2", Type: "云盘", Total: 5_000_000_000_000},
+				{Name: "N:", Model: `\\nas\share`, Type: "Network", Total: 2_000_000_000_000},
+			},
+		},
+	}
+	pub := publicNodeView(adminView)
+	if pub.DiskType != "NVMe" || pub.Stats.DiskType != "NVMe" {
+		t.Fatalf("expected NVMe system disk type preserved, got view=%q stats=%q", pub.DiskType, pub.Stats.DiskType)
+	}
+	if len(pub.Stats.DiskDetails) != 4 {
+		t.Fatalf("expected 4 public disk entries, got %d", len(pub.Stats.DiskDetails))
+	}
+	if pub.Stats.DiskDetails[0].Type != "NVMe" ||
+		pub.Stats.DiskDetails[1].Type != "HDD" ||
+		pub.Stats.DiskDetails[2].Type != "HDD" ||
+		pub.Stats.DiskDetails[3].Type != "Network" {
+		t.Fatalf("unexpected public disk types: %+v", pub.Stats.DiskDetails)
+	}
+	// Ensure adminView was NOT mutated in place.
+	if adminView.Stats.DiskDetails[1].Type != "Cloud" {
+		t.Fatalf("expected adminView Cloud type untouched, got %q", adminView.Stats.DiskDetails[1].Type)
+	}
+
+	// Explicit Cloud node-level disk_type is also projected to HDD publicly.
+	cloudOnly := publicNodeView(NodeView{DiskType: "Cloud", Stats: metrics.NodeStats{DiskType: "云盘"}})
+	if cloudOnly.DiskType != "HDD" || cloudOnly.Stats.DiskType != "HDD" {
+		t.Fatalf("expected Cloud node DiskType projected to HDD publicly, got view=%q stats=%q", cloudOnly.DiskType, cloudOnly.Stats.DiskType)
+	}
+}
+
 
 

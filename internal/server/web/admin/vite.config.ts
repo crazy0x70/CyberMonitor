@@ -24,16 +24,17 @@ export default defineConfig({
                 return `page-${pageName}`;
               },
               test: /[\\/]src[\\/]pages[\\/]/,
+              includeDependenciesRecursively: false,
               priority: 30,
             },
             {
               name: 'vendor-icons',
-              test: /node_modules[\\/]lucide-react/,
+              test: /node_modules[\\/]@phosphor-icons[\\/]react/,
               priority: 25,
             },
             {
               name: 'vendor-ui',
-              test: /node_modules[\\/](?:@dnd-kit[\\/]|@base-ui[\\/]react|sonner)/,
+              test: /node_modules[\\/](?:@cloudflare[\\/]kumo|@base-ui[\\/]react|@dnd-kit[\\/])/,
               priority: 20,
             },
             {

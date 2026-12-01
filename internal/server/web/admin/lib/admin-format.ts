@@ -4,6 +4,45 @@ import type {
   NodeView,
 } from "@/lib/admin-types";
 
+// 站点未配置 site_icon 时回退到内置图标，与前台展示页的 DEFAULT_SITE_ICON 保持一致。
+// 注意：这里是 data URI，不能经过 normalizePublicIconURL（它只放行 http/https）。
+export const DEFAULT_SITE_ICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5dff'/%3E%3Cpath d='M18 40L28 24l8 10 10-14' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+
+export function normalizePublicIconURL(value: string | undefined | null) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.startsWith("//") || raw.includes("\\") || /[\u0000-\u001F\u007F]/.test(raw)) {
+    return "";
+  }
+  try {
+    const parsed = new URL(raw, window.location.href);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function copyTextToClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = value;
+  textarea.setAttribute("readonly", "true");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  textarea.remove();
+  if (!copied) {
+    throw new Error("copy failed");
+  }
+}
+
 export function formatVersionLabel(value?: string | null) {
   const normalized = String(value || "").trim();
 

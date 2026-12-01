@@ -24,7 +24,10 @@ const (
 	offlineMaxBytes = 256 << 20
 )
 
-const maxPointsPerSeries = 1000
+const (
+	maxPointsPerSeries = 1000
+	ctxCheckInterval   = 1024
+)
 
 func downsampleBucketMillis(mint, maxt int64) int64 {
 	windowMillis := maxt - mint
@@ -36,6 +39,22 @@ func downsampleBucketMillis(mint, maxt int64) int64 {
 		return 0
 	}
 	return ((bucketMillis + 999) / 1000) * 1000
+}
+
+// resourceDownsampleBucketMillis 计算资源历史查询的降采样桶宽：资源原始点本身按 30s 间隔
+// 落盘，8.33h 以内（含 1h）直接返回原始 30s 点不降采样（避免 4s 桶把 30s 点错位成 28s/32s），
+// 更长窗口（1d/7d/30d）向上对齐到 30s 的整数倍，使每个桶聚合等量样本且总点数 ≤ 1000。
+func resourceDownsampleBucketMillis(mint, maxt int64) int64 {
+	windowMillis := maxt - mint
+	if windowMillis <= 0 {
+		return 0
+	}
+	stepMillis := int64(resourceBucketInterval / time.Millisecond)
+	if windowMillis <= maxPointsPerSeries*stepMillis {
+		return 0
+	}
+	bucketMillis := (windowMillis + maxPointsPerSeries - 1) / maxPointsPerSeries
+	return ((bucketMillis + stepMillis - 1) / stepMillis) * stepMillis
 }
 
 type NetworkHistoryEntry struct {
@@ -92,7 +111,11 @@ func (m *metricSeries) observe(tsSeconds int64, value float64) {
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return
 	}
-	key := tsSeconds - tsSeconds%m.bucketSeconds
+	rem := tsSeconds % m.bucketSeconds
+	if rem < 0 {
+		rem += m.bucketSeconds
+	}
+	key := tsSeconds - rem
 	agg := m.buckets[key]
 	if agg == nil {
 		agg = &bucketAggregate{}

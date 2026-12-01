@@ -12,7 +12,6 @@ package server
 //   - 同一 tick 中同一规则的多节点事件合并为一条消息（dispatchRuleBatchNotice）。
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -136,6 +135,17 @@ func ensureOfflineAlertRule(settings *Settings) {
 			continue // 重复的 offline 规则丢弃，只保留第一条
 		}
 		found = true
+		if scope, err := normalizeAlertScope(rule.Scope); err == nil {
+			rule.Scope = scope
+		} else {
+			rule.Scope = AlertScope{
+				Mode:    alertScopeAll,
+				Nodes:   normalizeUniqueStrings(rule.Scope.Nodes, nil),
+				Groups:  normalizeUniqueStrings(rule.Scope.Groups, nil),
+				Exclude: normalizeUniqueStrings(rule.Scope.Exclude, nil),
+			}
+		}
+		rule.ChannelIDs = normalizeUniqueStrings(rule.ChannelIDs, nil)
 		kept = append(kept, enforceOfflineAlertRuleShape(rule, mirrorOfflineSec(settings)))
 	}
 	if !found {
@@ -296,6 +306,12 @@ func normalizeAlertRule(rule AlertRule, offlineSec int64) (AlertRule, error) {
 		return AlertRule{}, fmt.Errorf("未知的告警指标：%s", rule.Metric)
 	}
 	if rule.Metric == alertMetricOffline {
+		scope, err := normalizeAlertScope(rule.Scope)
+		if err != nil {
+			return AlertRule{}, err
+		}
+		rule.Scope = scope
+		rule.ChannelIDs = normalizeUniqueStrings(rule.ChannelIDs, nil)
 		return enforceOfflineAlertRuleShape(rule, offlineSec), nil
 	}
 	rule.Op = strings.TrimSpace(rule.Op)
@@ -304,6 +320,12 @@ func normalizeAlertRule(rule AlertRule, offlineSec int64) (AlertRule, error) {
 	}
 	if rule.Op != alertOpGT && rule.Op != alertOpLT {
 		return AlertRule{}, fmt.Errorf("告警比较符仅支持 > 或 <（%s）", rule.Op)
+	}
+	if math.IsNaN(rule.Threshold) || math.IsInf(rule.Threshold, 0) {
+		return AlertRule{}, errors.New("告警阈值无效")
+	}
+	if math.IsNaN(rule.Ratio) || math.IsInf(rule.Ratio, 0) {
+		return AlertRule{}, errors.New("告警越限占比无效")
 	}
 	if rule.Threshold < 0 {
 		rule.Threshold = 0
@@ -485,9 +507,17 @@ func alertGroupSelectionMatches(selection string, profile *NodeProfile) bool {
 	return false
 }
 
-// alertMetricValue 从节点统计中提取指标当前值。known=false 表示指标缺失
-// （无 GPU、memory.total == 0、探测目标不存在等），评估为 unknown。
+// alertMetricValue 从节点统计中提取指标当前值。known=false 表示指标缺失或非法
+// （无 GPU、memory.total == 0、探测目标不存在、NaN/Inf 等），评估为 unknown。
 func alertMetricValue(metric, probeName string, stats metrics.NodeStats) (float64, bool) {
+	value, ok := rawAlertMetricValue(metric, probeName, stats)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+func rawAlertMetricValue(metric, probeName string, stats metrics.NodeStats) (float64, bool) {
 	switch metric {
 	case alertMetricCPU:
 		return stats.CPU.UsagePercent, true
@@ -587,6 +617,10 @@ type ruleSample struct {
 
 // appendRuleSample 追加样本（连续相同 violated 合并到尾段）并按 duration_sec + 10s 修剪。
 func appendRuleSample(samples []ruleSample, at time.Time, violated bool, durationSec int64) []ruleSample {
+	if n := len(samples); n > 0 && at.Before(samples[n-1].endAt) {
+		// 时钟回拨：清空未来时间戳样本，避免 RLE 区间乱序导致窗口计算失真。
+		samples = samples[:0]
+	}
 	if n := len(samples); n > 0 && samples[n-1].violated == violated {
 		if at.After(samples[n-1].endAt) {
 			samples[n-1].endAt = at
@@ -974,26 +1008,33 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 		// 待恢复补发：OK 状态但上一轮恢复通知未送达全部渠道。恢复素材只读恢复瞬间
 		// 的快照（RecoveryValue/RecoveryDurationSec），不用补发时刻的当前值，也不
 		// 用 now-FiringSince 推算时长；旧 state.json 缺失快照时标记为未知。
-		if hasState && state.State == ruleStateOK && ruleNotifyRetryDue(state, now) {
-			event := RuleAlertEvent{
-				RuleID: rule.ID, NodeID: nodeID,
-				Display:       resolveAlertDisplay(profile, node.Stats, nodeID),
-				ViolatedRatio: cloneFloat64Ptr(state.ViolatedRatio), // 同一恢复事件的快照
-				Delivered:     cloneNotifyBoolMap(state.Delivered),
-				EventID:       state.EventID, // 同一恢复事件的补发
-				Retry:         true,
+		if hasState && state.State == ruleStateOK && !state.NextRetryAt.IsZero() {
+			if !rule.NotifyRecover {
+				delete(s.alertStates, key)
+				changed = true
+				hasState = false
+				state = RuleAlertState{}
+			} else if ruleNotifyRetryDue(state, now) {
+				event := RuleAlertEvent{
+					RuleID: rule.ID, NodeID: nodeID,
+					Display:       resolveRuleNodeDisplay(profile, node.Stats, nodeID),
+					ViolatedRatio: cloneFloat64Ptr(state.ViolatedRatio), // 同一恢复事件的快照
+					Delivered:     cloneNotifyBoolMap(state.Delivered),
+					EventID:       state.EventID, // 同一恢复事件的补发
+					Retry:         true,
+				}
+				if state.RecoveryValue != nil && state.RecoveryDurationSec != nil {
+					event.Value = *state.RecoveryValue
+					event.DurationSec = *state.RecoveryDurationSec
+				} else {
+					event.RecoverySnapshotMissing = true
+				}
+				recoveryEvents = append(recoveryEvents, event)
+				state.NextRetryAt = time.Time{}
+				s.alertStates[key] = state
+				changed = true
+				continue
 			}
-			if state.RecoveryValue != nil && state.RecoveryDurationSec != nil {
-				event.Value = *state.RecoveryValue
-				event.DurationSec = *state.RecoveryDurationSec
-			} else {
-				event.RecoverySnapshotMissing = true
-			}
-			recoveryEvents = append(recoveryEvents, event)
-			state.NextRetryAt = time.Time{}
-			s.alertStates[key] = state
-			changed = true
-			continue
 		}
 
 		value, known := alertMetricValue(rule.Metric, rule.ProbeName, node.Stats)
@@ -1025,7 +1066,7 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 		// 抖动时告警→恢复→告警刷屏；但 FIRING 的补发与 Repeat 仍照常推进（见下方）。
 		// 单次采样判定没有窗口，两个门槛都退化为「最新样本是否越限」，行为与滞回前
 		// 一致。
-		firing := window.exceeds(rule.Ratio)
+		firing := window.ready && window.exceeds(rule.Ratio)
 		recovered := window.ready && !window.exceeds(ruleRecoverMaxRatio(rule.Ratio))
 		// 本次窗口占比：新告警/恢复事件与状态快照共用；补发沿用快照而非重算。
 		// nil 表示没有可信占比：窗口未就绪，或单次采样判定（没有窗口）。
@@ -1043,10 +1084,15 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 		// 冒充当前值。已到恢复门槛（recovered）时不补发，交给下面的 FIRING→OK。
 		valueUnknown := offline || !known
 		if hasState && state.State == ruleStateFiring && !recovered {
+			if rule.Repeat != alertRepeatBackoff && !state.NextRepeatAt.IsZero() {
+				state.NextRepeatAt = time.Time{}
+				s.alertStates[key] = state
+				changed = true
+			}
 			if ruleNotifyRetryDue(state, now) {
 				alertEvents = append(alertEvents, RuleAlertEvent{
 					RuleID: rule.ID, NodeID: nodeID,
-					Display:       resolveAlertDisplay(profile, node.Stats, nodeID),
+					Display:       resolveRuleNodeDisplay(profile, node.Stats, nodeID),
 					Value:         value,
 					ValueUnknown:  valueUnknown,
 					ViolatedRatio: cloneFloat64Ptr(state.ViolatedRatio), // 同一事件的补发
@@ -1061,7 +1107,7 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 				state.NextRetryAt = time.Time{}
 				s.alertStates[key] = state
 				changed = true
-			} else if !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
+			} else if rule.Repeat == alertRepeatBackoff && !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
 				// Repeat 重发是一条新事件：生成新 EventID 并作废旧的在途回执。
 				// 窗口未就绪时没有本次占比，沿用 state 里触发那一刻的快照，不用
 				// 零值窗口算出一个无意义的百分比。
@@ -1072,7 +1118,7 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 				repeatID := newRuleEventID(now)
 				alertEvents = append(alertEvents, RuleAlertEvent{
 					RuleID: rule.ID, NodeID: nodeID,
-					Display:       resolveAlertDisplay(profile, node.Stats, nodeID),
+					Display:       resolveRuleNodeDisplay(profile, node.Stats, nodeID),
 					Value:         value,
 					ValueUnknown:  valueUnknown,
 					ViolatedRatio: repeatRatio,
@@ -1122,7 +1168,7 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 			eventID := newRuleEventID(now)
 			alertEvents = append(alertEvents, RuleAlertEvent{
 				RuleID: rule.ID, NodeID: nodeID,
-				Display:       resolveAlertDisplay(profile, node.Stats, nodeID),
+				Display:       resolveRuleNodeDisplay(profile, node.Stats, nodeID),
 				Value:         value,
 				ViolatedRatio: cloneFloat64Ptr(currentRatio),
 				DurationSec:   rule.DurationSec,
@@ -1141,7 +1187,8 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 			s.alertStates[key] = next
 			changed = true
 		case recovered && hasState && state.State == ruleStateFiring:
-			// FIRING→OK：按 NotifyRecover 发恢复。
+			// FIRING→OK：按 NotifyRecover 发恢复。若首次告警尝试全部失败（或无可用渠道）
+			// 且从未送达任何渠道，则跳过孤立恢复通知，与离线引擎语义保持一致。
 			duration := int64(now.Sub(state.FiringSince).Seconds())
 			if state.FiringSince.IsZero() {
 				duration = 0
@@ -1150,12 +1197,15 @@ func (s *Store) evaluateThresholdRuleLocked(rule AlertRule, nodeIDs []string, no
 			// 告警的渠道会被认为无需恢复通知。
 			event := RuleAlertEvent{
 				RuleID: rule.ID, NodeID: nodeID,
-				Display:       resolveAlertDisplay(profile, node.Stats, nodeID),
+				Display:       resolveRuleNodeDisplay(profile, node.Stats, nodeID),
 				Value:         value,
 				ViolatedRatio: cloneFloat64Ptr(currentRatio),
 				DurationSec:   duration,
 			}
-			if rule.NotifyRecover {
+			initialNeverDelivered := !state.FiringSince.IsZero() &&
+				state.LastNotifiedAt.Equal(state.FiringSince) &&
+				state.RetryCount > 0 && len(state.Delivered) == 0
+			if rule.NotifyRecover && !initialNeverDelivered {
 				// 恢复是另一条新事件：生成新 EventID 让告警阶段在途的回执作废。
 				newID := newRuleEventID(now)
 				event.EventID = newID
@@ -1197,10 +1247,14 @@ func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]Rule
 	leadDays := alertRuleLeadDays(rule)
 	for nodeID := range s.nodes {
 		profile := s.profiles[nodeID]
+		key := ruleStateKey(nodeID, rule.ID)
 		if profile == nil {
+			if _, has := s.alertStates[key]; has {
+				delete(s.alertStates, key)
+				changed = true
+			}
 			continue
 		}
-		key := ruleStateKey(nodeID, rule.ID)
 		// B-04：与阈值类规则一致，尊重节点总开关与规则范围。
 		if !isAlertEnabled(profile) || !ruleScopeMatches(rule.Scope, nodeID, profile) {
 			if _, has := s.alertStates[key]; has {
@@ -1234,10 +1288,13 @@ func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]Rule
 				}
 			}
 			if daysLeft > minSent {
-				// 到期时间被后移：重置提醒点。这是持久化字段的变更，当 tick 没命中
-				// 任何 lead day 时也要落盘，否则重置丢失，之后的提醒点会被旧值去重
-				// 而静默跳过。
+				// 到期时间被后移：重置提醒点与失败重试状态。这是持久化字段的变更，
+				// 当 tick 没命中任何 lead day 时也要落盘，否则重置丢失，之后的提醒点
+				// 会被旧值去重而静默跳过。
 				state.SentLeadDays = nil
+				state.NextRetryAt = time.Time{}
+				state.RetryCount = 0
+				state.Delivered = nil
 				s.alertStates[key] = state
 				changed = true
 			}
@@ -1253,7 +1310,7 @@ func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]Rule
 			}
 		}
 		expireDate := time.Unix(profile.ExpireAt, 0).Local().Format("2006-01-02")
-		display := resolveAlertDisplay(profile, node.Stats, nodeID)
+		display := resolveRuleNodeDisplay(profile, node.Stats, nodeID)
 		if hit > 0 {
 			// 新 lead day 是一条新提醒：生成新 EventID 并重置回执；同时将所有 >= hit 的阈值
 			// 一并记入 SentLeadDays，防止跳天场景重复触发更高天数的提醒。
@@ -1299,13 +1356,21 @@ func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]Rule
 			}
 			continue
 		}
-		if state.State == ruleStateFiring {
-			// 已不在提醒点：回到 OK（保留 SentLeadDays 供当日重复扫描去重）。
-			state.State = ruleStateOK
-			state.FiringSince = time.Time{}
-			// 回 OK 也是一次事件切换：更换 EventID 作废在途回执。
-			state.EventID = newRuleEventID(now)
-			s.alertStates[key] = state
+		if hasState && (state.State == ruleStateFiring || !state.NextRetryAt.IsZero() || state.RetryCount > 0 || len(state.Delivered) > 0) {
+			// 已不在提醒点：清掉失败重试调度（防止 ruleRetryDueLocked 每秒空转）；
+			// 若 SentLeadDays 也已清空（例如已续费），直接删除状态键。
+			if len(state.SentLeadDays) == 0 {
+				delete(s.alertStates, key)
+			} else {
+				state.State = ruleStateOK
+				state.FiringSince = time.Time{}
+				state.NextRetryAt = time.Time{}
+				state.RetryCount = 0
+				state.Delivered = nil
+				// 回 OK 也是一次事件切换：更换 EventID 作废在途回执。
+				state.EventID = newRuleEventID(now)
+				s.alertStates[key] = state
+			}
 			changed = true
 		}
 	}
@@ -1327,15 +1392,12 @@ func alertCalendarDaysUntil(now time.Time, expireAt int64) int {
 func (s *Store) collectTrafficQuotaEventsLocked(rule AlertRule, now time.Time) ([]RuleAlertEvent, bool) {
 	var events []RuleAlertEvent
 	changed := false
-	startPct := rule.Threshold
-	if startPct <= 0 {
-		startPct = defaultTrafficStartPct
-	}
+	startPct := effectiveTrafficStartPct(rule)
 	for nodeID := range s.nodes {
 		profile := s.profiles[nodeID]
 		key := ruleStateKey(nodeID, rule.ID)
 		if profile == nil || profile.TrafficLimitBytes == 0 || profile.TrafficCounter == nil {
-			if _, hasState := s.alertStates[key]; hasState && profile == nil {
+			if _, hasState := s.alertStates[key]; hasState {
 				delete(s.alertStates, key)
 				changed = true
 			}
@@ -1349,12 +1411,38 @@ func (s *Store) collectTrafficQuotaEventsLocked(rule AlertRule, now time.Time) (
 			}
 			continue
 		}
+		// 节点跨计费周期重置日离线/未上报时，定时扫描主动归零上月累计并重置台阶状态，
+		// 避免新周期继续残留上月 FIRING 状态或重试旧提醒。
+		if trafficCounterNeedsCycleReset(profile, now) {
+			cycleStart := trafficCycleStartFor(now, profile.TrafficResetDay)
+			profile.TrafficCounter.CycleStart = cycleStart.Unix()
+			profile.TrafficCounter.AccSent = 0
+			profile.TrafficCounter.AccRecv = 0
+			s.resetTrafficStepStatesLocked(nodeID)
+			changed = true
+		}
 		node := s.nodes[nodeID]
 		state, hasState := s.alertStates[key]
 		used := trafficUsedBytes(profile)
 		pct := float64(used) / float64(profile.TrafficLimitBytes) * 100
 		step := trafficQuotaStepFor(pct, startPct)
-		display := resolveAlertDisplay(profile, node.Stats, nodeID)
+		if step <= 0 {
+			if hasState {
+				// 使用率回到起报线以下（例如周期重置、调高配额或切换统计口径）：清空
+				// 状态、LastStepPct 与失败重试调度，防止 1s tick 空转及后续再达标被吞。
+				delete(s.alertStates, key)
+				changed = true
+			}
+			continue
+		}
+		if step < state.LastStepPct {
+			// 调高配额/口径变化导致当前仍超起报线但低于旧台阶：回落去重水位，
+			// 让后续再次攀升到更高台阶时仍能正常提醒。
+			state.LastStepPct = step
+			s.alertStates[key] = state
+			changed = true
+		}
+		display := resolveRuleNodeDisplay(profile, node.Stats, nodeID)
 		if step > state.LastStepPct {
 			// 新台阶是一条新提醒：生成新 EventID 并重置回执。
 			stepID := newRuleEventID(now)
@@ -1378,7 +1466,7 @@ func (s *Store) collectTrafficQuotaEventsLocked(rule AlertRule, now time.Time) (
 			changed = true
 			continue
 		}
-		if step > 0 && state.LastStepPct > 0 && ruleNotifyRetryDue(state, now) {
+		if state.LastStepPct > 0 && ruleNotifyRetryDue(state, now) {
 			// 有台阶未送达全部渠道：补发。
 			events = append(events, RuleAlertEvent{
 				RuleID: rule.ID, NodeID: nodeID, Display: display,
@@ -1392,18 +1480,19 @@ func (s *Store) collectTrafficQuotaEventsLocked(rule AlertRule, now time.Time) (
 			s.alertStates[key] = state
 			changed = true
 		}
-		if hasState && state.State == ruleStateFiring && step <= 0 {
-			// 使用率回到起报线以下：静默回到 OK（无恢复通知）。
-			state.State = ruleStateOK
-			state.FiringSince = time.Time{}
-			// 回 OK 也是一次事件切换：更换 EventID 作废在途回执。
-			state.EventID = newRuleEventID(now)
-			s.alertStates[key] = state
-			changed = true
-		}
 	}
 	sort.Slice(events, func(i, j int) bool { return events[i].NodeID < events[j].NodeID })
 	return events, changed
+}
+
+// trafficCounterNeedsCycleReset 判断已有周期起点的流量计数器是否已跨越新的计费重置日。
+// CycleStart <= 0 视为未初始化（兼容直接构造 TrafficCounter 的测试夹具），不在此清零。
+func trafficCounterNeedsCycleReset(profile *NodeProfile, now time.Time) bool {
+	if profile == nil || profile.TrafficCounter == nil || profile.TrafficCounter.CycleStart <= 0 {
+		return false
+	}
+	cycleStart := trafficCycleStartFor(now, profile.TrafficResetDay)
+	return cycleStart.Unix() > profile.TrafficCounter.CycleStart
 }
 
 // trafficQuotaStepFor 返回 pct 当前跨到的最高台阶（pct < start 时为 0，封顶 100）。
@@ -1467,10 +1556,85 @@ func (s *Store) clearNodeRuleStatesLocked(nodeID string) {
 	}
 }
 
-// clearRuleSamplesLocked 清空全部阈值类样本环（规则列表变更后调用：旧样本的
-// violated 语义基于旧阈值，继续使用会造成误判；环在后续 tick 内自然重建）。
+// clearRuleSamplesLocked 清空全部阈值类样本环，并立即清理因规则停用/删除/缩范围而
+// 失效的告警状态，避免设置保存后首页与规则列表残留幽灵告警计数或产生伪恢复通知。
 func (s *Store) clearRuleSamplesLocked() {
 	s.ruleSamples = make(map[string][]ruleSample)
+	s.pruneStaleAlertStatesLocked()
+}
+
+func (s *Store) pruneStaleAlertStatesLocked() {
+	enabledRules := make(map[string]AlertRule, len(s.settings.AlertRules))
+	for _, rule := range s.settings.AlertRules {
+		if !rule.Enabled {
+			continue
+		}
+		enabledRules[rule.ID] = rule
+	}
+	for key, state := range s.alertStates {
+		nodeID, ruleID, ok := parseRuleStateKey(key)
+		if !ok {
+			delete(s.alertStates, key)
+			continue
+		}
+		if _, nodeExists := s.nodes[nodeID]; !nodeExists {
+			delete(s.alertStates, key)
+			continue
+		}
+		rule, ruleEnabled := enabledRules[ruleID]
+		if !ruleEnabled || rule.Metric == alertMetricOffline {
+			delete(s.alertStates, key)
+			continue
+		}
+		profile := s.profiles[nodeID]
+		if !isAlertEnabled(profile) || !ruleScopeMatches(rule.Scope, nodeID, profile) {
+			delete(s.alertStates, key)
+			continue
+		}
+		if (len(state.SentLeadDays) > 0 && rule.Metric != alertMetricExpiry) ||
+			(state.LastStepPct > 0 && rule.Metric != alertMetricTrafficQuota) {
+			delete(s.alertStates, key)
+			continue
+		}
+		if rule.Repeat != alertRepeatBackoff && !state.NextRepeatAt.IsZero() {
+			state.NextRepeatAt = time.Time{}
+			s.alertStates[key] = state
+		}
+	}
+	offlineRule, offlineEnabled := enabledRules[offlineAlertRuleID]
+	if !offlineEnabled || s.settings.AlertOfflineSec <= 0 {
+		for nodeID := range s.alerted {
+			delete(s.alerted, nodeID)
+		}
+		return
+	}
+	for nodeID := range s.alerted {
+		if _, nodeExists := s.nodes[nodeID]; !nodeExists {
+			delete(s.alerted, nodeID)
+			continue
+		}
+		profile := s.profiles[nodeID]
+		if !isAlertEnabled(profile) || !ruleScopeMatches(offlineRule.Scope, nodeID, profile) {
+			delete(s.alerted, nodeID)
+		}
+	}
+}
+
+// resolveRuleNodeDisplay 返回告警文案使用的节点展示名（优先别名，再退回节点名/主机名/ID），
+// 对 nil profile 安全，避免缺少 profile 记录的节点触发空指针崩溃。
+func resolveRuleNodeDisplay(profile *NodeProfile, stats metrics.NodeStats, nodeID string) string {
+	if profile != nil {
+		if alias := strings.TrimSpace(profile.Alias); alias != "" {
+			return alias
+		}
+	}
+	if name := strings.TrimSpace(stats.NodeName); name != "" {
+		return name
+	}
+	if host := strings.TrimSpace(stats.Hostname); host != "" {
+		return host
+	}
+	return nodeID
 }
 
 // deleteRuleAlertStatesForNode 删除某节点的全部规则评估状态（pending deletes 快照用）。
@@ -1482,27 +1646,14 @@ func deleteRuleAlertStatesForNode(states map[string]RuleAlertState, nodeID strin
 	}
 }
 
-// resetTrafficStepStatesLocked 在流量周期重置时清零该节点全部 traffic_quota 规则的
-// 台阶去重状态（LastStepPct），并让 FIRING 静默回到 OK。
+// resetTrafficStepStatesLocked 在流量周期重置时清理该节点全部 traffic_quota 规则的
+// 台阶去重与 FIRING 状态，同时自动作废在途的旧周期投递回执。
 func (s *Store) resetTrafficStepStatesLocked(nodeID string) {
 	for _, rule := range s.settings.AlertRules {
 		if rule.Metric != alertMetricTrafficQuota {
 			continue
 		}
-		key := ruleStateKey(nodeID, rule.ID)
-		state, ok := s.alertStates[key]
-		if !ok {
-			continue
-		}
-		state.LastStepPct = 0
-		state.State = ruleStateOK
-		state.FiringSince = time.Time{}
-		state.NextRetryAt = time.Time{}
-		state.Delivered = nil
-		state.RetryCount = 0
-		// 周期重置也是一次事件切换：更换 EventID 作废在途回执。
-		state.EventID = newRuleEventID(time.Now())
-		s.alertStates[key] = state
+		delete(s.alertStates, ruleStateKey(nodeID, rule.ID))
 	}
 }
 
@@ -1598,30 +1749,19 @@ func trafficCycleStartFor(t time.Time, resetDay int) time.Time {
 // dispatchRuleBatchNotice 把一个批次按渠道投递（每个渠道只发它尚未送达的事件），
 // 返回渠道 ID → 是否全部成功。日志不输出 token / webhook 全文。
 func dispatchRuleBatchNotice(batch RuleNoticeBatch) map[string]bool {
-	results := make(map[string]bool, len(batch.Channels))
-	for _, channel := range batch.Channels {
-		owed := owedRuleAlertEvents(batch.Events, channel.ID)
-		if len(owed) == 0 {
-			results[channel.ID] = true
-			continue
-		}
-		notifier, err := newNotifier(channel)
-		var sendErr error
-		if err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
-			sendErr = notifier.Send(ctx, NotifyMessage{Text: buildRuleNoticeMessage(batch, owed)})
-			cancel()
-		} else {
-			sendErr = err
-		}
-		if sendErr != nil {
-			log.Printf("规则告警发送失败（规则 %s，渠道 %s）: %v", batch.Rule.ID, channel.ID, sendErr)
-			results[channel.ID] = false
-			continue
-		}
-		results[channel.ID] = true
-	}
-	return results
+	return dispatchNotifyChannels(
+		batch.Channels,
+		func(channelID string) (string, bool) {
+			owed := owedRuleAlertEvents(batch.Events, channelID)
+			if len(owed) == 0 {
+				return "", false
+			}
+			return buildRuleNoticeMessage(batch, owed), true
+		},
+		func(channelID string, err error) {
+			log.Printf("规则告警发送失败（规则 %s，渠道 %s）: %v", batch.Rule.ID, channelID, err)
+		},
+	)
 }
 
 // ruleDisplayName 返回日志里使用的规则名（空名/仅控制字符时回退 ID）：
@@ -1781,23 +1921,27 @@ func logRuleNoticeEvents(batches []RuleNoticeBatch) {
 func buildRuleNoticeMessage(batch RuleNoticeBatch, events []RuleAlertEvent) string {
 	siteTitle := normalizeSiteTitle(batch.SiteTitle)
 	rule := batch.Rule
+	ruleTitle := ruleDisplayName(rule)
+	displayOf := func(event RuleAlertEvent) string {
+		return formatAlertValue(event.Display, "未命名节点")
+	}
 	switch rule.Metric {
 	case alertMetricExpiry:
 		if len(events) == 1 {
 			return strings.Join([]string{
-				fmt.Sprintf("【%s】⏳ 到期提醒 · %s", siteTitle, events[0].Display),
+				fmt.Sprintf("【%s】⏳ 到期提醒 · %s", siteTitle, displayOf(events[0])),
 				fmt.Sprintf("剩余时间：%d 天（%s 到期）", events[0].Days, events[0].ExpireDate),
 			}, "\n")
 		}
 		lines := []string{fmt.Sprintf("【%s】⏳ 节点到期提醒（%d 台）", siteTitle, len(events))}
 		for _, event := range events {
-			lines = append(lines, fmt.Sprintf("• %s · 剩余 %d 天（%s 到期）", event.Display, event.Days, event.ExpireDate))
+			lines = append(lines, fmt.Sprintf("• %s · 剩余 %d 天（%s 到期）", displayOf(event), event.Days, event.ExpireDate))
 		}
 		return strings.Join(lines, "\n")
 	case alertMetricTrafficQuota:
 		if len(events) == 1 {
 			return strings.Join([]string{
-				fmt.Sprintf("【%s】📶 流量提醒 · %s", siteTitle, events[0].Display),
+				fmt.Sprintf("【%s】📶 流量提醒 · %s", siteTitle, displayOf(events[0])),
 				fmt.Sprintf("本月已用：%s（%s / %s）",
 					formatTrafficPercent(events[0].Value),
 					formatTrafficBytes(events[0].UsedBytes),
@@ -1808,7 +1952,7 @@ func buildRuleNoticeMessage(batch RuleNoticeBatch, events []RuleAlertEvent) stri
 		lines := []string{fmt.Sprintf("【%s】📶 节点流量提醒（%d 台）", siteTitle, len(events))}
 		for _, event := range events {
 			lines = append(lines, fmt.Sprintf("• %s · 本月已用 %s（%s / %s）",
-				event.Display,
+				displayOf(event),
 				formatTrafficPercent(event.Value),
 				formatTrafficBytes(event.UsedBytes),
 				formatTrafficBytes(event.QuotaBytes),
@@ -1835,14 +1979,14 @@ func buildRuleNoticeMessage(batch RuleNoticeBatch, events []RuleAlertEvent) stri
 		}
 		if len(events) == 1 {
 			return strings.Join([]string{
-				fmt.Sprintf("【%s】✅ 告警恢复 · %s", siteTitle, rule.Name),
-				fmt.Sprintf("节点：%s", events[0].Display),
+				fmt.Sprintf("【%s】✅ 告警恢复 · %s", siteTitle, ruleTitle),
+				fmt.Sprintf("节点：%s", displayOf(events[0])),
 				fmt.Sprintf("详情：%s", formatRecoverDetail(events[0])),
 			}, "\n")
 		}
-		lines := []string{fmt.Sprintf("【%s】✅ 告警恢复 · %s（%d 台）", siteTitle, rule.Name, len(events))}
+		lines := []string{fmt.Sprintf("【%s】✅ 告警恢复 · %s（%d 台）", siteTitle, ruleTitle, len(events))}
 		for _, event := range events {
-			lines = append(lines, fmt.Sprintf("• %s · %s", event.Display, formatRecoverDetail(event)))
+			lines = append(lines, fmt.Sprintf("• %s · %s", displayOf(event), formatRecoverDetail(event)))
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -1860,14 +2004,14 @@ func buildRuleNoticeMessage(batch RuleNoticeBatch, events []RuleAlertEvent) stri
 	}
 	if len(events) == 1 {
 		return strings.Join([]string{
-			fmt.Sprintf("【%s】⚠️ 告警触发 · %s", siteTitle, rule.Name),
-			fmt.Sprintf("节点：%s", events[0].Display),
+			fmt.Sprintf("【%s】⚠️ 告警触发 · %s", siteTitle, ruleTitle),
+			fmt.Sprintf("节点：%s", displayOf(events[0])),
 			fmt.Sprintf("详情：%s", formatAlertDetail(events[0])),
 		}, "\n")
 	}
-	lines := []string{fmt.Sprintf("【%s】⚠️ 告警触发 · %s（%d 台）", siteTitle, rule.Name, len(events))}
+	lines := []string{fmt.Sprintf("【%s】⚠️ 告警触发 · %s（%d 台）", siteTitle, ruleTitle, len(events))}
 	for _, event := range events {
-		lines = append(lines, fmt.Sprintf("• %s · %s", event.Display, formatAlertDetail(event)))
+		lines = append(lines, fmt.Sprintf("• %s · %s", displayOf(event), formatAlertDetail(event)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -2026,12 +2170,18 @@ func (s *Store) PreviewAlertRule(rule AlertRule, now time.Time) ([]AlertRulePrev
 		}
 		item := AlertRulePreviewItem{
 			NodeID: nodeID,
-			Name:   resolveAlertDisplay(profile, node.Stats, nodeID),
+			Name:   resolveRuleNodeDisplay(profile, node.Stats, nodeID),
 			State:  rulePreviewUnknown,
 		}
 		switch normalized.Metric {
 		case alertMetricOffline:
+			if node.LastSeen.IsZero() {
+				break
+			}
 			offlineFor := now.Sub(node.LastSeen).Seconds()
+			if offlineFor < 0 {
+				offlineFor = 0
+			}
 			item.Value = offlineFor
 			if offlineFor >= s.offlineAlertThreshold().Seconds() {
 				item.State = rulePreviewFail
@@ -2054,7 +2204,11 @@ func (s *Store) PreviewAlertRule(rule AlertRule, now time.Time) ([]AlertRulePrev
 			}
 		case alertMetricTrafficQuota:
 			if profile != nil && profile.TrafficLimitBytes > 0 && profile.TrafficCounter != nil {
-				pct := float64(trafficUsedBytes(profile)) / float64(profile.TrafficLimitBytes) * 100
+				used := trafficUsedBytes(profile)
+				if trafficCounterNeedsCycleReset(profile, now) {
+					used = 0
+				}
+				pct := float64(used) / float64(profile.TrafficLimitBytes) * 100
 				item.Value = pct
 				if pct >= effectiveTrafficStartPct(normalized) {
 					item.State = rulePreviewFail

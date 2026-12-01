@@ -1,4 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Badge,
+  Banner,
+  Button,
+  Checkbox,
+  Dialog,
+  DropdownMenu,
+  InlineCopyText,
+  Input,
+  InputGroup,
+  Meter,
+  Select,
+  Switch,
+  Tabs,
+} from "@cloudflare/kumo";
+import {
+  ArrowsClockwiseIcon,
+  CaretRightIcon,
+  CaretUpDownIcon,
+  CheckIcon,
+  CopyIcon,
+  InfoIcon,
+  MagnifyingGlassIcon,
+  PlusIcon,
+  RocketLaunchIcon,
+  TrashIcon,
+  TreeStructureIcon,
+  WarningIcon,
+  XIcon,
+} from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import {
@@ -11,49 +41,11 @@ import { AdminKVField } from "@/components/admin-kv-field";
 import { AdminMetricStrip } from "@/components/admin-metric-strip";
 import { AlertRuleDrawer } from "@/components/alert-rule-drawer";
 import {
-  ChevronRight,
-  ChevronsUpDown,
-  FolderTree,
-  Loader2,
-  Plus,
-  RefreshCw,
-  Rocket,
-  Search,
-  Trash2,
-  X,
-} from "lucide-react";
-import { Switch } from "@/components/ui/switch";
-import { toast } from "sonner";
-import {
   AdminGroupedCard,
   adminGroupedCardRowClass,
 } from "@/components/admin-section-panel";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { useAsyncAction, useDirtyNotification } from "@/lib/admin-hooks";
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
 import {
   DEFAULT_TCP_INTERVAL, MAX_TCP_INTERVAL, type AgentUpdateInfo,
@@ -66,6 +58,7 @@ import {
   TestCatalogItem,
   TestSelection, } from "@/lib/admin-types";
 import {
+  copyTextToClipboard,
   flattenGroupTree,
   formatBinaryBytes,
   formatNodeRenewal,
@@ -89,26 +82,10 @@ import {
   isLoopbackAgentHost,
 } from "@/lib/agent-install";
 import {
-  adminActionButtonClass,
   adminCodeBlockPanelClass,
-  adminCompactActionButtonClass,
-  adminDialogCancelClass,
-  adminDialogContentClass,
-  adminDangerOutlineButtonClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
+  adminDrawerSectionTitleClass,
   adminHelpTextClass,
-  adminInputClass,
-  adminOutlineButtonClass,
   adminPageShellClass,
-  adminPrimaryButtonClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
-  adminSegmentedItemActiveClass,
-  adminSegmentedItemClass,
-  adminSegmentedItemInactiveClass,
-  adminSegmentedTrackClass,
 } from "@/lib/admin-ui";
 import {
   DEFAULT_ALERT_RULE_RATIO,
@@ -120,7 +97,7 @@ import {
   ruleConditionText,
   type AlertRuleDraft,
 } from "@/lib/alert-rules";
-import { fetchSettings } from "@/lib/admin-api";
+import { AdminApiError, fetchSettings } from "@/lib/admin-api";
 
 const maxTestsPerNode = 128;
 
@@ -147,8 +124,6 @@ function normalizeRegionInput(value: string): string {
   const upper = key.toUpperCase();
   return /^[A-Z]{2}$/.test(upper) ? upper : "";
 }
-
-const outlineActionClass = `${adminOutlineButtonClass} h-9 px-4`;
 
 const agentInstallLinuxId = "server-management-agent-install-linux";
 
@@ -543,27 +518,6 @@ function buildPayload(
   return payload;
 }
 
-async function copyTextToClipboard(value: string) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(value);
-    return;
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = value;
-  textarea.setAttribute("readonly", "true");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.select();
-  const copied = document.execCommand("copy");
-  textarea.remove();
-  if (!copied) {
-    throw new Error("copy failed");
-  }
-}
-
 // A-09 第 5 条：状态徽标统一规格（高 20px、--r-full、前置 6px 圆点、无边框），
 // 在线 ok / 离线 danger。
 function renderStatusBadge(status: string) {
@@ -571,6 +525,27 @@ function renderStatusBadge(status: string) {
     return <span className={adminStatusBadgeClass("ok")}>在线</span>;
   }
   return <span className={adminStatusBadgeClass("danger")}>离线</span>;
+}
+
+function resolveAgentUpdateStateMeta(state?: string): {
+  label: string;
+  tone: "ok" | "warn" | "danger";
+  active: boolean;
+} | null {
+  switch (String(state || "").trim().toLowerCase()) {
+    case "pending":
+      return { label: "等待更新", tone: "warn", active: true };
+    case "updating":
+      return { label: "更新中", tone: "warn", active: true };
+    case "restarting":
+      return { label: "重启中", tone: "warn", active: true };
+    case "succeeded":
+      return { label: "已更新", tone: "ok", active: false };
+    case "failed":
+      return { label: "更新失败", tone: "danger", active: true };
+    default:
+      return null;
+  }
 }
 
 const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
@@ -581,8 +556,9 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
     render: (entry) => (
       <span className="flex min-w-0 items-center gap-2">
         <span
-          className="min-w-0 truncate text-sm font-medium text-[var(--label-1)]"
+          className="min-w-0 truncate text-sm font-medium text-kumo-default"
           title={entry.nodeName}
+          data-admin-i18n-skip=""
         >
           {entry.nodeName}
         </span>
@@ -603,7 +579,7 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
       return value ? (
         <span className="data-text block truncate text-sm" title={value}>{value}</span>
       ) : (
-        <span className="text-sm text-[var(--label-3)]">--</span>
+        <span className="text-sm text-kumo-subtle">--</span>
       );
     },
   },
@@ -617,16 +593,31 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
       return value ? (
         <span className="data-text block truncate text-sm" title={value}>{value}</span>
       ) : (
-        <span className="text-sm text-[var(--label-3)]">--</span>
+        <span className="text-sm text-kumo-subtle">--</span>
       );
     },
   },
   {
     key: "agent",
     label: "Agent",
-    width: "96px",
+    width: "148px",
     mono: true,
-    render: (entry) => formatVersionLabel(entry.node.stats.agent_version),
+    render: (entry) => {
+      const updateMeta = resolveAgentUpdateStateMeta(entry.node.agent_update_state);
+      return (
+        <span className="inline-flex items-center gap-1.5">
+          <span>{formatVersionLabel(entry.node.stats.agent_version)}</span>
+          {updateMeta?.active ? (
+            <span
+              className={adminStatusBadgeClass(updateMeta.tone)}
+              title={entry.node.agent_update_message?.trim() || undefined}
+            >
+              {updateMeta.label}
+            </span>
+          ) : null}
+        </span>
+      );
+    },
   },
   {
     key: "renew",
@@ -975,6 +966,8 @@ export default function ServerManagement({
   const [refreshing, setRefreshing] = useState(false);
   const [updateAllDialogOpen, setUpdateAllDialogOpen] = useState(false);
   const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
+  const [batchUpdateProgress, setBatchUpdateProgress] = useState<{ done: number; total: number } | null>(null);
+  const [copiedCommand, setCopiedCommand] = useState(false);
   const [refreshingAgentUpdate, setRefreshingAgentUpdate] = useState(false);
   const [agentUpdateInfo, setAgentUpdateInfo] = useState<AgentUpdateInfo | null>(null);
   const [updatingAgent, setUpdatingAgent] = useState(false);
@@ -993,6 +986,7 @@ export default function ServerManagement({
   const agentUpdateRequestSeqRef = useRef(0);
   const lastOpenedNodeCardRef = useRef("");
   const restoreFocusTimerRef = useRef<number | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
   const nodeDrawerBodyRef = useRef<HTMLDivElement>(null);
   const nodeRuleDrawerReturnRef = useRef<{ scrollTop: number; trigger: HTMLElement | null }>({
     scrollTop: 0,
@@ -1219,6 +1213,9 @@ export default function ServerManagement({
       if (restoreFocusTimerRef.current !== null) {
         window.clearTimeout(restoreFocusTimerRef.current);
       }
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
     },
     [],
   );
@@ -1269,7 +1266,7 @@ export default function ServerManagement({
       }
       formSourceSignatureRef.current = nextSourceSignature;
       setSourceConflict(true);
-      toast.warning("服务端节点配置已更新，当前未保存修改已保留。请取消后重新打开再保存。");
+      toast.warning("服务端节点配置已更新，当前未保存修改已保留。可点击顶部「放弃修改并重新加载」恢复编辑。");
       return;
     }
     setForm(nextForm);
@@ -1279,6 +1276,26 @@ export default function ServerManagement({
     formBaselineSignatureRef.current = nextDraftSignature;
     formSourceSignatureRef.current = nextSourceSignature;
   }, [currentFormSignature, deleting, editingNode, editingNodeId, isEditingDraftDirty, nodeRulesDirty, saving, settings?.alert_rules, testCatalog, testCatalogSignature]);
+
+  const reloadLatestNodeDraft = () => {
+    if (!editingNode || editorBusy) {
+      return;
+    }
+    const nextForm = buildFormState(editingNode, testCatalog);
+    const nextDraftSignature = formDraftSignature(nextForm);
+    const alertRules = settings?.alert_rules ?? [];
+    setForm(nextForm);
+    setNodeRules(alertRules.map(makeRuleDraft));
+    setNodeRulesBaseline(alertRules);
+    setNodeRuleForm(null);
+    setSourceConflict(false);
+    formBaselineSignatureRef.current = nextDraftSignature;
+    formSourceSignatureRef.current = formSourceSignature(
+      nextForm,
+      testCatalogSignature,
+      JSON.stringify(alertRules),
+    );
+  };
 
   const patchForm = (updater: (current: FormState) => FormState) => {
     if (editorInputDisabled) {
@@ -1434,12 +1451,15 @@ export default function ServerManagement({
       return;
     }
     setUpdatingAllAgents(true);
+    setBatchUpdateProgress({ done: 0, total: targets.length });
     let dispatched = 0;
     let upToDate = 0;
     let failed = 0;
+    let abortedUnauthorized = false;
     const failureReasons = new Map<string, number>();
     try {
-      for (const node of targets) {
+      for (let index = 0; index < targets.length; index += 1) {
+        const node = targets[index];
         try {
           const result = await onTriggerAgentUpdate(resolveNodeId(node));
           if (result.status === "up_to_date") {
@@ -1448,13 +1468,22 @@ export default function ServerManagement({
             dispatched += 1;
           }
         } catch (error) {
+          if (error instanceof AdminApiError && error.status === 401) {
+            abortedUnauthorized = true;
+            break;
+          }
           failed += 1;
           const reason = getErrorMessage(error, "下发失败");
           failureReasons.set(reason, (failureReasons.get(reason) || 0) + 1);
         }
+        setBatchUpdateProgress({ done: index + 1, total: targets.length });
       }
     } finally {
       setUpdatingAllAgents(false);
+      setBatchUpdateProgress(null);
+    }
+    if (abortedUnauthorized) {
+      return;
     }
     const summary = [
       dispatched ? `已下发 ${dispatched}` : "",
@@ -1568,6 +1597,10 @@ export default function ServerManagement({
       setSaving(true);
       try {
         if (rulesDirty) {
+          if (!onSaveSettings) {
+            toast.error("保存告警规则失败");
+            return;
+          }
           const baseline = nodeRulesBaseline ?? [];
           const latest = await runAction({
             action: () => fetchSettings(),
@@ -1587,7 +1620,7 @@ export default function ServerManagement({
           const saved = await runAction({
             // 经 App 的 updateSettings 通道保存并刷新 settings，避免「告警策略」页
             // 草稿从过期视图初始化后覆盖本次修改。
-            action: () => onSaveSettings!({ alert_rules: merged }),
+            action: () => onSaveSettings({ alert_rules: merged }),
             fallbackError: "保存告警规则失败",
           });
           if (!saved) {
@@ -1603,17 +1636,12 @@ export default function ServerManagement({
             JSON.stringify(committedRules),
           );
         }
-        let profileSaved = false;
-        await runAction({
-          action: async () => {
-            await onSaveNode(resolveNodeId(editingNode), profilePayload!);
-            profileSaved = true;
-          },
-          fallbackError: "保存节点配置失败",
-        });
-        if (!profileSaved) {
-          if (rulesDirty) {
-            toast.error("告警规则已保存，节点设置保存失败");
+        try {
+          await onSaveNode(resolveNodeId(editingNode), profilePayload!);
+        } catch (error) {
+          if (!(error instanceof AdminApiError && error.status === 401)) {
+            const reason = getErrorMessage(error, "保存节点配置失败");
+            toast.error(rulesDirty ? `告警规则已保存，节点设置保存失败：${reason}` : reason);
           }
           return;
         }
@@ -1753,6 +1781,16 @@ export default function ServerManagement({
       fallbackError: "复制失败，请手动选择命令后复制",
       fixedErrorText: true,
       successToast: "命令已复制",
+      onSuccess: () => {
+        setCopiedCommand(true);
+        if (copyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(copyFeedbackTimerRef.current);
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+          copyFeedbackTimerRef.current = null;
+          setCopiedCommand(false);
+        }, 1800);
+      },
     });
   };
 
@@ -1837,44 +1875,42 @@ export default function ServerManagement({
         actionsClassName="grid grid-cols-2 gap-2 sm:flex sm:items-center"
         actions={
           <>
-            {/* A-19 第 1 条：搜索框用 A-06 内凹样式（adminInputClass）、前置放大镜图标；
-                A-13 第 2 条：桌面宽 min(360px, 40vw)，提示文字缩短避免截断；
-                ⌘K 键盘提示按 0.1.2 不做（无快捷键逻辑）。 */}
-            <div className="relative col-span-2 w-full sm:w-[min(360px,40vw)]">
-              <Search
-                aria-hidden="true"
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--label-3)]"
-              />
-              <Input
+            <InputGroup className="col-span-2 w-full sm:w-[min(360px,40vw)]">
+              <InputGroup.Addon align="start">
+                <MagnifyingGlassIcon
+                  aria-hidden="true"
+                  className="size-4 text-kumo-subtle"
+                />
+              </InputGroup.Addon>
+              <InputGroup.Input
                 aria-label="搜索节点"
                 type="search"
-                className={`${adminInputClass} pl-9`}
                 name="node-search"
                 autoComplete="off"
                 placeholder="搜索名称、ID、主机名、IP"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
-            </div>
+            </InputGroup>
             <Button
-              variant="outline"
-              className={outlineActionClass}
+              type="button"
+              variant="secondary"
+              icon={ArrowsClockwiseIcon}
+              loading={refreshing || loading}
+              className="w-full justify-center sm:w-max"
               onClick={handleRefresh}
               disabled={refreshing || loading || editorBusy || isEditingDraftDirty}
             >
-              {refreshing || loading ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <RefreshCw className="mr-2 h-4 w-4" />
-              )}
               刷新节点
             </Button>
             {/* 全部更新：可下发节点为 0 时不弹确认框（否则用户要对明知不可下发的
                 节点点一次确认，再收一串 400），只出 info 提示并附原因分组。 */}
             <Button
               type="button"
-              variant="outline"
-              className={outlineActionClass}
+              variant="secondary"
+              icon={RocketLaunchIcon}
+              loading={updatingAllAgents}
+              className="w-full justify-center sm:w-max"
               disabled={updatingAllAgents || loading || nodes.length === 0}
               onClick={() => {
                 if (agentUpdateDispatch.targets.length === 0) {
@@ -1884,14 +1920,12 @@ export default function ServerManagement({
                 setUpdateAllDialogOpen(true);
               }}
             >
-              {updatingAllAgents ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <Rocket className="mr-2 h-4 w-4" />
-              )}
-              全部更新
+              {batchUpdateProgress
+                ? `更新中 ${batchUpdateProgress.done}/${batchUpdateProgress.total}`
+                : "全部更新"}
             </Button>
-            <AlertDialog
+            <Dialog.Root
+              role="alertdialog"
               open={updateAllDialogOpen}
               onOpenChange={(open) => {
                 if (updatingAllAgents && !open) {
@@ -1900,74 +1934,91 @@ export default function ServerManagement({
                 setUpdateAllDialogOpen(open);
               }}
             >
-              <AlertDialogContent className={adminDialogContentClass}>
-                <AlertDialogHeader className={adminDialogHeaderClass}>
-                  <AlertDialogTitle>
-                    {`确认对 ${agentUpdateDispatch.targets.length} 台节点下发 Agent 更新？`}
-                  </AlertDialogTitle>
-                  {agentUpdateDispatch.blockedCount > 0 ? (
-                    <p className="text-[13px] leading-relaxed text-[var(--label-2)]">
-                      <span className="block">
-                        {`另有 ${agentUpdateDispatch.blockedCount} 台无法远程更新`}
-                      </span>
-                      <span className="block">{agentUpdateDispatch.blockedSummary}</span>
-                    </p>
-                  ) : null}
-                </AlertDialogHeader>
-                <AlertDialogFooter className={adminDialogFooterClass}>
-                  <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                  <AlertDialogAction
-                    className={adminPrimaryButtonClass}
+              <Dialog className="z-[60] p-6">
+                <Dialog.Title className="text-base font-semibold text-kumo-default">
+                  {`确认对 ${agentUpdateDispatch.targets.length} 台节点下发 Agent 更新？`}
+                </Dialog.Title>
+                {agentUpdateDispatch.blockedCount > 0 ? (
+                  <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
+                    <span className="block">
+                      {`另有 ${agentUpdateDispatch.blockedCount} 台无法远程更新`}
+                    </span>
+                    <span className="block">{agentUpdateDispatch.blockedSummary}</span>
+                  </Dialog.Description>
+                ) : null}
+                <div className="mt-6 flex items-center justify-end gap-2">
+                  <Dialog.Close
+                    render={(props) => (
+                      <Button variant="secondary" disabled={updatingAllAgents} {...props}>
+                        取消
+                      </Button>
+                    )}
+                  />
+                  <Button
+                    type="button"
+                    variant="primary"
+                    loading={updatingAllAgents}
                     disabled={updatingAllAgents}
-                    onClick={handleTriggerAllAgentUpdates}
+                    onClick={() => {
+                      setUpdateAllDialogOpen(false);
+                      void handleTriggerAllAgentUpdates();
+                    }}
                   >
-                    {updatingAllAgents ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                     确认下发
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+                  </Button>
+                </div>
+              </Dialog>
+            </Dialog.Root>
           </>
         }
       />
 
       <AdminMetricStrip ariaLabel="节点统计" items={metricItems} />
 
-      {/* 快速接入在节点列表之上：始终直接展示安装命令，点击命令块即可复制。 */}
+      {/* 快速接入在节点列表之上：始终直接展示安装命令，支持复制按钮与点击命令块复制。 */}
       <AdminPanel
         title="Agent 快速接入"
         actions={
           installReady ? (
-            <div role="group" aria-label="安装平台" className={cn(adminSegmentedTrackClass, "w-fit")}>
+            <div className="flex flex-wrap items-center gap-2">
+              <div role="group" aria-label="安装平台">
+                <Tabs
+                  variant="segmented"
+                  size="base"
+                  value={installPlatform}
+                  onValueChange={(value) => {
+                    if (value === "unix" || value === "windows") {
+                      setInstallPlatform(value);
+                    }
+                  }}
+                  tabs={[
+                    {
+                      value: "unix",
+                      label: "Linux/macOS",
+                      className: "min-w-[108px] justify-center text-xs",
+                    },
+                    {
+                      value: "windows",
+                      label: "Windows",
+                      className: "min-w-[108px] justify-center text-xs",
+                    },
+                  ]}
+                />
+              </div>
               <Button
                 type="button"
-                variant={null}
-                aria-pressed={installPlatform === "unix"}
-                className={cn(
-                  adminSegmentedItemClass,
-                  "min-w-[112px] flex-none",
-                  installPlatform === "unix"
-                    ? adminSegmentedItemActiveClass
-                    : adminSegmentedItemInactiveClass,
-                )}
-                onClick={() => setInstallPlatform("unix")}
+                variant="secondary"
+                size="base"
+                icon={
+                  copiedCommand ? (
+                    <CheckIcon className="size-4 text-kumo-success" aria-hidden="true" />
+                  ) : (
+                    <CopyIcon className="size-4" aria-hidden="true" />
+                  )
+                }
+                onClick={() => copyInstallCommand(activeInstallCommand)}
               >
-                Linux/macOS
-              </Button>
-              <Button
-                type="button"
-                variant={null}
-                aria-pressed={installPlatform === "windows"}
-                className={cn(
-                  adminSegmentedItemClass,
-                  "min-w-[112px] flex-none",
-                  installPlatform === "windows"
-                    ? adminSegmentedItemActiveClass
-                    : adminSegmentedItemInactiveClass,
-                )}
-                onClick={() => setInstallPlatform("windows")}
-              >
-                Windows
+                {copiedCommand ? "已复制" : "复制命令"}
               </Button>
             </div>
           ) : null
@@ -1977,27 +2028,66 @@ export default function ServerManagement({
           <div className="space-y-3">
             {usingSuggestedEndpoint ? (
               // 推断值只用于展示与生成命令：说清实际用了哪个地址，并给出改写入口。
-              <p className="text-[13px] leading-relaxed text-[var(--label-2)]">
+              <p className="text-[13px] leading-relaxed text-kumo-subtle">
                 {"已使用当前访问地址 "}
-                <span className="data-text">{agentEndpoint}</span>
+                <span className="data-text text-kumo-default" data-admin-i18n-skip="">
+                  {agentEndpoint}
+                </span>
                 {"；如果 Agent 无法访问该地址，请在"}
                 <button
                   type="button"
                   onClick={() => onNavigate("settings", "agent")}
-                  className="inline rounded-[var(--r-sm)] font-medium text-[var(--accent-text)] underline decoration-[color-mix(in_srgb,var(--accent-text)_45%,transparent)] underline-offset-2 transition-colors duration-150 hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--primary)]"
+                  className="inline cursor-pointer rounded-sm font-medium text-kumo-link underline decoration-kumo-link/45 underline-offset-2 transition-colors duration-150 hover:text-kumo-info focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
                 >
                   接入配置
                 </button>
                 {"中填写。"}
-                {/* 回环地址单独一行：英文模式下与上一句之间需要断句，不靠拼接空格。 */}
-                {isLoopbackAgentHost(agentEndpoint) ? (
-                  <span className="block">该地址仅本机可访问，其他机器无法通过它接入。</span>
-                ) : null}
               </p>
+            ) : null}
+            {isLoopbackAgentHost(agentEndpoint) ? (
+              <Banner
+                variant="alert"
+                role="status"
+                icon={<WarningIcon weight="fill" className="mt-0.5 size-4" aria-hidden="true" />}
+                className="text-[13px] leading-relaxed"
+              >
+                <p>
+                  <span>当前对接地址指向本机回环地址，其他机器无法通过它接入；请前往</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("settings", "agent")}
+                    className="mx-1 inline cursor-pointer rounded-sm font-semibold underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
+                  >
+                    接入配置
+                  </button>
+                  <span>设置公网或内网可达地址。</span>
+                </p>
+              </Banner>
+            ) : null}
+            {!agentToken ? (
+              <Banner
+                variant="alert"
+                role="status"
+                icon={<WarningIcon weight="fill" className="mt-0.5 size-4" aria-hidden="true" />}
+                className="text-[13px] leading-relaxed"
+              >
+                <p>
+                  <span>尚未配置 Agent Token，下方命令中的 Token 为占位符；请先在</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("settings", "agent")}
+                    className="mx-1 inline cursor-pointer rounded-sm font-semibold underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
+                  >
+                    接入配置
+                  </button>
+                  <span>中设置后直接复制使用。</span>
+                </p>
+              </Banner>
             ) : null}
             <code
               id={installPlatform === "windows" ? agentInstallWindowsId : agentInstallLinuxId}
-              className={`${adminCodeBlockPanelClass} block w-full cursor-pointer select-text whitespace-pre-wrap break-all transition-colors duration-150 hover:border-[var(--separator-opaque)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--primary)]`}
+              data-admin-i18n-skip=""
+              className={`${adminCodeBlockPanelClass} block w-full cursor-pointer select-text whitespace-pre-wrap break-all transition-colors duration-150 hover:border-kumo-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand`}
               tabIndex={0}
               role="button"
               aria-label="点击复制完整接入命令，也可拖选部分文本手动复制"
@@ -2020,31 +2110,27 @@ export default function ServerManagement({
             </code>
           </div>
         ) : (
-          // A-19 第 2 条：原虚线提示框改为 A-14 信息横幅的 --accent-tint 版式
-          // （无边框、--r-md、内边距 12px 16px、左 20px 图标圆）。
           // 0.1.2：分段文案各自独立文本节点，i18n 逐节点精确匹配；带「接入配置」跳转入口。
-          <div className="flex items-start gap-4 rounded-[var(--r-md)] bg-[var(--accent-tint)] px-4 py-3">
-            <span
-              aria-hidden="true"
-              className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-xs font-semibold leading-none text-white"
-            >
-              i
-            </span>
-            <p className="text-[13px] leading-relaxed">
-              <span className="font-semibold text-[var(--label-1)]">尚未配置 Agent 对接地址：</span>
-              <span className="text-[var(--label-2)]">
+          <Banner
+            variant="default"
+            icon={<InfoIcon weight="fill" className="mt-0.5 size-4" aria-hidden="true" />}
+            className="text-[13px] leading-relaxed"
+          >
+            <p>
+              <span className="font-semibold text-kumo-default">尚未配置 Agent 对接地址：</span>
+              <span className="text-kumo-subtle">
                 {"请在"}
                 <button
                   type="button"
                   onClick={() => onNavigate("settings", "agent")}
-                  className="inline rounded-[var(--r-sm)] font-medium text-[var(--accent-text)] underline decoration-[color-mix(in_srgb,var(--accent-text)_45%,transparent)] underline-offset-2 transition-colors duration-150 hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--primary)]"
+                  className="inline cursor-pointer rounded-sm font-medium text-kumo-link underline decoration-kumo-link/45 underline-offset-2 transition-colors duration-150 hover:text-kumo-info focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
                 >
                   接入配置
                 </button>
                 {"中填写。"}
               </span>
             </p>
-          </div>
+          </Banner>
         )}
       </AdminPanel>
 
@@ -2072,16 +2158,25 @@ export default function ServerManagement({
             closeEditor();
           }
         }}
-        title={editingNode ? resolveNodeName(editingNode) : "节点配置编辑"}
+        title={
+          editingNode ? (
+            <span data-admin-i18n-skip="">{resolveNodeName(editingNode)}</span>
+          ) : (
+            "节点配置编辑"
+          )
+        }
         description={
           editingNode ? (
-            <span className="data-text break-all">{resolveNodeIdentitySummary(editingNode)}</span>
+            <span className="data-text break-all" data-admin-i18n-skip="">
+              {resolveNodeIdentitySummary(editingNode)}
+            </span>
           ) : undefined
         }
         footer={
           editingNode && form ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <AlertDialog
+              <Dialog.Root
+                role="alertdialog"
                 open={deleteDialogOpen}
                 onOpenChange={(open) => {
                   if (deleting && !open) {
@@ -2090,49 +2185,52 @@ export default function ServerManagement({
                   setDeleteDialogOpen(open);
                 }}
               >
-                <AlertDialogTrigger
-                  render={(
+                <Dialog.Trigger
+                  render={(props) => (
                     <Button
+                      {...props}
                       type="button"
-                      variant="destructive"
-                      className={cn(adminDangerOutlineButtonClass, "h-9 min-w-[92px] px-4")}
+                      variant="secondary-destructive"
+                      icon={TrashIcon}
+                      loading={deleting}
+                      className="min-w-[92px] justify-center"
                       disabled={editorInputDisabled}
                     >
-                      {deleting ? (
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      ) : (
-                        <Trash2 className="mr-2 h-4 w-4" />
-                      )}
                       删除节点
                     </Button>
                   )}
                 />
-                <AlertDialogContent className={adminDialogContentClass} variant="danger">
-                  <AlertDialogHeader className={adminDialogHeaderClass}>
-                    <AlertDialogTitle>
-                      {editingNode
-                        ? `确认删除节点“${resolveNodeName(editingNode)}”？`
-                        : "确认删除节点？"}
-                    </AlertDialogTitle>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter className={adminDialogFooterClass}>
-                    <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                    <AlertDialogAction
-                      className={adminDialogDangerActionClass}
+                <Dialog className="z-[60] p-6">
+                  <Dialog.Title className="text-base font-semibold text-kumo-default">
+                    {editingNode
+                      ? `确认删除节点“${resolveNodeName(editingNode)}”？`
+                      : "确认删除节点？"}
+                  </Dialog.Title>
+                  <div className="mt-6 flex items-center justify-end gap-2">
+                    <Dialog.Close
+                      render={(props) => (
+                        <Button variant="secondary" disabled={deleting} {...props}>
+                          取消
+                        </Button>
+                      )}
+                    />
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      loading={deleting}
                       disabled={deleting || saving || refreshingAgentUpdate || updatingAgent}
                       onClick={handleDelete}
                     >
-                      {deleting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                       确认删除
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+                    </Button>
+                  </div>
+                </Dialog>
+              </Dialog.Root>
               <div className="ml-auto flex gap-2">
                 <Button
                   type="button"
-                  variant="outline"
-                  className={cn(adminOutlineButtonClass, "h-9 min-w-[84px] px-4")}
+                  variant="secondary"
+                  className="min-w-[84px] justify-center"
                   onClick={() => closeEditor(isEditingDraftDirty)}
                   disabled={editorBusy}
                 >
@@ -2140,11 +2238,12 @@ export default function ServerManagement({
                 </Button>
                 <Button
                   type="button"
-                  className={cn(adminPrimaryButtonClass, "h-9 min-w-[100px] px-4")}
+                  variant="primary"
+                  loading={saving}
+                  className="min-w-[100px] justify-center"
                   onClick={handleSave}
                   disabled={!isEditingDraftDirty || editorInputDisabled}
                 >
-                  {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                   保存配置
                 </Button>
               </div>
@@ -2154,6 +2253,30 @@ export default function ServerManagement({
       >
         {editingNode && form ? (
           <>
+            {sourceConflict ? (
+              <Banner
+                variant="alert"
+                role="alert"
+                icon={<WarningIcon weight="fill" className="mt-0.5 size-4" aria-hidden="true" />}
+                className="mb-4 text-[13px] leading-relaxed"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                  <p>
+                    服务端节点配置已在别处更新，为避免覆盖最新配置已暂锁保存。请重新加载最新配置后再编辑。
+                  </p>
+                  <div>
+                    <Banner.Action
+                      type="button"
+                      variant="secondary"
+                      disabled={editorBusy}
+                      onClick={reloadLatestNodeDraft}
+                    >
+                      放弃修改并重新加载
+                    </Banner.Action>
+                  </div>
+                </div>
+              </Banner>
+            ) : null}
             {(() => {
               const isNodeOnline = editingNode.status === "online";
               const lastSeen = formatLastSeenRelative(editingNode.last_seen);
@@ -2185,7 +2308,7 @@ export default function ServerManagement({
                 <div className="mb-4">
                   <AdminGroupedCard>
                     <div className={cn(adminGroupedCardRowClass, "min-h-0 py-3")}>
-                      <h3 className="text-sm font-semibold text-[var(--label-1)]">
+                      <h3 className={adminDrawerSectionTitleClass}>
                         运行与硬件概览
                       </h3>
                     </div>
@@ -2195,11 +2318,11 @@ export default function ServerManagement({
                         "flex min-h-0 flex-wrap items-center justify-between gap-2 py-2.5",
                       )}
                     >
-                      <span className="text-[13px] font-medium text-[var(--label-2)]">运行状态</span>
+                      <span className="text-[13px] font-medium text-kumo-subtle">运行状态</span>
                       <span className="flex flex-wrap items-center justify-end gap-2">
                         {renderStatusBadge(editingNode.status)}
                         <span
-                          className="text-xs text-[var(--label-3)]"
+                          className="text-xs text-kumo-subtle"
                           title={lastSeen.full || undefined}
                         >
                           {lastSeen.label}
@@ -2212,9 +2335,9 @@ export default function ServerManagement({
                         "flex min-h-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5",
                       )}
                     >
-                      <span className="text-[13px] font-medium text-[var(--label-2)]">系统与环境</span>
+                      <span className="text-[13px] font-medium text-kumo-subtle">系统与环境</span>
                       <span
-                        className="text-right text-[13px] text-[var(--label-1)]"
+                        className="text-right text-[13px] text-kumo-default"
                         data-admin-i18n-skip={osParts.length > 0 ? true : undefined}
                       >
                         {osParts.length > 0 ? osParts.join(" · ") : "--"}
@@ -2226,14 +2349,14 @@ export default function ServerManagement({
                         "flex min-h-0 flex-wrap items-start justify-between gap-x-4 gap-y-1 py-2.5",
                       )}
                     >
-                      <span className="shrink-0 text-[13px] font-medium text-[var(--label-2)]">处理器</span>
-                      <span className="min-w-0 text-right text-[13px] text-[var(--label-1)]">
+                      <span className="shrink-0 text-[13px] font-medium text-kumo-subtle">处理器</span>
+                      <span className="min-w-0 text-right text-[13px] text-kumo-default">
                         {cpuModel ? (
                           <span className="block truncate" data-admin-i18n-skip="" title={cpuModel}>
                             {cpuModel}
                           </span>
                         ) : null}
-                        <span className="data-text text-xs text-[var(--label-2)]">
+                        <span className="data-text text-xs text-kumo-subtle">
                           {[
                             cpuCores > 0 ? `${cpuCores}C` : "",
                             cpuUsage !== null ? `${cpuUsage.toFixed(1)}%` : "",
@@ -2249,8 +2372,8 @@ export default function ServerManagement({
                         "flex min-h-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5",
                       )}
                     >
-                      <span className="text-[13px] font-medium text-[var(--label-2)]">内存</span>
-                      <span className="data-text text-right text-[13px] text-[var(--label-1)]">
+                      <span className="text-[13px] font-medium text-kumo-subtle">内存</span>
+                      <span className="data-text text-right text-[13px] text-kumo-default">
                         {memTotal > 0
                           ? `${formatBinaryBytes(memUsed)} / ${formatBinaryBytes(memTotal)}${
                               memPercent !== null ? ` (${memPercent.toFixed(1)}%)` : ""
@@ -2265,9 +2388,9 @@ export default function ServerManagement({
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13px] font-medium text-[var(--label-2)]">磁盘</span>
+                        <span className="text-[13px] font-medium text-kumo-subtle">磁盘</span>
                         {diskDetails.length === 0 ? (
-                          <span className="data-text text-[13px] text-[var(--label-1)]">
+                          <span className="data-text text-[13px] text-kumo-default">
                             {fallbackDiskTotals.total > 0
                               ? `${formatBinaryBytes(fallbackDiskTotals.used)} / ${formatBinaryBytes(fallbackDiskTotals.total)}`
                               : "--"}
@@ -2311,7 +2434,7 @@ export default function ServerManagement({
                                 key={`${disk.name || "disk"}-${index}`}
                                 className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
                               >
-                                <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[var(--label-1)]">
+                                <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-kumo-default">
                                   <span
                                     className="truncate font-medium"
                                     data-admin-i18n-skip=""
@@ -2321,7 +2444,7 @@ export default function ServerManagement({
                                   </span>
                                   {secondaryLabel ? (
                                     <span
-                                      className="truncate text-[var(--label-3)]"
+                                      className="truncate text-kumo-subtle"
                                       data-admin-i18n-skip=""
                                       title={secondaryLabel}
                                     >
@@ -2329,25 +2452,29 @@ export default function ServerManagement({
                                     </span>
                                   ) : null}
                                   {diskType ? (
-                                    <span
-                                      className="shrink-0 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--label-2)]"
+                                    <Badge
+                                      variant="secondary"
+                                      className="px-1.5 py-0 text-[10px]"
                                       data-admin-i18n-skip=""
                                     >
                                       {diskType}
-                                    </span>
+                                    </Badge>
                                   ) : null}
                                   {isSystemDisk ? (
-                                    <span className="shrink-0 rounded bg-[var(--accent-tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                                    <Badge
+                                      variant="info"
+                                      className="px-1.5 py-0 text-[10px]"
+                                    >
                                       系统盘
-                                    </span>
+                                    </Badge>
                                   ) : null}
                                 </span>
-                                <span className="ml-auto flex shrink-0 items-center gap-2 text-[var(--label-2)]">
+                                <span className="ml-auto flex shrink-0 items-center gap-2 text-kumo-subtle">
                                   {diskCapacityText ? (
                                     <span className="data-text">{diskCapacityText}</span>
                                   ) : null}
                                   {powerOnHours !== null ? (
-                                    <span className="tabular-nums text-[var(--label-3)]">
+                                    <span className="tabular-nums text-kumo-subtle">
                                       {`通电 ${powerOnHours} 小时`}
                                     </span>
                                   ) : null}
@@ -2365,7 +2492,7 @@ export default function ServerManagement({
                           "flex min-h-0 flex-col gap-1.5 py-2.5",
                         )}
                       >
-                        <span className="text-[13px] font-medium text-[var(--label-2)]">GPU</span>
+                        <span className="text-[13px] font-medium text-kumo-subtle">GPU</span>
                         <div className="space-y-1.5">
                           {gpus.map((gpu) => {
                             const gpuName = gpu.name?.trim() || `GPU #${gpu.index}`;
@@ -2398,17 +2525,17 @@ export default function ServerManagement({
                                 className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
                               >
                                 <span
-                                  className="min-w-0 truncate font-medium text-[var(--label-1)]"
+                                  className="min-w-0 truncate font-medium text-kumo-default"
                                   data-admin-i18n-skip=""
                                   title={gpuName}
                                 >
                                   {gpuName}
                                 </span>
-                                <span className="data-text ml-auto flex shrink-0 flex-wrap items-center gap-2 text-[var(--label-2)]">
+                                <span className="data-text ml-auto flex shrink-0 flex-wrap items-center gap-2 text-kumo-subtle">
                                   {util ? <span>{util}</span> : null}
                                   {gpuMemText ? <span>{gpuMemText}</span> : null}
                                   {temp ? (
-                                    <span className="text-[var(--label-3)]">{temp}</span>
+                                    <span className="text-kumo-subtle">{temp}</span>
                                   ) : null}
                                 </span>
                               </div>
@@ -2423,52 +2550,83 @@ export default function ServerManagement({
             })()}
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 Agent 更新
               </h3>
               {editingNode.agent_update_supported ? (
                 <>
                   <div className="space-y-3">
                     <AdminKVField label="当前版本">
-                      <span className="data-text text-sm font-medium text-[var(--label-1)]">
+                      <span className="data-text text-sm font-medium text-kumo-default">
                         {formatVersionLabel(editingAgentVersion)}
                       </span>
                     </AdminKVField>
                     <AdminKVField label="最新版本">
                       <span
                         className={cn(
-                          "text-sm font-medium text-[var(--label-1)]",
+                          "text-sm font-medium text-kumo-default",
                           agentLatestVersionIsValue && "data-text",
                         )}
                       >
                         {agentLatestVersionLabel}
                       </span>
                     </AdminKVField>
+                    {(() => {
+                      const updateMeta = resolveAgentUpdateStateMeta(editingNode.agent_update_state);
+                      const updateMessage = editingNode.agent_update_message?.trim() || "";
+                      if (!updateMeta && !updateMessage) {
+                        return null;
+                      }
+                      return (
+                        <AdminKVField label="更新状态">
+                          <div className="space-y-1">
+                            {updateMeta ? (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className={adminStatusBadgeClass(updateMeta.tone)}>
+                                  {updateMeta.label}
+                                </span>
+                                {editingNode.agent_update_target_version ? (
+                                  <span className="data-text text-xs text-kumo-subtle">
+                                    {formatVersionLabel(editingNode.agent_update_target_version)}
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            {updateMessage ? (
+                              <p
+                                className="break-words text-xs leading-relaxed text-kumo-subtle"
+                                data-admin-i18n-skip=""
+                              >
+                                {updateMessage}
+                              </p>
+                            ) : null}
+                          </div>
+                        </AdminKVField>
+                      );
+                    })()}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"
-                      variant="outline"
-                      className={cn(adminActionButtonClass, "h-9 min-w-[104px] px-4")}
+                      variant="secondary"
+                      icon={ArrowsClockwiseIcon}
+                      loading={refreshingAgentUpdate}
+                      className="min-w-[104px] justify-center"
                       onClick={handleCheckAgentUpdate}
                       disabled={Boolean(agentUpdateDisabledReason) || editorInputDisabled}
                       title={agentUpdateDisabledReason || undefined}
                     >
-                      {refreshingAgentUpdate ? (
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      ) : (
-                        <RefreshCw className="mr-2 h-4 w-4" />
-                      )}
                       检查更新
                     </Button>
                     <Button
                       type="button"
-                      className={cn(adminPrimaryButtonClass, "h-9 min-w-[104px] px-4")}
+                      variant="primary"
+                      loading={updatingAgent}
+                      className="min-w-[104px] justify-center"
                       onClick={handleAgentUpdate}
                       disabled={Boolean(agentUpdateActionDisabledReason) || editorInputDisabled}
                       title={agentUpdateActionDisabledReason || undefined}
                     >
-                      {updatingAgent ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                       {updatingAgent ? "更新中" : "立即更新"}
                     </Button>
                   </div>
@@ -2481,22 +2639,29 @@ export default function ServerManagement({
             </section>
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 显示与标注
               </h3>
               <div className="space-y-3">
                 <AdminKVField label="Node ID">
-                  <span className="data-text break-all text-xs text-[var(--label-3)]">
+                  <InlineCopyText
+                    variant="mono-secondary"
+                    truncate={false}
+                    className="break-all text-left"
+                    data-admin-i18n-skip=""
+                    labels={{ copyAction: "复制 Node ID", copied: "已复制" }}
+                  >
                     {resolveNodeId(editingNode)}
-                  </span>
+                  </InlineCopyText>
                 </AdminKVField>
                 <AdminKVField label="显示名称" htmlFor="node-alias">
                   <Input
                     id="node-alias"
                     name="node-alias"
+                    aria-label="显示名称"
                     autoComplete="off"
                     maxLength={120}
-                    className={adminInputClass}
+                    className="w-full"
                     value={form.alias}
                     disabled={editorInputDisabled}
                     onChange={(event) => updateFormField("alias", event.target.value)}
@@ -2507,9 +2672,10 @@ export default function ServerManagement({
                   <Input
                     id="node-region"
                     name="node-region"
+                    aria-label="地区代码"
                     autoComplete="off"
                     maxLength={32}
-                    className={adminInputClass}
+                    className="w-full"
                     value={form.region}
                     disabled={editorInputDisabled}
                     onChange={(event) => updateFormField("region", event.target.value)}
@@ -2526,9 +2692,10 @@ export default function ServerManagement({
                   <Input
                     id="node-virtualization"
                     name="node-virtualization"
+                    aria-label="虚拟化"
                     autoComplete="off"
                     maxLength={64}
-                    className={adminInputClass}
+                    className="w-full"
                     value={form.virtualization}
                     disabled={editorInputDisabled}
                     onChange={(event) => updateFormField("virtualization", event.target.value)}
@@ -2543,8 +2710,9 @@ export default function ServerManagement({
                   <Input
                     id="node-disk-type"
                     name="node-disk-type"
+                    aria-label="磁盘类型"
                     autoComplete="off"
-                    className={adminInputClass}
+                    className="w-full"
                     value={form.diskType}
                     disabled={editorInputDisabled}
                     onChange={(event) => updateFormField("diskType", event.target.value)}
@@ -2557,7 +2725,13 @@ export default function ServerManagement({
                 </AdminKVField>
                 <AdminKVField label="硬盘检测周期" htmlFor="node-disk-check-interval">
                   <Select
+                    id="node-disk-check-interval"
+                    aria-label="硬盘检测周期"
+                    className="w-full"
                     value={form.diskCheckIntervalSec}
+                    renderValue={(value) =>
+                      DISK_CHECK_INTERVAL_LABELS[value as DiskCheckIntervalOption] || String(value)
+                    }
                     onValueChange={(value) => {
                       if (editorInputDisabled || value === null) {
                         return;
@@ -2569,23 +2743,17 @@ export default function ServerManagement({
                     }}
                     disabled={editorInputDisabled}
                   >
-                    <SelectTrigger id="node-disk-check-interval" className={adminSelectTriggerClass}>
-                      <SelectValue>
-                        {DISK_CHECK_INTERVAL_LABELS[form.diskCheckIntervalSec]}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent className={adminSelectContentClass}>
-                      <SelectItem value="86400">1 天</SelectItem>
-                      <SelectItem value="604800">1 周</SelectItem>
-                      <SelectItem value="2592000">1 个月</SelectItem>
-                    </SelectContent>
+                    <Select.Option value="86400">1 天</Select.Option>
+                    <Select.Option value="604800">1 周</Select.Option>
+                    <Select.Option value="2592000">1 个月</Select.Option>
                   </Select>
                 </AdminKVField>
                 <AdminKVField label="带宽（Mbps）" htmlFor="node-net-speed">
                   <Input
                     id="node-net-speed"
                     name="node-net-speed"
-                    className={`${adminInputClass} data-text`}
+                    aria-label="带宽（Mbps）"
+                    className="data-text w-full"
                     type="number"
                     min={0}
                     autoComplete="off"
@@ -2599,6 +2767,8 @@ export default function ServerManagement({
                 <AdminKVField label="在 C&R 视图显示" htmlFor="node-visible-cr">
                   <Switch
                     id="node-visible-cr"
+                    aria-label="在 C&R 视图显示"
+                    size="base"
                     checked={form.visibleInCR}
                     disabled={editorBusy || sourceConflict}
                     onCheckedChange={(checked: boolean) => {
@@ -2612,6 +2782,8 @@ export default function ServerManagement({
                 <AdminKVField label="在 ALL 视图显示" htmlFor="node-visible-all">
                   <Switch
                     id="node-visible-all"
+                    aria-label="在 ALL 视图显示"
+                    size="base"
                     checked={form.visibleInAll}
                     disabled={editorBusy || sourceConflict}
                     onCheckedChange={(checked: boolean) => {
@@ -2626,7 +2798,7 @@ export default function ServerManagement({
             </section>
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 探测下发策略
               </h3>
               <p className={adminHelpTextClass}>
@@ -2637,11 +2809,11 @@ export default function ServerManagement({
                 }`}
               </p>
               {!catalogLoaded ? (
-                <p className="text-sm text-[var(--label-3)]">
+                <p className="text-sm text-kumo-subtle">
                   设置数据未加载，保存不会改动本节点已下发的探测项，请刷新后重试。
                 </p>
               ) : testCatalog.length === 0 ? (
-                <p className="text-sm text-[var(--label-3)]">请先在“探测设置”页配置探测目标。</p>
+                <p className="text-sm text-kumo-subtle">请先在“探测设置”页配置探测目标。</p>
               ) : (
                 <div>
                   {testDraftState.items.map((entry) => {
@@ -2653,44 +2825,45 @@ export default function ServerManagement({
                     //（编辑即写入手动选择，active 变 true 后复选框恢复可操作）。
                     const scoped = itemId ? scopedTestIdSet.has(itemId) : false;
                     const scopedOnly = scoped && !active;
-                    const checkboxId = `node-probe-check-${itemId || endpoint}`;
                     const probeName = item.name || host || "未命名探测目标";
                     return (
                       <div
                         key={item.id || endpoint}
-                        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-[var(--separator)] py-2.5 last:border-b-0"
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-kumo-hairline py-2.5 last:border-b-0"
                       >
-                        <label
-                          htmlFor={checkboxId}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"
-                        >
-                          <input
-                            id={checkboxId}
-                            type="checkbox"
-                            className="h-4 w-4 shrink-0 rounded border-slate-300 text-primary focus:ring-[var(--primary-ring)] dark:border-neutral-700 dark:bg-[var(--surface-2)]"
+                        <div className="min-w-0 flex-1">
+                          <Checkbox
                             checked={active || scoped}
                             disabled={!itemId || editorInputDisabled || scopedOnly}
-                            onChange={() => handleToggleTest(entry)}
+                            onCheckedChange={() => handleToggleTest(entry)}
+                            label={
+                              <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                                <span
+                                  className="text-sm font-medium text-kumo-default"
+                                  data-admin-i18n-skip={item.name || item.host ? true : undefined}
+                                >
+                                  {probeName}
+                                </span>
+                                <span
+                                  className="data-text truncate text-xs text-kumo-subtle"
+                                  data-admin-i18n-skip=""
+                                >
+                                  {endpoint}
+                                </span>
+                              </span>
+                            }
                           />
-                          <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
-                            <span className="text-sm font-medium text-[var(--label-1)]">
-                              {probeName}
-                            </span>
-                            <span className="data-text truncate text-xs text-[var(--label-3)]">
-                              {endpoint}
-                            </span>
-                          </span>
-                        </label>
-                        <span className="text-xs text-[var(--label-3)]">{isTCP ? "TCP" : "ICMP"}</span>
+                        </div>
+                        <Badge variant="secondary">{isTCP ? "TCP" : "ICMP"}</Badge>
                         {scopedOnly ? (
-                          <span className="text-xs text-[var(--label-3)]">来自探测设置</span>
+                          <Badge variant="outline">来自探测设置</Badge>
                         ) : null}
                         {/* F2：icmp 也可配置间隔；目录条目未设间隔时提示「持续」。 */}
                         <span className="flex items-center gap-1.5">
                           <Input
                             name={itemId ? `probe-interval-${itemId}` : "probe-interval"}
                             aria-label={`${probeName} 探测间隔（秒）`}
-                            className="h-9 w-20 rounded-lg border-[var(--cm-control-border)] bg-[var(--cm-control-bg)] text-sm tabular-nums"
+                            className="w-20 px-2.5 text-center tabular-nums"
                             type="number"
                             min={0}
                             max={MAX_TCP_INTERVAL}
@@ -2706,7 +2879,7 @@ export default function ServerManagement({
                                 : String(defaultIntervalSec)
                             }
                           />
-                          <span className="text-xs text-[var(--label-3)]">秒</span>
+                          <span className="text-xs text-kumo-subtle">秒</span>
                         </span>
                       </div>
                     );
@@ -2717,7 +2890,7 @@ export default function ServerManagement({
 
             {/* A-01 步骤 3：「到期时间」卡（替代原「生命周期与告警」）。 */}
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 到期时间
               </h3>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -2727,7 +2900,8 @@ export default function ServerManagement({
                       <Input
                         id="node-expire-at"
                         name="node-expire-at"
-                        className={adminInputClass}
+                        aria-label="截止时间"
+                        className="w-full"
                         type="datetime-local"
                         autoComplete="off"
                         value={form.expireAt}
@@ -2737,8 +2911,9 @@ export default function ServerManagement({
                       {form.expireAt ? (
                         <Button
                           type="button"
-                          variant={null}
-                          className="h-9 shrink-0 whitespace-nowrap px-2 text-[13px] font-medium text-[var(--label-2)] hover:text-[var(--label-1)]"
+                          variant="ghost"
+                          size="base"
+                          className="shrink-0 whitespace-nowrap px-2 text-[13px] text-kumo-subtle hover:text-kumo-default"
                           disabled={editorInputDisabled}
                           onClick={() => updateFormField("expireAt", "")}
                         >
@@ -2751,7 +2926,13 @@ export default function ServerManagement({
                 <div>
                   <AdminKVField label="续费周期" htmlFor="node-renew-plan">
                     <Select
+                      id="node-renew-plan"
+                      aria-label="续费周期"
+                      className="w-full"
                       value={form.renewPlan}
+                      renderValue={(value) =>
+                        RENEW_PLAN_LABELS[value as RenewPlan] || String(value)
+                      }
                       onValueChange={(value) => {
                         if (editorInputDisabled || value === null) {
                           return;
@@ -2760,16 +2941,11 @@ export default function ServerManagement({
                       }}
                       disabled={!hasExpireAt || editorInputDisabled}
                     >
-                      <SelectTrigger id="node-renew-plan" className={adminSelectTriggerClass}>
-                        <SelectValue>{RENEW_PLAN_LABELS[form.renewPlan]}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent className={adminSelectContentClass}>
-                        <SelectItem value="none">不续费</SelectItem>
-                        <SelectItem value="month">每月</SelectItem>
-                        <SelectItem value="quarter">每季</SelectItem>
-                        <SelectItem value="half">每半年</SelectItem>
-                        <SelectItem value="year">每年</SelectItem>
-                      </SelectContent>
+                      <Select.Option value="none">不续费</Select.Option>
+                      <Select.Option value="month">每月</Select.Option>
+                      <Select.Option value="quarter">每季</Select.Option>
+                      <Select.Option value="half">每半年</Select.Option>
+                      <Select.Option value="year">每年</Select.Option>
                     </Select>
                   </AdminKVField>
                 </div>
@@ -2781,11 +2957,12 @@ export default function ServerManagement({
             <section>
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-[var(--label-1)]">告警设置</h3>
-                  <p className="text-[13px] text-[var(--label-2)]">关闭后此节点不再触发任何告警</p>
+                  <h3 className={adminDrawerSectionTitleClass}>告警设置</h3>
+                  <p className="text-[13px] text-kumo-subtle">关闭后此节点不再触发任何告警</p>
                 </div>
                 <Switch
                   aria-label="接收告警"
+                  size="base"
                   checked={form.alertEnabled}
                   disabled={editorInputDisabled}
                   onCheckedChange={(checked: boolean) => {
@@ -2797,12 +2974,12 @@ export default function ServerManagement({
                 />
               </div>
               {settings === null ? (
-                <p className="mt-3 text-sm text-[var(--label-3)]">设置数据未加载，无法查看告警规则。</p>
+                <p className="mt-3 text-sm text-kumo-subtle">设置数据未加载，无法查看告警规则。</p>
               ) : (
                 <>
                   <div className={cn("mt-1.5", !form.alertEnabled && "opacity-50")}>
                     {nodeOnlyRules.length === 0 ? (
-                      <p className="py-2.5 text-sm text-[var(--label-3)]">此节点暂无专属规则</p>
+                      <p className="py-2.5 text-sm text-kumo-subtle">此节点暂无专属规则</p>
                     ) : (
                       nodeOnlyRules.map((rule) => {
                         const ruleDisabled = rule.enabled === false;
@@ -2810,52 +2987,69 @@ export default function ServerManagement({
                           <div
                             key={rule.id || ruleConditionText(rule)}
                             className={cn(
-                              "flex items-center gap-2 border-b border-[var(--separator)] py-2.5 last:border-b-0",
+                              "flex items-center gap-2 border-b border-kumo-hairline py-2.5 last:border-b-0",
                               ruleDisabled && "opacity-50",
                             )}
                           >
                             <span className="min-w-0 flex-1">
                               <span
-                                className="block truncate text-sm font-medium text-[var(--label-1)]"
-                                data-admin-i18n-skip={rule.name.trim() ? true : undefined}
+                                className="block truncate text-sm font-medium text-kumo-default"
+                                data-admin-i18n-skip={
+                                  rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim()
+                                    ? true
+                                    : undefined
+                                }
                               >
                                 {rule.name.trim() ||
                                   (rule.metric === OFFLINE_ALERT_RULE_ID ? "节点离线" : "未命名规则")}
                               </span>
-                              <span className="block truncate text-[13px] text-[var(--label-3)]">
+                              <span className="block truncate text-[13px] text-kumo-subtle">
                                 {ruleConditionText(rule)}
                               </span>
                             </span>
-                            <AlertDialog>
-                              <AlertDialogTrigger
-                                render={(
-                                  <button
+                            <Dialog.Root role="alertdialog">
+                              <Dialog.Trigger
+                                render={(props) => (
+                                  <Button
+                                    {...props}
                                     type="button"
+                                    variant="ghost"
+                                    shape="circle"
+                                    size="sm"
+                                    icon={TrashIcon}
                                     aria-label="删除规则"
-                                    className="flex size-8 shrink-0 items-center justify-center rounded-full text-[var(--label-4)] transition-colors hover:text-[var(--danger)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--danger)]"
+                                    className="shrink-0 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger"
                                     disabled={editorInputDisabled || !form.alertEnabled}
-                                  >
-                                    <Trash2 aria-hidden="true" className="h-4 w-4" />
-                                  </button>
+                                  />
                                 )}
                               />
-                              <AlertDialogContent className={adminDialogContentClass} variant="danger">
-                                <AlertDialogHeader className={adminDialogHeaderClass}>
-                                  <AlertDialogTitle>
-                                    {`删除规则『${rule.name.trim() || (rule.metric === OFFLINE_ALERT_RULE_ID ? "节点离线" : "未命名规则")}』？此规则只作用于本节点，删除后不可恢复。`}
-                                  </AlertDialogTitle>
-                                </AlertDialogHeader>
-                                <AlertDialogFooter className={adminDialogFooterClass}>
-                                  <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                                  <AlertDialogAction
-                                    className={adminDialogDangerActionClass}
-                                    onClick={() => removeNodeRuleDraft(rule)}
-                                  >
-                                    确认删除
-                                  </AlertDialogAction>
-                                </AlertDialogFooter>
-                              </AlertDialogContent>
-                            </AlertDialog>
+                              <Dialog className="z-[60] p-6">
+                                <Dialog.Title className="text-base font-semibold text-kumo-default">
+                                  {`删除规则『${rule.name.trim() || (rule.metric === OFFLINE_ALERT_RULE_ID ? "节点离线" : "未命名规则")}』？此规则只作用于本节点，删除后不可恢复。`}
+                                </Dialog.Title>
+                                <div className="mt-6 flex items-center justify-end gap-2">
+                                  <Dialog.Close
+                                    render={(props) => (
+                                      <Button variant="secondary" {...props}>
+                                        取消
+                                      </Button>
+                                    )}
+                                  />
+                                  <Dialog.Close
+                                    render={(props) => (
+                                      <Button
+                                        {...props}
+                                        type="button"
+                                        variant="destructive"
+                                        onClick={() => removeNodeRuleDraft(rule)}
+                                      >
+                                        确认删除
+                                      </Button>
+                                    )}
+                                  />
+                                </div>
+                              </Dialog>
+                            </Dialog.Root>
                             <Switch
                               size="sm"
                               aria-label="启用规则"
@@ -2865,14 +3059,17 @@ export default function ServerManagement({
                                 toggleNodeRuleEnabled(rule, Boolean(checked))
                               }
                             />
-                            <button
+                            <Button
                               type="button"
+                              variant="ghost"
+                              shape="circle"
+                              size="sm"
+                              icon={CaretRightIcon}
                               aria-label="编辑规则"
-                              className="flex size-8 shrink-0 items-center justify-center rounded-full text-[var(--label-4)] outline-none transition-colors duration-[var(--dur-2)] hover:text-[var(--label-2)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]"
+                              disabled={editorInputDisabled || !form.alertEnabled}
+                              className="shrink-0 text-kumo-subtle hover:text-kumo-default"
                               onClick={(event) => openNodeRuleDrawerForEdit(rule, event.currentTarget)}
-                            >
-                              <ChevronRight aria-hidden="true" className="h-4 w-4" />
-                            </button>
+                            />
                           </div>
                         );
                       })
@@ -2881,16 +3078,13 @@ export default function ServerManagement({
                   <Button
                     ref={addNodeRuleButtonRef}
                     type="button"
-                    variant="outline"
-                    className={cn(
-                      adminCompactActionButtonClass,
-                      "mt-3 flex h-9 w-fit px-3",
-                      !form.alertEnabled && "opacity-50",
-                    )}
+                    variant="secondary"
+                    size="base"
+                    icon={PlusIcon}
+                    className={cn("mt-3", !form.alertEnabled && "opacity-50")}
                     disabled={editorInputDisabled || !form.alertEnabled}
                     onClick={(event) => openNodeRuleDrawerForNew(event.currentTarget)}
                   >
-                    <Plus className="h-3.5 w-3.5" />
                     为此节点新增规则
                   </Button>
                 </>
@@ -2899,7 +3093,7 @@ export default function ServerManagement({
 
             {/* A-02 流量配额：本周期用量概览 + 两行输入布局，适配 560px 抽屉不截断标签。 */}
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 流量配额
               </h3>
               {(() => {
@@ -2916,34 +3110,33 @@ export default function ServerManagement({
                     ? new Date(cycleStart * 1000).toLocaleDateString("zh-CN")
                     : "";
                 return (
-                  <div className="space-y-2 rounded-[var(--r-md)] bg-[var(--surface-sunken)] px-3.5 py-2.5">
-                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                      <span className="font-medium text-[var(--label-2)]">本周期用量</span>
-                      <span className="data-text text-[var(--label-1)]">
-                        {limitBytes > 0
-                          ? `${formatDecimalBytes(usedBytes)} / ${formatDecimalBytes(limitBytes)} (${ratioPct.toFixed(1)}%)`
-                          : formatDecimalBytes(usedBytes)}
-                      </span>
-                    </div>
+                  <div className="space-y-2 rounded-lg bg-kumo-recessed px-3.5 py-2.5 ring ring-kumo-hairline">
                     {limitBytes > 0 ? (
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--meter-track)]">
-                        <div
-                          className="h-full w-full origin-left rounded-full [transition:transform_var(--dur-3)_var(--ease-out)]"
-                          style={{
-                            transform: `scaleX(${ratioPct / 100})`,
-                            opacity: ratioPct <= 0 ? 0 : 1,
-                            background:
-                              ratioPct >= 90
-                                ? "var(--meter-hot)"
-                                : ratioPct >= 80
-                                  ? "var(--warn)"
-                                  : "var(--meter-net)",
-                          }}
-                        />
+                      <Meter
+                        label="本周期用量"
+                        value={ratioPct}
+                        min={0}
+                        max={100}
+                        customValue={`${formatDecimalBytes(usedBytes)} / ${formatDecimalBytes(limitBytes)} (${ratioPct.toFixed(1)}%)`}
+                        trackClassName="h-1.5"
+                        indicatorClassName={
+                          ratioPct >= 90
+                            ? "bg-none bg-kumo-danger"
+                            : ratioPct >= 80
+                              ? "bg-none bg-kumo-warning"
+                              : undefined
+                        }
+                      />
+                    ) : (
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                        <span className="font-medium text-kumo-subtle">本周期用量</span>
+                        <span className="data-text text-kumo-default">
+                          {formatDecimalBytes(usedBytes)}
+                        </span>
                       </div>
-                    ) : null}
+                    )}
                     {cycleStartText ? (
-                      <p className="text-[11px] text-[var(--label-3)]">
+                      <p className="text-[11px] text-kumo-subtle">
                         <span>周期起始：</span>
                         <span className="data-text">{cycleStartText}</span>
                       </p>
@@ -2953,12 +3146,12 @@ export default function ServerManagement({
               })()}
               <div className="space-y-3">
                 <AdminKVField label="配额" htmlFor="node-traffic-limit">
-                  {/* 数字输入 + 紧贴右侧的单位 Select，共用外框与圆角，中间 1px 分隔。 */}
-                  <div className="flex h-9 w-full items-stretch overflow-hidden rounded-lg border border-[var(--cm-control-border)] bg-[var(--cm-control-bg)] transition-colors focus-within:border-[var(--primary)] focus-within:ring-[3px] focus-within:ring-[var(--primary-ring)]">
+                  <div className="flex w-full items-center gap-2">
                     <Input
                       id="node-traffic-limit"
                       name="node-traffic-limit"
-                      className="data-text min-w-0 flex-1 rounded-none border-0 bg-transparent shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
+                      aria-label="配额"
+                      className="data-text min-w-0 flex-1"
                       type="number"
                       min={0}
                       step="0.01"
@@ -2970,7 +3163,10 @@ export default function ServerManagement({
                       placeholder="不限量"
                     />
                     <Select
+                      aria-label="单位"
+                      className="w-[84px] shrink-0"
                       value={form.trafficLimitUnit}
+                      renderValue={(value) => String(value)}
                       onValueChange={(value) => {
                         if (editorInputDisabled || value === null) {
                           return;
@@ -2979,68 +3175,59 @@ export default function ServerManagement({
                       }}
                       disabled={editorInputDisabled}
                     >
-                      <SelectTrigger
-                        aria-label="单位"
-                        className="h-auto w-[72px] shrink-0 rounded-none border-0 border-l border-[var(--hairline)] bg-transparent shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
-                      >
-                        <SelectValue>{form.trafficLimitUnit}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent className={adminSelectContentClass}>
-                        {TRAFFIC_UNITS.map((unit) => (
-                          <SelectItem key={unit} value={unit}>
-                            {unit}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
+                      {TRAFFIC_UNITS.map((unit) => (
+                        <Select.Option key={unit} value={unit}>
+                          {unit}
+                        </Select.Option>
+                      ))}
                     </Select>
                   </div>
                 </AdminKVField>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <AdminKVField label="计算方式" htmlFor="node-traffic-limit-type">
                     <Select
+                      id="node-traffic-limit-type"
+                      aria-label="计算方式"
+                      className="w-full"
                       value={form.trafficLimitType}
+                      renderValue={(value) =>
+                        TRAFFIC_LIMIT_TYPE_LABELS[value as "sum" | "max" | "up" | "down"] ||
+                        String(value)
+                      }
                       onValueChange={(value) => {
                         if (editorInputDisabled || value === null) {
                           return;
                         }
-                        updateFormField("trafficLimitType", normalizeTrafficLimitTypeInput(value));
+                        updateFormField("trafficLimitType", normalizeTrafficLimitTypeInput(String(value)));
                       }}
                       disabled={quotaEmpty || editorInputDisabled}
                     >
-                      <SelectTrigger id="node-traffic-limit-type" className={cn(adminSelectTriggerClass, "w-full")}>
-                        <SelectValue>
-                          {TRAFFIC_LIMIT_TYPE_LABELS[form.trafficLimitType]}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent className={adminSelectContentClass}>
-                        <SelectItem value="sum">上下行合计</SelectItem>
-                        <SelectItem value="max">取较大值</SelectItem>
-                        <SelectItem value="up">仅上行</SelectItem>
-                        <SelectItem value="down">仅下行</SelectItem>
-                      </SelectContent>
+                      <Select.Option value="sum">上下行合计</Select.Option>
+                      <Select.Option value="max">取较大值</Select.Option>
+                      <Select.Option value="up">仅上行</Select.Option>
+                      <Select.Option value="down">仅下行</Select.Option>
                     </Select>
                   </AdminKVField>
                   <AdminKVField label="重置日" htmlFor="node-traffic-reset-day">
                     <Select
+                      id="node-traffic-reset-day"
+                      aria-label="重置日"
+                      className="w-full"
                       value={form.trafficResetDay}
+                      renderValue={(value) => `每月 ${value} 日`}
                       onValueChange={(value) => {
                         if (editorInputDisabled || value === null) {
                           return;
                         }
-                        updateFormField("trafficResetDay", value);
+                        updateFormField("trafficResetDay", String(value));
                       }}
                       disabled={quotaEmpty || editorInputDisabled}
                     >
-                      <SelectTrigger id="node-traffic-reset-day" className={cn(adminSelectTriggerClass, "w-full")}>
-                        <SelectValue>{`每月 ${form.trafficResetDay} 日`}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent className={adminSelectContentClass}>
-                        {Array.from({ length: 31 }, (_, index) => index + 1).map((day) => (
-                          <SelectItem key={day} value={String(day)}>
-                            {`每月 ${day} 日`}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
+                      {Array.from({ length: 31 }, (_, index) => index + 1).map((day) => (
+                        <Select.Option key={day} value={String(day)}>
+                          {`每月 ${day} 日`}
+                        </Select.Option>
+                      ))}
                     </Select>
                   </AdminKVField>
                 </div>
@@ -3048,44 +3235,47 @@ export default function ServerManagement({
             </section>
 
             <section>
-              <h3 className="text-sm font-semibold text-[var(--label-1)]">
+              <h3 className={adminDrawerSectionTitleClass}>
                 分组与标签
               </h3>
               {groupCatalog.length === 0 ? (
-                <p className="text-sm text-[var(--label-3)]">当前还没有分组树，请先在“分组管理”页维护结构。</p>
+                <p className="text-sm text-kumo-subtle">当前还没有分组树，请先在“分组管理”页维护结构。</p>
               ) : (
                 <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={(
+                  <DropdownMenu.Trigger
+                    render={
                       <Button
                         id="node-group-selection-trigger"
                         type="button"
-                        variant="outline"
-                        className="h-9 w-full justify-between rounded-lg border-[var(--cm-control-border)] bg-[var(--cm-control-bg)] px-3 text-left text-sm font-medium text-slate-700 shadow-none hover:bg-[var(--cm-control-hover)] dark:text-neutral-200"
+                        variant="secondary"
+                        className="w-full justify-between bg-kumo-control font-normal"
                         disabled={editorInputDisabled}
                       >
                         <span
-                          className={`truncate ${
+                          className={cn(
+                            "truncate",
                             selectedGroupCount === 0
-                              ? "text-slate-500 dark:text-neutral-400"
-                              : "text-slate-700 dark:text-neutral-200"
-                          }`}
+                              ? "text-kumo-placeholder"
+                              : "text-kumo-default",
+                          )}
+                          data-admin-i18n-skip={selectedGroupCount === 1 ? true : undefined}
                         >
                           {selectedGroupState.label}
                         </span>
-                        <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 text-slate-500 dark:text-neutral-400" />
+                        <CaretUpDownIcon className="ml-2 size-4 shrink-0 text-kumo-subtle" aria-hidden="true" />
                       </Button>
-                    )}
+                    }
                   />
-                  <DropdownMenuContent
+                  <DropdownMenu.Content
                     align="start"
-                    className="w-[min(26rem,calc(100vw-3rem))] rounded-[14px] border border-slate-200/90 bg-[var(--surface-3)] p-2 shadow-[var(--cm-elev-2)] dark:border-neutral-800 dark:bg-[var(--surface-3)]"
-                    sideOffset={10}
+                    sideOffset={8}
+                    style={{ zIndex: 60 }}
+                    className="w-[min(26rem,calc(100vw-3rem))] p-2"
                   >
-                    <div className="border-b border-slate-200/80 px-2 pb-2 text-xs leading-5 text-slate-500 dark:border-neutral-800 dark:text-neutral-400">
+                    <div className="border-b border-kumo-hairline px-2 pb-2 text-xs leading-5 text-kumo-subtle">
                       点击分组或其下方标签即可选择；同一分组下会在分组与标签之间互斥。
                     </div>
-                    <div className="mt-2 max-h-[22rem] space-y-2 overflow-y-auto pr-1">
+                    <div className="cm-thin-scroll mt-2 max-h-[22rem] space-y-2 overflow-y-auto pr-1">
                       {groupCatalog.map((item) => {
                         const currentSelection = selectedGroupState.stats.get(item.group);
                         const groupSelected = currentSelection?.groupSelected || false;
@@ -3093,63 +3283,68 @@ export default function ServerManagement({
                         return (
                           <div
                             key={item.group}
-                            className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 dark:border-neutral-800 dark:bg-[var(--surface-2)]"
+                            className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-2"
                           >
-                            <DropdownMenuCheckboxItem
+                            <DropdownMenu.CheckboxItem
                               checked={groupSelected}
                               closeOnClick={false}
                               disabled={editorInputDisabled}
                               className={cn(
-                                "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pl-2 pr-8 text-left text-sm font-medium transition-colors",
+                                "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pr-2.5 pl-8 text-left text-sm font-medium transition-colors",
                                 groupSelected
-                                  ? "bg-primary text-primary-foreground focus:bg-primary focus:text-primary-foreground"
-                                  : "text-slate-700 dark:text-neutral-200",
+                                  ? "bg-kumo-brand text-white focus:text-white data-highlighted:bg-kumo-brand-hover data-highlighted:text-white"
+                                  : "text-kumo-default",
                               )}
                               onCheckedChange={() => handleToggleGroupSelection(item.group)}
                             >
-                              <span className="flex items-center gap-2">
-                                <FolderTree className="h-4 w-4" />
-                                <span>{item.group}</span>
+                              <span className="flex min-w-0 items-center gap-2">
+                                <TreeStructureIcon className="size-4 shrink-0" aria-hidden="true" />
+                                <span className="truncate" data-admin-i18n-skip="">
+                                  {item.group}
+                                </span>
                               </span>
                               {tagSelectedCount > 0 ? (
                                 <span
-                                  className={`rounded-full px-2 py-0.5 text-[11px] data-text ${
+                                  className={cn(
+                                    "data-text shrink-0 rounded-full px-2 py-0.5 text-[11px]",
                                     groupSelected
-                                      ? "bg-primary-foreground/15 text-primary-foreground"
-                                      : "bg-slate-200 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
-                                  }`}
+                                      ? "bg-white/20 text-white"
+                                      : "bg-kumo-base text-kumo-subtle ring ring-kumo-hairline",
+                                  )}
                                 >
                                   {`${tagSelectedCount} 个标签`}
                                 </span>
                               ) : null}
-                            </DropdownMenuCheckboxItem>
+                            </DropdownMenu.CheckboxItem>
                             {item.tags.length > 0 ? (
-                              <div className="ml-4 mt-2 space-y-1 border-l border-slate-200 pl-2 dark:border-neutral-800">
+                              <div className="mt-2 ml-4 space-y-1 border-l border-kumo-hairline pl-2">
                                 {item.tags.map((tag) => {
                                   const value = `${item.group}:${tag}`;
                                   const tagSelected =
                                     currentSelection?.selectedTags.has(tag) || false;
                                   return (
-                                    <DropdownMenuCheckboxItem
+                                    <DropdownMenu.CheckboxItem
                                       key={value}
                                       checked={tagSelected}
                                       closeOnClick={false}
                                       disabled={editorInputDisabled}
                                       className={cn(
-                                        "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pl-2 pr-8 text-left text-sm transition-colors",
+                                        "w-full cursor-pointer justify-between gap-2 rounded-md py-2 pr-2.5 pl-8 text-left text-sm transition-colors",
                                         tagSelected
-                                          ? "bg-primary text-primary-foreground focus:bg-primary focus:text-primary-foreground"
-                                          : "text-slate-600 dark:text-neutral-300",
+                                          ? "bg-kumo-brand text-white focus:text-white data-highlighted:bg-kumo-brand-hover data-highlighted:text-white"
+                                          : "text-kumo-subtle hover:text-kumo-default",
                                       )}
                                       onCheckedChange={() => handleToggleGroupSelection(value)}
                                     >
-                                      <span className="truncate">{tag}</span>
-                                    </DropdownMenuCheckboxItem>
+                                      <span className="truncate" data-admin-i18n-skip="">
+                                        {tag}
+                                      </span>
+                                    </DropdownMenu.CheckboxItem>
                                   );
                                 })}
                               </div>
                             ) : (
-                              <div className="ml-4 mt-2 border-l border-dashed border-slate-200 pl-2 text-xs text-slate-500 dark:border-neutral-800 dark:text-neutral-400">
+                              <div className="mt-2 ml-4 border-l border-dashed border-kumo-hairline pl-2 text-xs text-kumo-subtle">
                                 暂无标签
                               </div>
                             )}
@@ -3157,7 +3352,7 @@ export default function ServerManagement({
                         );
                       })}
                     </div>
-                  </DropdownMenuContent>
+                  </DropdownMenu.Content>
                 </DropdownMenu>
               )}
 
@@ -3167,12 +3362,12 @@ export default function ServerManagement({
                     <button
                       key={item.value}
                       type="button"
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-white dark:border-neutral-800 dark:bg-[var(--surface-2)] dark:text-neutral-200 dark:hover:bg-neutral-800"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-kumo-line bg-kumo-base px-2.5 py-1 text-xs font-medium text-kumo-default transition-colors hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
                       disabled={editorInputDisabled}
                       onClick={() => handleRemoveGroupSelection(item.value)}
                     >
-                      <span>{item.label}</span>
-                      <X className="h-3 w-3" />
+                      <span data-admin-i18n-skip="">{item.label}</span>
+                      <XIcon className="size-3 text-kumo-subtle" aria-hidden="true" />
                     </button>
                   ))}
                 </div>
@@ -3185,25 +3380,31 @@ export default function ServerManagement({
       {/* A-01 步骤 3：共享规则抽屉。新增时预设 scope={mode:"include",
           nodes:[本节点]}；「完成」只写回规则草稿（D-08），随「保存配置」提交；
           「仅此节点」规则在抽屉内也提供删除。 */}
-      {nodeRuleForm ? (
-        <AlertRuleDrawer
-          open
-          rule={nodeRuleForm}
-          isNew={!(nodeRules ?? []).some((item) => item.id === nodeRuleForm.id)}
-          nodes={nodes}
-          groupTree={settings?.group_tree || []}
-          channels={settings?.notify_channels || []}
-          probes={testCatalog}
-          onDone={handleNodeRuleDone}
-          lockedNodeId={editingNodeId}
-          onDelete={
-            nodeRuleForm.metric !== OFFLINE_ALERT_RULE_ID && editingNodeId && isNodeOnlyRule(nodeRuleForm, editingNodeId)
-              ? () => removeNodeRuleDraft(nodeRuleForm)
-              : undefined
-          }
-          onClose={closeNodeRuleDrawer}
-        />
-      ) : null}
+      {nodeRuleForm ? (() => {
+        const isNewNodeRule = !(nodeRules ?? []).some((item) => item.id === nodeRuleForm.id);
+        return (
+          <AlertRuleDrawer
+            open
+            rule={nodeRuleForm}
+            isNew={isNewNodeRule}
+            nodes={nodes}
+            groupTree={settings?.group_tree || []}
+            channels={settings?.notify_channels || []}
+            probes={testCatalog}
+            onDone={handleNodeRuleDone}
+            lockedNodeId={editingNodeId}
+            onDelete={
+              !isNewNodeRule &&
+              nodeRuleForm.metric !== OFFLINE_ALERT_RULE_ID &&
+              editingNodeId &&
+              isNodeOnlyRule(nodeRuleForm, editingNodeId)
+                ? () => removeNodeRuleDraft(nodeRuleForm)
+                : undefined
+            }
+            onClose={closeNodeRuleDrawer}
+          />
+        );
+      })() : null}
     </div>
   );
 }

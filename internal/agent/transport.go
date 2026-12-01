@@ -91,6 +91,7 @@ type controlPlaneTransport struct {
 	mu                  sync.Mutex
 	grpcBackoffUntil    time.Time
 	grpcBackoffDuration time.Duration
+	grpcEpoch           uint64
 	lastMode            string
 }
 
@@ -159,6 +160,11 @@ func parseGRPCTarget(serverURL string) (string, bool, error) {
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return "", false, err
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		// gRPC routes on fixed root method paths (/cyber_monitor.agentrpc.AgentService/...),
+		// so sub-path reverse proxy URLs cannot carry gRPC and must stay HTTP-only.
+		return "", false, nil
 	}
 	target := strings.TrimSpace(parsed.Host)
 	if target == "" {
@@ -235,24 +241,26 @@ func (t *controlPlaneTransport) Close() error {
 	return t.grpc.Close()
 }
 
-func (t *controlPlaneTransport) canUseGRPC() bool {
+func (t *controlPlaneTransport) canUseGRPC() (bool, uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return time.Now().After(t.grpcBackoffUntil)
+	if time.Now().After(t.grpcBackoffUntil) {
+		return true, t.grpcEpoch
+	}
+	return false, t.grpcEpoch
 }
 
-func (t *controlPlaneTransport) disableGRPCTemporarily(err error) {
+func (t *controlPlaneTransport) disableGRPCTemporarily(epoch uint64, err error) {
 	t.mu.Lock()
-	now := time.Now()
-	var next time.Duration
-	if now.Before(t.grpcBackoffUntil) {
-		t.grpcBackoffUntil = now.Add(t.grpcBackoffDuration)
-		next = t.grpcBackoffDuration
-	} else {
-		next = nextGRPCBackoff(t.opts.fallbackBackoff, t.grpcBackoffDuration)
-		t.grpcBackoffDuration = next
-		t.grpcBackoffUntil = now.Add(next)
+	if t.grpcEpoch != epoch {
+		t.mu.Unlock()
+		return
 	}
+	now := time.Now()
+	next := nextGRPCBackoff(t.opts.fallbackBackoff, t.grpcBackoffDuration)
+	t.grpcBackoffDuration = next
+	t.grpcBackoffUntil = now.Add(next)
+	t.grpcEpoch++
 	t.lastMode = "http"
 	t.mu.Unlock()
 	target, state := t.grpc.connectionStatus()
@@ -267,18 +275,23 @@ func callWithFallback[T any](
 	httpCall func(context.Context, *httpControlPlane) (T, error),
 ) (T, error) {
 	var zero T
-	if t.grpc != nil && t.canUseGRPC() {
-		result, err := grpcCall(ctx, t.grpc)
-		if err == nil {
-			t.noteMode("grpc")
-			return result, nil
+	if t.grpc != nil {
+		if ok, epoch := t.canUseGRPC(); ok {
+			result, err := grpcCall(ctx, t.grpc)
+			if err == nil {
+				t.noteMode("grpc")
+				return result, nil
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return zero, err
+			}
+			if !shouldFallbackToHTTP(err) {
+				return zero, err
+			}
+			// DeadlineExceeded 也在回退码内（见 shouldFallbackToHTTP），必须走退避 + HTTP 回退：
+			// 退避是防止每个 tick 反复在 gRPC 上打满超时的唯一机制。
+			t.disableGRPCTemporarily(epoch, err)
 		}
-		if !shouldFallbackToHTTP(err) {
-			return zero, err
-		}
-		// DeadlineExceeded 也在回退码内（见 shouldFallbackToHTTP），必须走退避 + HTTP 回退：
-		// 退避是防止每个 tick 反复在 gRPC 上打满超时的唯一机制。
-		t.disableGRPCTemporarily(err)
 	}
 
 	result, err := httpCall(ctx, t.http)
@@ -296,6 +309,7 @@ func (t *controlPlaneTransport) noteMode(mode string) {
 			log.Printf("gRPC 控制链路已恢复")
 		}
 		t.grpcBackoffDuration = 0
+		t.grpcBackoffUntil = time.Time{}
 	}
 	t.lastMode = mode
 }
@@ -472,7 +486,6 @@ func (g *grpcControlPlane) clientConn(ctx context.Context) (agentrpc.AgentServic
 	opts := []grpc.DialOption{
 		grpc.WithDefaultCallOptions(
 			grpc.ForceCodec(agentrpc.GobCodec{}),
-			grpc.WaitForReady(true),
 		),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                20 * time.Second,

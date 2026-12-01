@@ -7,7 +7,6 @@ package server
 // Config["allow_private"]==true 时改用 allow-private 客户端。
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -16,11 +15,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const feishuTextByteLimit = 18000
 
 type feishuNotifier struct {
 	webhook      string
@@ -48,6 +48,20 @@ func (n *feishuNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	if text == "" {
 		return errors.New("feishu 消息为空")
 	}
+	chunks := splitNotifyTextByBytes(text, feishuTextByteLimit)
+	total := len(chunks)
+	for index, chunk := range chunks {
+		if err := n.sendText(ctx, chunk); err != nil {
+			if total > 1 {
+				return fmt.Errorf("飞书第 %d/%d 条消息发送失败: %w", index+1, total, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *feishuNotifier) sendText(ctx context.Context, text string) error {
 	payload := map[string]any{
 		"msg_type": "text",
 		"content":  map[string]string{"text": text},
@@ -57,30 +71,16 @@ func (n *feishuNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 		payload["timestamp"] = strconv.FormatInt(ts, 10)
 		payload["sign"] = feishuSignBase64(ts, n.signSecret)
 	}
-	data, err := json.Marshal(payload)
+	_, body, err := postNotifyJSON(ctx, n.webhook, payload, n.allowPrivate)
 	if err != nil {
-		return fmt.Errorf("告警消息编码失败: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.webhook, bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("告警请求创建失败: %s", telegramRequestErrorMessage(err))
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := notifySendHTTPFor(n.allowPrivate, req)
-	if err != nil {
-		return fmt.Errorf("告警发送失败: %s", telegramRequestErrorMessage(err))
-	}
-	defer resp.Body.Close()
-	body, _ := readResponseBodyLimited(resp.Body)
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook 响应错误: %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return err
 	}
 	var feishuResp struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(body, &feishuResp); err != nil {
-		log.Printf("飞书 webhook 响应非 JSON: %.120s", strings.TrimSpace(string(body)))
+		log.Printf("飞书 webhook 响应非 JSON: %s", sampleNotifyBody(body))
 		return errors.New("飞书响应非 JSON，投递结果未知")
 	}
 	if feishuResp.Code != 0 {

@@ -80,9 +80,11 @@ resolve_version() {
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
   else
-    shasum -a 256 "$1" | awk '{print $1}'
+    die "未找到 sha256sum 或 shasum，无法校验下载文件"
   fi
 }
 
@@ -100,7 +102,14 @@ download_binary() {
     rm -f "${tmp}"
     die "下载失败: ${base}/${asset}"
   fi
-  expected="$(curl -fsSL "${base}/SHA256SUMS" | awk -v a="${asset}" '{n=$2; sub(/^\*/, "", n); if (n == a) {print $1; exit}}')" || true
+  expected="$(curl -fsSL "${base}/SHA256SUMS" | awk -v a="${asset}" '{
+    h = tolower($1)
+    n = $2
+    sub(/\r$/, "", n)
+    sub(/^\*/, "", n)
+    sub(/^\.\//, "", n)
+    if (n == a && h ~ /^[0-9a-f]{64}$/) { print h; exit }
+  }')" || true
   if [[ -z "${expected}" || "$(sha256_of "${tmp}")" != "${expected}" ]]; then
     rm -f "${tmp}"
     die "校验失败: ${asset}"
@@ -111,14 +120,34 @@ download_binary() {
 
 # ---------- 配置文件（KEY=VALUE，每行一项） ----------
 
-# write_conf FILE KEY=VALUE...：Linux 写 systemd EnvironmentFile 的引号格式，macOS 写原值。
-write_conf() {
-  local file="$1"
-  shift
-  mkdir -p "$(dirname "${file}")"
+# write_secret_file FILE VALUE：以 0600 权限原子写入单行密钥/标识文件。
+write_secret_file() {
+  local file="$1" value="$2" dir tmp
+  dir="$(dirname "${file}")"
+  mkdir -p "${dir}"
+  tmp="$(mktemp "${dir}/.$(basename "${file}").XXXXXX")"
   (
     umask 077
-    : >"${file}"
+    printf '%s\n' "${value}" >"${tmp}"
+    chmod 600 "${tmp}"
+  ) || {
+    rm -f "${tmp}"
+    return 1
+  }
+  mv -f "${tmp}" "${file}"
+}
+
+# write_conf FILE KEY=VALUE...：Linux 写 systemd EnvironmentFile 的引号格式，macOS 写原值，均以 0600 原子落盘。
+write_conf() {
+  local file="$1" dir tmp
+  shift
+  dir="$(dirname "${file}")"
+  mkdir -p "${dir}"
+  tmp="$(mktemp "${dir}/.$(basename "${file}").XXXXXX")"
+  (
+    umask 077
+    : >"${tmp}"
+    chmod 600 "${tmp}"
     local pair key value
     for pair in "$@"; do
       key="${pair%%=*}"
@@ -127,25 +156,49 @@ write_conf() {
         value="${value//\\/\\\\}"
         value="${value//\"/\\\"}"
         value="${value//\$/\\\$}"
-        printf '%s="%s"\n' "${key}" "${value}" >>"${file}"
+        printf '%s="%s"\n' "${key}" "${value}" >>"${tmp}"
       else
-        printf '%s=%s\n' "${key}" "${value}" >>"${file}"
+        printf '%s=%s\n' "${key}" "${value}" >>"${tmp}"
       fi
     done
-  )
+  ) || {
+    rm -f "${tmp}"
+    return 1
+  }
+  mv -f "${tmp}" "${file}"
 }
 
 read_conf() {
-  local file="$1" key="$2" value
+  local file="$1" key="$2" value=""
   [[ -f "${file}" ]] || return 0
-  value="$(sed -n "s/^${key}=//p" "${file}" | head -n 1)"
-  if [[ "${value}" == \"*\" ]]; then
+  value="$(awk -v k="${key}=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "${file}")"
+  if [[ "${#value}" -ge 2 && "${value}" == \"*\" ]]; then
     value="${value:1:${#value}-2}"
     value="${value//\\\$/\$}"
     value="${value//\\\"/\"}"
     value="${value//\\\\/\\}"
   fi
-  echo "${value}"
+  printf '%s\n' "${value}"
+}
+
+read_json_string_field() {
+  local file="$1" field="$2"
+  [[ -f "${file}" ]] || return 0
+  awk -v key="\"${field}\"" '
+    {
+      pos = index($0, key)
+      if (pos > 0) {
+        rest = substr($0, pos + length(key))
+        if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          val = substr(rest, RSTART, RLENGTH)
+          sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
+          sub(/"$/, "", val)
+          print val
+          exit
+        }
+      }
+    }
+  ' "${file}"
 }
 
 # ---------- 服务管理 ----------
@@ -196,7 +249,9 @@ EOF
     env+="    <key>$(xml_escape "${pair%%=*}")</key><string>$(xml_escape "${pair#*=}")</string>"$'\n'
   done
   mkdir -p "${LAUNCHD_DIR}" "${LOG_DIR}"
-  cat >"${plist}" <<EOF
+  (
+    umask 077
+    cat >"${plist}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -213,6 +268,8 @@ ${env}  </dict>
 </dict>
 </plist>
 EOF
+    chmod 600 "${plist}"
+  )
   launchctl bootout "${LAUNCHD_DOMAIN}" "${plist}" >/dev/null 2>&1 || true
   # bootout 是异步的，旧实例未卸载完时 bootstrap 会失败，稍等重试。
   local i
@@ -281,8 +338,8 @@ install_server() {
 
   local admin_path="" admin_user=""
   if [[ -f "${data_dir}/state.json" ]]; then
-    admin_path="$(sed -n 's/.*"admin_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${data_dir}/state.json" | head -n 1)"
-    admin_user="$(sed -n 's/.*"admin_user"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${data_dir}/state.json" | head -n 1)"
+    admin_path="$(read_json_string_field "${data_dir}/state.json" "admin_path")"
+    admin_user="$(read_json_string_field "${data_dir}/state.json" "admin_user")"
   fi
   echo
   echo "CyberMonitor Server ${version} 已安装并启动"
@@ -301,6 +358,7 @@ uninstall_server() {
   data_dir="$(read_conf "${CONF_DIR}/server.conf" CM_DATA_DIR)"
   data_dir="${data_dir:-$(default_data_dir)}"
   remove_service server
+  rm -rf "${INSTALL_DIR}"/.cm-update-* "${INSTALL_DIR}"/.download.*
   rm -f "${INSTALL_DIR}/cyber-monitor-server" "${INSTALL_DIR}/cyber-monitor-server.backup" "${CONF_DIR}/server.conf"
   if [[ "${keep_data}" == "1" ]]; then
     echo "已保留数据目录: ${data_dir}"
@@ -363,13 +421,20 @@ ensure_smartmontools() {
 }
 
 install_agent() {
-  local server_url="${1%/}" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version
+  local server_url="$1" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version
+  while [[ "${server_url}" == */ ]]; do
+    server_url="${server_url%/}"
+  done
   [[ -n "${server_url}" ]] || die "缺少 --server-url"
   [[ -n "${token}" ]] || die "缺少 --agent-token"
   local id_file="${INSTALL_DIR}/.cybermonitor-node-id"
   local token_file="${INSTALL_DIR}/.cybermonitor-agent-token"
   if [[ -z "${node_id}" && -f "${id_file}" ]]; then
-    node_id="$(head -n 1 "${id_file}" | tr -d '\r\n')"
+    local bom
+    bom="$(printf '\357\273\277')"
+    node_id="$(awk 'NR == 1 { gsub(/\r/, ""); print; exit }' "${id_file}")"
+    node_id="${node_id#${bom}}"
+    node_id="$(printf '%s\n' "${node_id}" | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }')"
   fi
   if [[ -z "${node_id}" ]]; then
     node_id="node-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
@@ -387,11 +452,8 @@ install_agent() {
 
   download_binary agent "${version}"
   ensure_smartmontools
-  (
-    umask 077
-    printf '%s\n' "${node_id}" >"${id_file}"
-    printf '%s\n' "${node_token}" >"${token_file}"
-  )
+  write_secret_file "${id_file}" "${node_id}"
+  write_secret_file "${token_file}" "${node_token}"
   local env=("CM_SERVER_URL=${server_url}" "CM_NODE_ID_FILE=${id_file}" "CM_AGENT_TOKEN_FILE=${token_file}")
   [[ -z "${net_iface}" ]] || env+=("CM_NET_IFACE=${net_iface}")
   [[ "${disable_update}" != "1" ]] || env+=("CM_DISABLE_UPDATE=1")
@@ -403,6 +465,7 @@ install_agent() {
 
 uninstall_agent() {
   remove_service agent
+  rm -rf "${INSTALL_DIR}"/.cm-update-* "${INSTALL_DIR}"/.download.*
   rm -f "${INSTALL_DIR}/cyber-monitor-agent" "${INSTALL_DIR}/cyber-monitor-agent.backup" "${CONF_DIR}/agent.conf" \
     "${INSTALL_DIR}/.cybermonitor-node-id" "${INSTALL_DIR}/.cybermonitor-agent-token"
   rmdir "${CONF_DIR}" "${INSTALL_DIR}" 2>/dev/null || true

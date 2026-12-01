@@ -154,24 +154,44 @@ Running `one-click.sh` or `one-click.ps1` without arguments launches an interact
 
 ### Server Flags & Environment Variables
 
-For script installations, edit `/etc/cybermonitor/server.conf` and restart the service. Run with `-h` for the complete flag list.
+For script installations, edit `/etc/cybermonitor/server.conf` and restart the service. Run with `-h` for the built-in help text.
 
 | Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `-listen` | `CM_LISTEN` | `:25012` | Unified listen address for the status page, admin console, and agents |
-| `-data-dir` | `CM_DATA_DIR` | `./data` | Data and time-series storage directory |
-| `-public-listen` | `CM_PUBLIC_LISTEN` | — | Serve the status page and agent ingress on a separate port so the admin console can remain private |
-| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-*` headers from a reverse proxy (required for accurate client IPs behind a proxy) |
+| `-listen` | `CM_LISTEN` | `:25012` | Admin / unified listen address (bare port numbers are auto-prefixed with `:`) |
+| `-public-listen` | `CM_PUBLIC_LISTEN` | — | Optional separate listen address/port for the public status page and agent ingress |
+| `-data-dir` | `CM_DATA_DIR` | `./data` (`/data` in Docker) | State (`state.json`) and time-series storage directory |
+| `-admin-user` | `CM_ADMIN_USER` | `admin` | Initial admin username (applied when initializing `state.json`) |
+| `-admin-pass` | `CM_ADMIN_PASS` | Random | Initial admin password (applied on first start when `state.json` does not exist) |
 | `-admin-path` | `CM_ADMIN_PATH` | Random | Custom admin console path |
+| `-jwt-secret` | `CM_JWT_SECRET` | Random | JWT signing secret for admin sessions |
+| `-agent-token` | `CM_AGENT_TOKEN` | Random | Bootstrap registration token for onboarding agents |
+| `-trust-proxy-headers` | `CM_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-*` headers from a reverse proxy (enable when behind Nginx/Caddy) |
+| `-reset-password` | — | `false` | Reset the stored admin password in `-data-dir` and print the new credentials, then exit |
+| `-version` | — | `false` | Print version, commit, and build time, then exit |
+
+> **Docker runtime variables (Server & Agent)**: `CM_DEPLOY_MODE` (`docker` / `binary`), `CM_ENABLE_DOCKER_UPDATE` (`1` to opt-in to Docker-managed one-click updates with `/var/run/docker.sock` mounted), `CM_DOCKER_SOCKET` (default `/var/run/docker.sock`), `CM_RUNTIME_USER` (entrypoint runtime user, default `cm`; set `root` for host SMART access), and `CM_CONTAINER_ID` (optional container ID override).
 
 ### Agent Flags & Environment Variables
 
-| Flag | Environment Variable | Description |
-|---|---|---|
-| `-server-url` | `CM_SERVER_URL` | Control server endpoint (prefers gRPC, falls back to HTTP automatically) |
-| `-agent-token` | `CM_AGENT_TOKEN` | Bootstrap registration token (exchanged for an isolated per-node token on enrollment) |
-| `-net-iface` | `CM_NET_IFACE` | Comma-separated list of network interfaces to measure |
-| `-disable-update` | `CM_DISABLE_UPDATE` | Ignore remote update instructions issued by the server |
+| Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `-server-url` | `CM_SERVER_URL` | *(required)* | Control server public ingress URL (prefers gRPC, falls back to HTTP with periodic gRPC recovery) |
+| `-agent-token` | `CM_AGENT_TOKEN` | — | Bootstrap registration token (exchanged for an isolated per-node token on enrollment) |
+| `-agent-token-file` | `CM_AGENT_TOKEN_FILE` | `~/.cybermonitor-agent-token` | Persistence file for the node's dedicated token (`0600`) |
+| `-node-id` | `CM_NODE_ID` | Auto | Explicit stable node ID (overrides `-node-id-file` and host fingerprint) |
+| `-node-id-file` | `CM_NODE_ID_FILE` | `~/.cybermonitor-node-id` | Persistence file for the node ID (`0600`) |
+| `-node-name` | `CM_NODE_NAME` | System hostname | Node name reported to the server |
+| `-node-alias` | `CM_NODE_ALIAS` | — | Initial display alias (seeded on first report; server-managed afterward) |
+| `-node-group` | `CM_NODE_GROUP` | — | Initial node group (seeded on first report if matching a configured group) |
+| `-interval` | `CM_INTERVAL` | `1s` | Metrics collection and reporting interval |
+| `-net-iface` | `CM_NET_IFACE` | Auto | Comma-separated list of network interfaces to measure (overrides automatic virtual-interface filtering) |
+| `-net-tests` | `CM_NET_TESTS` | — | Local network probe targets (comma-separated: `host[:port]`, `icmp:host`, `tcp:host[:port]`, `Name@target`, or `"Name target"`; fallback when server has none configured) |
+| `-test-interval` | `CM_TEST_INTERVAL` | `5s` | Default network probe interval |
+| `-allow-private-remote-tests` | `CM_ALLOW_PRIVATE_REMOTE_TESTS` | `false` | Allow server-pushed network probe targets resolving to private/reserved IPs |
+| `-disable-update` | `CM_DISABLE_UPDATE` | `false` | Reject remote update instructions issued by the server |
+| `-host-root` | `CM_HOST_ROOT` | `/host` | Mounted host root path inside Docker containers (`-v /:/host:ro`) |
+| `-version` | — | `false` | Print version, commit, and build time, then exit |
 
 ## Reverse Proxy
 

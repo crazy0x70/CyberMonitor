@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,7 +23,19 @@ const (
 	windowsConnQueryTimeout = 2 * time.Second
 )
 
-func readConnectionCounts() (int, int) {
+var netstatPathOnce = sync.OnceValue(func() string {
+	if path, err := exec.LookPath("netstat"); err == nil && path != "" {
+		return path
+	}
+	for _, candidate := range []string{"/usr/sbin/netstat", "/usr/bin/netstat"} {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return "netstat"
+})
+
+func readConnectionCounts(_ string) (int, int, bool) {
 	switch runtime.GOOS {
 	case "darwin", "freebsd":
 		return readNetstatConnectionCounts()
@@ -31,7 +44,7 @@ func readConnectionCounts() (int, int) {
 		defer cancel()
 		conns, err := gnet.ConnectionsWithContext(ctx, "inet")
 		if err != nil {
-			return 0, 0
+			return 0, 0, false
 		}
 		tcpConns, udpConns := 0, 0
 		for _, conn := range conns {
@@ -42,42 +55,35 @@ func readConnectionCounts() (int, int) {
 				udpConns++
 			}
 		}
-		return tcpConns, udpConns
+		return tcpConns, udpConns, true
 	default:
 		ctx, cancel := context.WithTimeout(context.Background(), windowsConnQueryTimeout)
 		defer cancel()
 		tcpConns, udpConns := 0, 0
+		ok := false
 		if conns, err := gnet.ConnectionsWithContext(ctx, "tcp"); err == nil {
 			tcpConns = len(conns)
+			ok = true
 		}
 		if conns, err := gnet.ConnectionsWithContext(ctx, "udp"); err == nil {
 			udpConns = len(conns)
+			ok = true
 		}
-		return tcpConns, udpConns
+		return tcpConns, udpConns, ok
 	}
 }
 
-func readNetstatConnectionCounts() (int, int) {
-	netstatPath := "netstat"
-	if path, err := exec.LookPath("netstat"); err == nil && path != "" {
-		netstatPath = path
-	} else {
-		for _, candidate := range []string{"/usr/sbin/netstat", "/usr/bin/netstat"} {
-			if _, err := os.Stat(candidate); err == nil {
-				netstatPath = candidate
-				break
-			}
-		}
-	}
+func readNetstatConnectionCounts() (int, int, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), bsdNetstatTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, netstatPath, "-an")
+	cmd := exec.CommandContext(ctx, netstatPathOnce(), "-an")
 	cmdutil.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, 0
+		return 0, 0, false
 	}
-	return parseNetstatConnectionCounts(string(out))
+	tcp, udp := parseNetstatConnectionCounts(string(out))
+	return tcp, udp, true
 }
 
 func parseNetstatConnectionCounts(raw string) (int, int) {

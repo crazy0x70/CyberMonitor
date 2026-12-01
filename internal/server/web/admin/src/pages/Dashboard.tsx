@@ -1,20 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Server } from "lucide-react";
+import { Badge, Banner, Button, LayerCard, Meter, Tabs } from "@cloudflare/kumo";
+import { WarningCircleIcon } from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import { AdminDataTable, type AdminDataTableColumn } from "@/components/admin-data-table";
-import {
-  adminGroupedCardClass,
-  adminGroupedCardRowClass,
-} from "@/components/admin-section-panel";
-import { Button } from "@/components/ui/button";
-import {
-  adminPrimaryButtonClass,
-  adminSegmentedItemActiveClass,
-  adminSegmentedItemClass,
-  adminSegmentedItemInactiveClass,
-  adminSegmentedTrackClass,
-} from "@/lib/admin-ui";
+import { adminGroupedCardRowClass } from "@/components/admin-section-panel";
+import { isLoopbackAgentHost } from "@/lib/agent-install";
 import {
   fetchProbesOverview,
   fetchSystemStatus,
@@ -59,7 +50,7 @@ const PROBES_OVERVIEW_POLL_MS = 60_000;
 
 // F7 首页行距：与 adminPageShellClass 同宽限，行距收紧到 24px（信息密度高于设置页）。
 const dashboardShellClass =
-  "mx-auto w-full max-w-[1200px] space-y-6 text-slate-900 dark:text-neutral-100";
+  "mx-auto w-full max-w-[1200px] space-y-6 text-kumo-default";
 
 // =====================================================================
 // F7 前端派生（纯函数，evolution_log §5 F7 测试第 3 条）：
@@ -260,63 +251,47 @@ function formatByteRate(bytesPerSec: number | null | undefined) {
 
 function resourceUsageToneClass(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) {
-    return "text-[var(--label-3)]";
+    return "text-kumo-subtle";
   }
   if (value >= 85) {
-    return "text-[var(--danger-text)] font-semibold";
+    return "text-kumo-danger font-semibold";
   }
   if (value >= 60) {
-    return "text-[var(--warn-text)] font-medium";
+    return "text-kumo-warning font-medium";
   }
-  return "text-[var(--label-1)]";
+  return "text-kumo-default";
 }
 
 // 可用率配色（F7：<95% danger，<99% warn，≥99% 常规）。
 function availabilityToneClass(value: number | undefined) {
   if (value == null || !Number.isFinite(value)) {
-    return "text-[var(--label-1)]";
+    return "text-kumo-default";
   }
   if (value < 95) {
-    return "text-[var(--danger-text)]";
+    return "text-kumo-danger";
   }
   if (value < 99) {
-    return "text-[var(--warn-text)]";
+    return "text-kumo-warning";
   }
-  return "text-[var(--label-1)]";
+  return "text-kumo-default";
 }
 
-// =====================================================================
-// 资源热点进度条：同前台 .summary-bar / .summary-fill 样式（styles.css P-08/P-04）
-// —— 6px 轨道 --meter-track、左圆右平切填充、按指标取 --meter-* 渐变、≥90% 转
-// --meter-hot，末端丝带拖尾 + 流动高光（prefers-reduced-motion 时静止）。
-// =====================================================================
-
-const DASHBOARD_METER_STYLE = `
-.cm-dashboard-meter {
-  position: relative;
-  height: 6px;
-  border-radius: var(--r-full);
-  background: var(--meter-track);
-  overflow: hidden;
-}
-.cm-dashboard-meter-fill {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  border-radius: 999px;
-  transform-origin: left center;
-  transition: transform var(--dur-3) var(--ease-out);
-}
-`;
-
-// 与前台 P-04 第 3 条同源：渐变末端色作为丝带拖尾的 currentColor；≥90% hot（前台 data-level 语义）。
 const RESOURCE_METRIC_META: Record<
   DashboardResourceMetric,
-  { label: string; meter: string; endColor: string }
+  { label: string; indicatorClass: string }
 > = {
-  cpu: { label: "CPU", meter: "var(--meter-cpu)", endColor: "#0a64ff" },
-  mem: { label: "内存", meter: "var(--meter-mem)", endColor: "#1fa855" },
-  disk: { label: "磁盘", meter: "var(--meter-disk)", endColor: "#ff8a1f" },
+  cpu: {
+    label: "CPU",
+    indicatorClass: "from-kumo-info via-kumo-info to-kumo-info",
+  },
+  mem: {
+    label: "内存",
+    indicatorClass: "from-kumo-success via-kumo-success to-kumo-success",
+  },
+  disk: {
+    label: "磁盘",
+    indicatorClass: "from-kumo-warning via-kumo-warning to-kumo-warning",
+  },
 };
 
 const PROBE_HOT_LEVEL_PCT = 90;
@@ -328,7 +303,7 @@ const PROBE_RANGE_OPTIONS: ReadonlyArray<{ value: ProbeOverviewRange; label: str
 
 // =====================================================================
 // KPI 卡（F7 第一行）：数字 22px/600 UI 字体 + tabular-nums（A-08 规则，
-// 计数和百分比不用 data-text）；在线率 / 离线率下方带 3px 细条。
+// 计数和百分比不用 data-text）；在线率下方带 3px 细条。
 // =====================================================================
 
 function DashboardKpiCard({
@@ -346,62 +321,60 @@ function DashboardKpiCard({
   sub: ReactNode;
   barTone?: "ok" | "danger";
   barPct?: number | null;
-  // A-10：数字颜色覆盖（如「告警中」数值 > 0 时用 --danger）。
+  // A-10：数字颜色覆盖（如「告警中」数值 > 0 时用 danger）。
   valueClassName?: string;
-  // A-10：整卡可点击（如跳转告警策略页）。传入时按按钮语义渲染（键盘 Enter /
-  // 空格触发），模式与渠道列表行一致。
+  // A-10：整卡可点击（如跳转告警策略页）。
   onClick?: () => void;
   className?: string;
 }) {
-  const clickable = Boolean(onClick);
-  return (
-    <div
-      role={clickable ? "button" : undefined}
-      tabIndex={clickable ? 0 : undefined}
-      onClick={onClick}
-      onKeyDown={
-        clickable
-          ? (event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                onClick?.();
-              }
-            }
-          : undefined
-      }
-      className={cn(
-        // 卡片配方与 AdminMetricStrip 同源：--surface-raised + 上沿内高光 + --shadow-1
-        "flex min-w-0 flex-col gap-2 rounded-[var(--r-lg)] border border-[var(--hairline)] bg-[var(--surface-raised)] px-4 py-[14px] shadow-[inset_0_1px_0_var(--glass-edge),var(--shadow-1)]",
-        clickable &&
-          "cursor-pointer outline-none transition-colors duration-[var(--dur-2)] hover:border-[var(--hairline-strong)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]",
-        className,
-      )}
-    >
-      <span className="truncate text-[var(--label-3)] [font:var(--t-caption)] tracking-[var(--t-caption-ls)]">
+  const cardClass = cn(
+    "flex min-w-0 flex-col gap-2 px-4 py-3.5 text-left",
+    onClick &&
+      "cursor-pointer outline-none transition-[background-color,box-shadow] duration-150 hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand",
+    className,
+  );
+  const content = (
+    <>
+      <span className="truncate text-xs font-medium text-kumo-subtle">
         {label}
       </span>
       <span
         className={cn(
-          "text-[22px] font-semibold leading-none tracking-[-0.015em] tabular-nums text-[var(--label-1)] [font-family:var(--font-ui)]",
+          "text-[22px] font-semibold leading-none tracking-[-0.015em] tabular-nums text-kumo-strong",
           valueClassName,
         )}
       >
         {value}
       </span>
       {barTone ? (
-        <span className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--meter-track)]">
+        <span className="h-[3px] w-full overflow-hidden rounded-full bg-kumo-fill">
           <span
-            className="block h-full w-full origin-left rounded-full [transition:transform_var(--dur-2)_var(--ease-out)]"
+            className={cn(
+              "block h-full w-full origin-left rounded-full transition-transform duration-200 ease-out",
+              barTone === "ok" ? "bg-kumo-success" : "bg-kumo-danger",
+            )}
             style={{
               transform: `scaleX(${Math.min(100, Math.max(0, barPct ?? 0)) / 100})`,
-              background: barTone === "ok" ? "var(--ok)" : "var(--danger)",
             }}
           />
         </span>
       ) : null}
-      <span className="text-xs leading-relaxed text-[var(--label-3)] tabular-nums">{sub}</span>
-    </div>
+      <span className="text-xs leading-relaxed text-kumo-subtle tabular-nums">{sub}</span>
+    </>
   );
+
+  if (onClick) {
+    return (
+      <LayerCard
+        render={<button type="button" onClick={onClick} />}
+        className={cardClass}
+      >
+        {content}
+      </LayerCard>
+    );
+  }
+
+  return <LayerCard className={cardClass}>{content}</LayerCard>;
 }
 
 // 估算节点名展示宽度（px）：用于将列标题「节点名称」在左对齐的最长节点名宽度内居中。
@@ -451,15 +424,16 @@ function buildNodeOverviewColumns(
       align: "left",
       render: (row) => (
         <span
-          className="flex items-center gap-2 text-left text-sm font-medium text-[var(--label-1)]"
+          className="flex items-center gap-2 text-left text-sm font-medium text-kumo-default"
           style={{ maxWidth: `${nodeBlockWidthPx}px` }}
           title={row.nodeName}
+          data-admin-i18n-skip=""
         >
           <span
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              row.online ? "bg-[var(--ok)]" : "bg-[var(--label-4)]",
+              row.online ? "bg-kumo-success" : "bg-kumo-interact",
             )}
           />
           <span className="truncate">{row.nodeName}</span>
@@ -501,7 +475,7 @@ function buildNodeOverviewColumns(
       label: "实时带宽",
       align: "center",
       render: (row) => (
-        <span className="text-[13px] tabular-nums text-[var(--label-2)]">
+        <span className="text-[13px] tabular-nums text-kumo-subtle">
           {row.online
             ? `↑ ${formatByteRate(row.txBytesPerSec)} · ↓ ${formatByteRate(row.rxBytesPerSec)}`
             : "—"}
@@ -514,16 +488,16 @@ function buildNodeOverviewColumns(
       align: "center",
       render: (row) =>
         row.online ? (
-          <span className="text-[13px] tabular-nums text-[var(--label-2)]">
+          <span className="text-[13px] tabular-nums text-kumo-subtle">
             {formatUptimeZh(row.uptimeSec)}
           </span>
         ) : (
-          <span className="text-[13px] font-medium text-[var(--danger-text)]">离线</span>
+          <Badge variant="error">离线</Badge>
         ),
     },
     {
       key: "availability",
-      label: "在线率",
+      label: "可用率",
       align: "center",
       render: (row) => (
         <span
@@ -644,9 +618,11 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
   // 节点数据尚未就绪时保持原仪表盘，避免已有节点时闪现引导卡。
   const isEmptyNodes = nodeKpis.total === 0;
   const showOnboarding = nodesLoaded && isEmptyNodes;
-  // 推断地址同样算「可接入」：未配置时服务端会按当前访问地址给出合法 URL。
+  // 已显式配置地址，或服务端推断地址为非回环地址时才视为「可直接用于远程节点接入」。
+  const configuredEndpoint = settings?.agent_endpoint?.trim() || "";
+  const suggestedEndpoint = settings?.agent_endpoint_suggestion?.trim() || "";
   const endpointReady = Boolean(
-    settings?.agent_endpoint?.trim() || settings?.agent_endpoint_suggestion?.trim(),
+    configuredEndpoint || (suggestedEndpoint && !isLoopbackAgentHost(suggestedEndpoint)),
   );
   const hotspots = useMemo(() => deriveDashboardResourceHotspots(nodes), [nodes]);
   const nodeHealthRows = useMemo(
@@ -664,7 +640,7 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
 
   // 「告警中」与「主控负载」状态降级文案
   const statusStale = systemStatusError;
-  const staleLabel = <span className="text-[var(--warn-text)]">数据可能已过期</span>;
+  const staleLabel = <span className="text-kumo-warning">数据可能已过期</span>;
   const loadKpiSub: ReactNode = systemStatus
     ? statusStale
       ? staleLabel
@@ -672,16 +648,16 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
           systemStatus.uptime_sec,
         )}`
     : statusStale
-      ? <span className="text-[var(--warn-text)]">状态不可用</span>
+      ? <span className="text-kumo-warning">状态不可用</span>
       : "--";
 
-  // 页头实时指示严格由 WS 连接状态驱动：断线 / 建连中不再显示健康态。
-  const liveIndicator =
+  // 页头实时指示严格由 WS 连接状态驱动：静态状态点 + 文字，避免无意义呼吸动画。
+  const liveIndicator: { variant: "success" | "neutral" | "warning"; label: string } =
     liveStatus === "open"
-      ? { dotClass: "bg-[var(--ok)] animate-pulse", label: "实时" }
+      ? { variant: "success", label: "实时" }
       : liveStatus === "connecting"
-        ? { dotClass: "bg-[var(--label-4)]", label: "连接中" }
-        : { dotClass: "bg-[var(--warn)]", label: "连接中断" };
+        ? { variant: "neutral", label: "连接中" }
+        : { variant: "warning", label: "连接中断" };
 
   const firingCount = systemStatus?.alerts?.firing ?? 0;
   const alertingValue = systemStatus ? String(firingCount) : "--";
@@ -692,25 +668,20 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
         ? `涉及 ${systemStatus.alerts?.nodes ?? 0} 台节点`
         : "一切正常"
     : statusStale
-      ? <span className="text-[var(--warn-text)]">状态不可用</span>
+      ? <span className="text-kumo-warning">状态不可用</span>
       : "加载中…";
 
   return (
     <div className={dashboardShellClass}>
-      <style>{DASHBOARD_METER_STYLE}</style>
-
-      {/* F7 页头：h1「首页」+ 右侧「实时 · 时间」（6px 呼吸绿点）；断线 / 建连中
-          切换为琥珀 / 中性静态点，时钟保留。 */}
+      {/* F7 页头：h1「首页」+ 右侧「实时 · 时间」状态徽标与时钟。 */}
       <AdminPageHeader
         as="section"
         title="首页"
         actions={
-          <span className="flex items-center gap-2 text-[13px] text-[var(--label-3)]">
-            <span
-              aria-hidden="true"
-              className={cn("size-1.5 shrink-0 rounded-full", liveIndicator.dotClass)}
-            />
-            <span>{liveIndicator.label}</span>
+          <span className="flex items-center gap-2 text-[13px] text-kumo-subtle">
+            <Badge variant={liveIndicator.variant} appearance="dot">
+              {liveIndicator.label}
+            </Badge>
             <span aria-hidden="true">·</span>
             <span className="data-text tabular-nums">{clockText}</span>
           </span>
@@ -719,79 +690,75 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
 
       {/* 零节点首次使用：说明当前处于“尚未接入”状态，并给出一条可执行的下一步。 */}
       {showOnboarding ? (
-        <section
-          aria-label="接入引导"
-          className="flex flex-wrap items-center gap-4 rounded-[var(--r-lg)] border border-[var(--hairline)] bg-[var(--surface-raised)] px-4 py-4 shadow-[inset_0_1px_0_var(--glass-edge),var(--shadow-1)] sm:px-5"
+        <LayerCard
+          render={<section aria-label="接入引导" />}
+          className="flex flex-wrap items-center gap-4 px-4 py-4 sm:px-5"
         >
-          <span
-            aria-hidden="true"
-            className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent-tint)] text-[var(--accent-text)]"
-          >
-            <Server className="h-5 w-5" />
-          </span>
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold text-[var(--label-1)]">还没有节点接入</p>
-            <p className="mt-1 text-[13px] leading-relaxed text-[var(--label-2)]">
+            <p className="text-sm font-semibold text-kumo-default">还没有节点接入</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-kumo-subtle">
               {endpointReady
                 ? "在「节点管理」复制接入命令，到目标服务器运行即可完成接入。"
                 : "先在「基础设置 → 接入配置」填写 Agent 对接地址，再复制接入命令。"}
             </p>
           </div>
           <Button
-            className={cn(adminPrimaryButtonClass, "h-11 w-full shrink-0 sm:h-9 sm:w-auto")}
+            variant="primary"
+            className="h-11 w-full shrink-0 justify-center sm:h-9 sm:w-auto"
             onClick={() =>
               onNavigate(endpointReady ? "servers" : "settings", endpointReady ? null : "agent")
             }
           >
             {endpointReady ? "去接入节点" : "填写对接地址"}
           </Button>
-        </section>
+        </LayerCard>
       ) : null}
 
       {/* 零节点时隐藏 KPI / 连通性 / 资源热点：它们此时全是空占位，会把真正的
           接入引导挤到首屏之外；只保留引导卡与主控状态。 */}
       {/* 第一行：4 张 KPI 卡（12 列网格、每张 3 列；手机单列）。 */}
       {!showOnboarding ? (
-      <section
-        aria-label="总览"
-        className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12"
-      >
-        <DashboardKpiCard
-          className="lg:col-span-3"
-          label="在线率"
-          value={formatDashboardPercent(nodeKpis.onlineRatePct)}
-          sub={`${nodeKpis.online} / ${nodeKpis.total} 在线`}
-          barTone="ok"
-          barPct={nodeKpis.onlineRatePct}
-        />
-        {/* A-10：第二张 KPI 改为「告警中」（原「离线率」与在线率互为补数，已删除）。
-            数值来自 system/status 的 alerts 聚合；> 0 时数字用 --danger，整卡
-            可点击跳转告警策略页。 */}
-        <DashboardKpiCard
-          className="lg:col-span-3"
-          label="告警中"
-          value={alertingValue}
-          sub={alertingSub}
-          valueClassName={firingCount > 0 ? "text-[var(--danger-text)]" : undefined}
-          onClick={() => onNavigate("alerts", "policy")}
-        />
-        <DashboardKpiCard
-          className="lg:col-span-3"
-          label="网络概览"
-          value={nodesLoaded ? formatByteRate(trafficKpis.totalBytesPerSec) : "--"}
-          sub={
-            nodesLoaded
-              ? `↑ ${formatByteRate(trafficKpis.txBytesPerSec)} · ↓ ${formatByteRate(trafficKpis.rxBytesPerSec)}`
-              : "--"
-          }
-        />
-        <DashboardKpiCard
-          className="lg:col-span-3"
-          label="主控负载"
-          value={formatDashboardPercent(systemStatus?.process?.cpu_percent)}
-          sub={loadKpiSub}
-        />
-      </section>
+        <section
+          aria-label="总览"
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12"
+        >
+          <DashboardKpiCard
+            className="lg:col-span-3"
+            label="在线率"
+            value={formatDashboardPercent(nodeKpis.onlineRatePct)}
+            sub={`${nodeKpis.online} / ${nodeKpis.total} 在线`}
+            barTone="ok"
+            barPct={nodeKpis.onlineRatePct}
+            onClick={() => onNavigate("servers")}
+          />
+          {/* A-10：第二张 KPI 改为「告警中」（原「离线率」与在线率互为补数，已删除）。
+              数值来自 system/status 的 alerts 聚合；> 0 时数字用 danger，整卡
+              可点击跳转告警策略页。 */}
+          <DashboardKpiCard
+            className="lg:col-span-3"
+            label="告警中"
+            value={alertingValue}
+            sub={alertingSub}
+            valueClassName={firingCount > 0 ? "text-kumo-danger" : undefined}
+            onClick={() => onNavigate("alerts", "policy")}
+          />
+          <DashboardKpiCard
+            className="lg:col-span-3"
+            label="网络概览"
+            value={nodesLoaded ? formatByteRate(trafficKpis.totalBytesPerSec) : "--"}
+            sub={
+              nodesLoaded
+                ? `↑ ${formatByteRate(trafficKpis.txBytesPerSec)} · ↓ ${formatByteRate(trafficKpis.rxBytesPerSec)}`
+                : "--"
+            }
+          />
+          <DashboardKpiCard
+            className="lg:col-span-3"
+            label="主控负载"
+            value={formatDashboardPercent(systemStatus?.process?.cpu_percent)}
+            sub={loadKpiSub}
+          />
+        </section>
       ) : null}
 
       {/* 第二行：全宽 12 列「节点概览」（自然撑开、无内部纵向滚动条）。 */}
@@ -801,45 +768,38 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
           headerClassName="min-h-[52px] flex-wrap gap-y-2"
           title="节点概览"
           actions={
-            <div
-              role="group"
-              aria-label="时间范围"
-              className={cn(adminSegmentedTrackClass, "sm:w-auto")}
-            >
-              {PROBE_RANGE_OPTIONS.map((item) => (
-                <Button
-                  key={item.value}
-                  type="button"
-                  variant={null}
-                  aria-pressed={probeRange === item.value}
-                  className={cn(
-                    adminSegmentedItemClass,
-                    "sm:min-w-[64px] sm:flex-none",
-                    probeRange === item.value
-                      ? adminSegmentedItemActiveClass
-                      : adminSegmentedItemInactiveClass,
-                  )}
-                  onClick={() => setProbeRange(item.value)}
-                >
-                  {item.label}
-                </Button>
-              ))}
+            <div role="group" aria-label="时间范围">
+              <Tabs
+                variant="segmented"
+                size="sm"
+                tabs={PROBE_RANGE_OPTIONS.map((item) => ({
+                  value: item.value,
+                  label: item.label,
+                }))}
+                value={probeRange}
+                onValueChange={(nextValue) => setProbeRange(nextValue as ProbeOverviewRange)}
+              />
             </div>
           }
         >
           {probesError ? (
-            <div className="flex flex-wrap items-center gap-3 px-4 pb-2 text-[13px] text-[var(--label-2)]">
-              <span role="status">探测数据加载失败，请重试</span>
-              <Button
-                aria-label="重试加载探测数据"
-                className="h-7 px-2.5 text-xs dark:border-[var(--hairline-strong)] dark:bg-[rgba(255,255,255,0.12)]"
+            <div className="mb-3">
+              <Banner
+                variant="alert"
                 size="sm"
-                title="重试加载探测数据"
-                variant="outline"
-                onClick={() => setProbesReloadKey((current) => current + 1)}
-              >
-                重试
-              </Button>
+                icon={<WarningCircleIcon weight="fill" />}
+                description={<span role="status">探测数据加载失败，请重试</span>}
+                action={
+                  <Banner.Action
+                    variant="secondary"
+                    aria-label="重试加载探测数据"
+                    title="重试加载探测数据"
+                    onClick={() => setProbesReloadKey((current) => current + 1)}
+                  >
+                    重试
+                  </Banner.Action>
+                }
+              />
             </div>
           ) : null}
           <AdminDataTable
@@ -853,53 +813,72 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
         </AdminPanel>
       ) : null}
 
-      {/* 第三行：「资源热点」（12 列）：CPU / 内存 / 磁盘 ≥80% 的节点，进度条同前台样式。 */}
+      {/* 第三行：「资源热点」（12 列）：CPU / 内存 / 磁盘 ≥80% 的节点。 */}
       {!showOnboarding ? (
-      <AdminPanel title="资源热点" headerClassName="min-h-[52px] flex-nowrap">
-        <div className={adminGroupedCardClass}>
-          {hotspots.length === 0 ? (
-            <div className="px-5 py-8 text-center">
-              <p className="text-sm text-[var(--label-3)]">资源使用正常</p>
-              <p className="text-xs text-[var(--label-3)]">CPU、内存、磁盘使用率 ≥ 80% 的节点会显示在这里</p>
-            </div>
-          ) : (
-            hotspots.map((hotspot) => {
-              const meta = RESOURCE_METRIC_META[hotspot.metric];
-              const hot = hotspot.valuePct >= PROBE_HOT_LEVEL_PCT;
-              return (
-                <div key={`${hotspot.nodeId}:${hotspot.metric}`} className={cn(adminGroupedCardRowClass, "py-3.5")}>
-                  <div className="flex items-baseline justify-between gap-x-4">
-                    <div className="flex min-w-0 items-baseline gap-2">
-                      <span className="truncate text-sm font-medium text-[var(--label-1)]">
+        <AdminPanel title="资源热点" headerClassName="min-h-[52px] flex-nowrap">
+          <LayerCard>
+            {hotspots.length === 0 ? (
+              <div className="px-5 py-8 text-center">
+                <p className="text-sm text-kumo-subtle">资源使用正常</p>
+                <p className="text-xs text-kumo-subtle">CPU、内存、磁盘使用率 ≥ 80% 的节点会显示在这里</p>
+              </div>
+            ) : (
+              hotspots.map((hotspot) => {
+                const meta = RESOURCE_METRIC_META[hotspot.metric];
+                const hot = hotspot.valuePct >= PROBE_HOT_LEVEL_PCT;
+                return (
+                  <div
+                    key={`${hotspot.nodeId}:${hotspot.metric}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onNavigate("servers")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onNavigate("servers");
+                      }
+                    }}
+                    className={cn(
+                      adminGroupedCardRowClass,
+                      "cursor-pointer py-3.5 outline-none transition-colors duration-150 hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand",
+                    )}
+                  >
+                    <div className="flex items-baseline justify-between gap-x-4">
+                      <span
+                        className="truncate text-sm font-medium text-kumo-default"
+                        data-admin-i18n-skip=""
+                      >
                         {hotspot.nodeName}
                       </span>
-                      <span className="shrink-0 text-xs text-[var(--label-3)]">{meta.label}</span>
+                      <span
+                        className={cn(
+                          "shrink-0 text-[13px] font-semibold tabular-nums",
+                          hot ? "text-kumo-danger" : "text-kumo-warning",
+                        )}
+                      >
+                        {formatDashboardPercent(hotspot.valuePct)}
+                      </span>
                     </div>
-                    <span
-                      className={cn(
-                        "shrink-0 text-[13px] font-semibold tabular-nums",
-                        hot ? "text-[var(--danger-text)]" : "text-[var(--warn-text)]",
-                      )}
-                    >
-                      {formatDashboardPercent(hotspot.valuePct)}
-                    </span>
-                  </div>
-                  <div className="cm-dashboard-meter mt-2">
-                    <div
-                      className="cm-dashboard-meter-fill"
-                      style={{
-                        transform: `scaleX(${Math.min(100, Math.max(0, hotspot.valuePct)) / 100})`,
-                        background: hot ? "var(--meter-hot)" : meta.meter,
-                        color: hot ? "#e5383b" : meta.endColor,
-                      }}
+                    <Meter
+                      className="mt-1.5 gap-1.5"
+                      label={meta.label}
+                      value={Math.min(100, Math.max(0, hotspot.valuePct))}
+                      min={0}
+                      max={100}
+                      showValue={false}
+                      trackClassName="h-1.5 bg-kumo-fill"
+                      indicatorClassName={
+                        hot
+                          ? "from-kumo-danger via-kumo-danger to-kumo-danger"
+                          : meta.indicatorClass
+                      }
                     />
                   </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </AdminPanel>
+                );
+              })
+            )}
+          </LayerCard>
+        </AdminPanel>
       ) : null}
     </div>
   );

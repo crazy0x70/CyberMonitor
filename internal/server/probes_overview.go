@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cyber_monitor/internal/server/history"
@@ -66,9 +67,19 @@ type ProbeNodeOverview struct {
 	AvgLossPct      *float64 `json:"avg_loss_pct,omitempty"`
 }
 
+type probesOverviewFlight struct {
+	gen      uint64
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	response ProbesOverviewResponse
+	failed   bool
+}
+
 func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc {
 	var cacheMu sync.Mutex
 	cache := make(map[string]cachedProbesOverview, 2)
+	inFlight := make(map[string]*probesOverviewFlight, 2)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -89,41 +100,110 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		cacheMu.Unlock()
+		flight, joining := inFlight[rangeKey]
+		if joining && flight.gen == gen {
+			flight.waiters++
+			cacheMu.Unlock()
+		} else {
+			queryCtx, cancelQuery := context.WithTimeout(context.Background(), publicHistoryQueryTimeout)
+			flight = &probesOverviewFlight{
+				gen:     gen,
+				done:    make(chan struct{}),
+				cancel:  cancelQuery,
+				waiters: 1,
+			}
+			inFlight[rangeKey] = flight
+			cacheMu.Unlock()
 
-		response := ProbesOverviewResponse{
-			RangeKey: rangeKey,
-			From:     from.Unix(),
-			To:       to.Unix(),
-			Targets:  []ProbeTargetOverview{},
-			Nodes:    []ProbeNodeOverview{},
-		}
-		nodeIDs := store.AdminNodeIDs()
-		if len(nodeIDs) == 0 {
-			cacheMu.Lock()
-			if store.ProbesOverviewGen() == gen {
-				cache[rangeKey] = cachedProbesOverview{
-					response:  response,
-					expiresAt: time.Now().Add(probesOverviewCacheTTL),
-					gen:       gen,
+			go func(flight *probesOverviewFlight, queryCtx context.Context, rangeKey string, from, to time.Time, gen uint64) {
+				defer func() {
+					flight.cancel()
+					cacheMu.Lock()
+					if inFlight[rangeKey] == flight {
+						delete(inFlight, rangeKey)
+					}
+					cacheMu.Unlock()
+					close(flight.done)
+				}()
+
+				response, partialFailures, ok := computeProbesOverview(queryCtx, store, sem, rangeKey, from, to)
+				if !ok {
+					flight.failed = true
+					return
 				}
+				flight.response = response
+				if partialFailures == 0 {
+					cacheMu.Lock()
+					if store.ProbesOverviewGen() == gen {
+						cache[rangeKey] = cachedProbesOverview{
+							response:  response,
+							expiresAt: time.Now().Add(probesOverviewCacheTTL),
+							gen:       gen,
+						}
+					}
+					cacheMu.Unlock()
+				}
+			}(flight, queryCtx, rangeKey, from, to, gen)
+		}
+
+		select {
+		case <-flight.done:
+			if flight.failed {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "query probes overview failed"})
+				return
+			}
+			writeJSON(w, http.StatusOK, flight.response)
+		case <-r.Context().Done():
+			cacheMu.Lock()
+			flight.waiters--
+			if flight.waiters <= 0 {
+				flight.cancel()
 			}
 			cacheMu.Unlock()
-			writeJSON(w, http.StatusOK, response)
-			return
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "query probes overview failed"})
 		}
+	}
+}
 
-		// 总预算含排队时间（与公开历史接口同策略）：先起截止再等 semaphore，
-		// 避免「排队 + 查询」叠加超过 WriteTimeout。
-		queryCtx, cancelQuery := context.WithTimeout(r.Context(), publicHistoryQueryTimeout)
-		nodeStats := make(map[string]map[string]*history.NetworkOverviewStats, len(nodeIDs))
-		failed := 0
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		for _, nodeID := range nodeIDs {
-			wg.Add(1)
-			go func(nodeID string) {
-				defer wg.Done()
+func computeProbesOverview(
+	queryCtx context.Context,
+	store *Store,
+	sem chan struct{},
+	rangeKey string,
+	from, to time.Time,
+) (ProbesOverviewResponse, int, bool) {
+	response := ProbesOverviewResponse{
+		RangeKey: rangeKey,
+		From:     from.Unix(),
+		To:       to.Unix(),
+		Targets:  []ProbeTargetOverview{},
+		Nodes:    []ProbeNodeOverview{},
+	}
+	nodeIDs := store.AdminNodeIDs()
+	if len(nodeIDs) == 0 {
+		return response, 0, true
+	}
+
+	nodeStats := make(map[string]map[string]*history.NetworkOverviewStats, len(nodeIDs))
+	failed := 0
+	var mu sync.Mutex
+	var nextIdx atomic.Int64
+	workers := min(len(nodeIDs), probesOverviewConcurrency)
+	if workers < 1 {
+		workers = 1
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(nodeIDs) {
+					return
+				}
+				nodeID := nodeIDs[idx]
 				select {
 				case sem <- struct{}{}:
 				case <-queryCtx.Done():
@@ -132,61 +212,43 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 				stats, err := store.QueryNodeProbeOverviewStats(queryCtx, nodeID, from, to)
 				<-sem
 				if err != nil {
-					// 单节点失败不整体失败：记录后跳过该节点，聚合其余节点。
 					mu.Lock()
 					failed++
 					mu.Unlock()
-					log.Printf("probes overview 节点历史查询失败 node=%s: %v", nodeID, err)
-					return
+					if queryCtx.Err() == nil {
+						log.Printf("probes overview 节点历史查询失败 node=%s: %v", nodeID, err)
+					}
+					continue
 				}
 				mu.Lock()
 				nodeStats[nodeID] = stats
 				mu.Unlock()
-			}(nodeID)
-		}
-		wg.Wait()
-		// 在 cancel 之前读取 Err：cancel 本身会把 Err 置为 Canceled，先 cancel 再
-		// 判断会把所有请求都误判为超时。此处只关心预算是否真的耗尽（或客户端
-		// 断开），此时部分节点被跳过，聚合并不可信，如实返回 500。
-		ctxErr := queryCtx.Err()
-		cancelQuery()
-		if ctxErr != nil || failed == len(nodeIDs) {
-			// 全部节点查询失败（或预算耗尽）时如实报错，不返回会被误读为
-			// 「无探测数据」的空列表。
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "query probes overview failed"})
-			return
-		}
-
-		catalog := store.settingsTestCatalog()
-		response.Targets = aggregateProbeTargetOverviewStats(nodeStats)
-		// M-01（D-05）：按节点聚合，3a 目录过滤只作用于 nodes；targets 行为不变。
-		response.Nodes = aggregateProbeNodeOverviewStats(nodeStats, catalog)
-		// B-07：序列键中的 Name 已被规范化为小写，展示名用当前 TestCatalog 的
-		// 原始名称覆盖；目录中已删除的目标保持聚合名不变。
-		applyProbeCatalogDisplayNames(response.Targets, catalog)
-		cacheMu.Lock()
-		if store.ProbesOverviewGen() == gen {
-			cache[rangeKey] = cachedProbesOverview{
-				response:  response,
-				expiresAt: time.Now().Add(probesOverviewCacheTTL),
-				gen:       gen,
 			}
-		}
-		cacheMu.Unlock()
-		writeJSON(w, http.StatusOK, response)
+		}()
 	}
+	wg.Wait()
+	if queryCtx.Err() != nil || failed == len(nodeIDs) {
+		return ProbesOverviewResponse{}, failed, false
+	}
+
+	catalog := store.settingsTestCatalog()
+	response.Targets = aggregateProbeTargetOverviewStats(nodeStats)
+	// M-01（D-05）：按节点聚合，3a 目录过滤只作用于 nodes；targets 行为不变。
+	response.Nodes = aggregateProbeNodeOverviewStats(nodeStats, catalog)
+	// B-07：序列键中的 Name 已被规范化为小写，展示名用当前 TestCatalog 的
+	// 原始名称覆盖；目录中已删除的目标保持聚合名不变。
+	applyProbeCatalogDisplayNames(response.Targets, catalog)
+	return response, failed, true
 }
 
-// settingsTestCatalog 返回当前探测目录的切片拷贝（条目为值类型，浅拷贝即可）。
+// settingsTestCatalog 返回当前探测目录的深拷贝（包含 Scope）。
 func (s *Store) settingsTestCatalog() []TestCatalogItem {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if len(s.settings.TestCatalog) == 0 {
 		return nil
 	}
-	catalog := make([]TestCatalogItem, len(s.settings.TestCatalog))
-	copy(catalog, s.settings.TestCatalog)
-	return catalog
+	return cloneTestCatalog(s.settings.TestCatalog)
 }
 
 // probeCatalogKey 是探测目录的匹配键（B-07）：type + 小写 host + port。

@@ -1,31 +1,21 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Badge, Button, InputGroup, LayerCard, Tabs, type BadgeVariant } from "@cloudflare/kumo";
+import { CopyIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import { AdminMetricStrip } from "@/components/admin-metric-strip";
 import {
   AdminDataTable,
   type AdminDataTableColumn,
-  adminStatusBadgeClass,
   type AdminStatusBadgeTone,
 } from "@/components/admin-data-table";
 import { AdminDrawer } from "@/components/admin-drawer";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { AdminEmptyState } from "@/components/admin-empty-state";
 import { fetchAdminLogs } from "@/lib/admin-api";
 import type { AdminLogEntry, AdminLogLevel } from "@/lib/admin-types";
-import { getErrorMessage } from "@/lib/admin-format";
-import {
-  adminHelpTextClass,
-  adminInputClass,
-  adminPageShellClass,
-  adminSegmentedItemActiveClass,
-  adminSegmentedItemClass,
-  adminSegmentedItemInactiveClass,
-  adminSegmentedTrackClass,
-} from "@/lib/admin-ui";
-import { cn } from "@/lib/utils";
-import { Radio, Search } from "lucide-react";
-import { toast } from "sonner";
+import { copyTextToClipboard, getErrorMessage } from "@/lib/admin-format";
+import { adminHelpTextClass, adminPageShellClass } from "@/lib/admin-ui";
+import { toast } from "@/lib/kumo-toast";
 
 const LOG_LIMIT = 1000;
 const LOG_POLL_INTERVAL_MS = 2000;
@@ -46,8 +36,7 @@ const levelLabels: Record<Exclude<AdminLogLevel, "all">, string> = {
   silent: "静默",
 };
 
-// A-18：日志等级徽标由 A-09 统一规格渲染（adminStatusBadgeClass，无边框 + 前置圆点），
-// 颜色映射按 A-09 第 6 条：信息 accent / 警告 warn / 错误 danger / 调试·静默中性。
+// 日志等级到统计条状态点的映射：信息 accent / 警告 warn / 错误 danger / 调试·静默中性。
 function levelBadgeTone(level: AdminLogEntry["level"]): AdminStatusBadgeTone {
   switch (level) {
     case "error":
@@ -61,22 +50,35 @@ function levelBadgeTone(level: AdminLogEntry["level"]): AdminStatusBadgeTone {
   }
 }
 
-// A-18 第 5 条：时间列拆「日期 --label-3 / 时间 --label-1」两个 span，仅拆显示不改数据。
+function levelBadgeVariant(level: AdminLogEntry["level"]): BadgeVariant {
+  switch (level) {
+    case "error":
+      return "error";
+    case "warning":
+      return "warning";
+    case "info":
+      return "info";
+    default:
+      return "secondary";
+  }
+}
+
+// A-18 第 5 条：时间列拆「日期 subtle / 时间 default」两个 span，仅拆显示不改数据。
 // 用与旧渲染同一个 toLocaleString 的结果在最后一个空格处切分，保证字符串逐字符一致。
 function renderLogTime(entry: AdminLogEntry) {
   const date = new Date(entry.timestamp * 1000);
   if (Number.isNaN(date.getTime())) {
-    return <span className="text-[var(--label-3)]">{entry.time || "--"}</span>;
+    return <span className="text-kumo-subtle">{entry.time || "--"}</span>;
   }
   const full = date.toLocaleString("zh-CN", { hour12: false });
   const separatorIndex = full.lastIndexOf(" ");
   if (separatorIndex < 0) {
-    return <span className="text-[var(--label-1)]">{full}</span>;
+    return <span className="text-kumo-default">{full}</span>;
   }
   return (
     <span>
-      <span className="text-[var(--label-3)]">{full.slice(0, separatorIndex)}</span>{" "}
-      <span className="text-[var(--label-1)]">{full.slice(separatorIndex + 1)}</span>
+      <span className="text-kumo-subtle">{full.slice(0, separatorIndex)}</span>{" "}
+      <span className="text-kumo-default">{full.slice(separatorIndex + 1)}</span>
     </span>
   );
 }
@@ -124,9 +126,9 @@ const logTableColumns: ReadonlyArray<AdminDataTableColumn<AdminLogEntry>> = [
     label: "等级",
     width: "96px",
     render: (entry) => (
-      <span className={adminStatusBadgeClass(levelBadgeTone(entry.level))}>
+      <Badge variant={levelBadgeVariant(entry.level)}>
         {levelLabels[entry.level]}
-      </span>
+      </Badge>
     ),
   },
   {
@@ -254,47 +256,49 @@ export default function AdminLogs() {
     onClick: () => toggleLevelFilter(item),
   }));
 
+  const hasActiveFilter = level !== "all" || Boolean(search.trim());
+  const clearFilters = () => {
+    setLevel("all");
+    setSearch("");
+  };
+
   return (
     <div className={adminPageShellClass}>
-      <style>{`
-.cm-log-live-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--r-full, 9999px);
-  background: var(--ok);
-}
-`}</style>
       <AdminPageHeader
         title="日志查看"
         actions={
-          <div className="relative col-span-2 w-full sm:w-[min(320px,40vw)]">
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--label-3)]"
-            />
-            <Input
-              aria-label="搜索日志内容、来源"
-              type="search"
-              className={`${adminInputClass} pl-9`}
-              name="log-search"
-              autoComplete="off"
-              placeholder="搜索日志内容、来源"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
+          <div className="col-span-2 w-full sm:w-[min(320px,40vw)]">
+            <InputGroup>
+              <InputGroup.Addon>
+                <MagnifyingGlassIcon
+                  aria-hidden="true"
+                  className="size-4 text-kumo-subtle"
+                />
+              </InputGroup.Addon>
+              <InputGroup.Input
+                aria-label="搜索日志内容、来源"
+                type="search"
+                name="log-search"
+                autoComplete="off"
+                placeholder="搜索日志内容、来源"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </InputGroup>
           </div>
         }
         description={
           <span className="inline-flex items-center gap-2">
             {syncFailed ? (
-              // 失败态：琥珀静态点（不做呼吸动画），文字说明重试中 / 展示旧数据。
               <span
                 aria-hidden="true"
-                className="size-1.5 shrink-0 rounded-full bg-[var(--warn)]"
+                className="size-1.5 shrink-0 rounded-full bg-kumo-warning"
               />
             ) : (
-              <span aria-hidden="true" className="cm-log-live-dot shrink-0" />
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-kumo-success"
+              />
             )}
             {syncFailed
               ? entries.length > 0
@@ -311,37 +315,31 @@ export default function AdminLogs() {
 
       <AdminPanel
         title="运行日志"
-        icon={<Radio className="h-4 w-4 text-[var(--label-3)]" />}
         actions={
-          <div
-            role="group"
-            aria-label="日志级别"
-            className={cn(adminSegmentedTrackClass, "sm:w-auto")}
-          >
-            {levelOptions.map((item) => (
-              <Button
-                key={item.value}
-                aria-pressed={level === item.value}
-                className={cn(
-                  adminSegmentedItemClass,
-                  "sm:min-w-[52px] sm:flex-none",
-                  level === item.value
-                    ? adminSegmentedItemActiveClass
-                    : adminSegmentedItemInactiveClass,
-                )}
-                onClick={() => setLevel(item.value)}
-                type="button"
-                variant={null}
-              >
-                {item.label}
-              </Button>
-            ))}
+          <div role="group" aria-label="日志级别">
+            <Tabs
+              variant="segmented"
+              size="sm"
+              tabs={levelOptions.map((item) => ({
+                value: item.value,
+                label: item.label,
+              }))}
+              value={level}
+              onValueChange={(nextValue) => setLevel(nextValue as AdminLogLevel)}
+            />
           </div>
         }
       >
-        <p className={cn("pb-4", adminHelpTextClass)}>
-          仅展示最近 {LOG_LIMIT} 条日志；计数为当前过滤窗口内的分布。
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-4">
+          <p className={adminHelpTextClass}>
+            仅展示最近 {LOG_LIMIT} 条日志；计数为当前过滤窗口内的分布。
+          </p>
+          {hasActiveFilter ? (
+            <span className="text-xs tabular-nums text-kumo-subtle">
+              {`当前匹配 ${orderedEntries.length} / ${entries.length} 条`}
+            </span>
+          ) : null}
+        </div>
         <AdminDataTable
           ariaLabel="运行日志"
           columns={logTableColumns}
@@ -351,7 +349,26 @@ export default function AdminLogs() {
           rows={orderedEntries}
           rowKey={(entry) => String(entry.id)}
           onRowClick={(entry) => setDetailEntry(entry)}
-          emptyLabel="暂无日志"
+          emptyLabel={
+            hasActiveFilter && entries.length > 0 ? (
+              <AdminEmptyState
+                icon={<MagnifyingGlassIcon aria-hidden="true" />}
+                title="没有匹配的日志"
+                description="请调整搜索关键词或日志级别筛选条件。"
+                action={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={clearFilters}
+                  >
+                    清除筛选
+                  </Button>
+                }
+              />
+            ) : (
+              "暂无日志"
+            )
+          }
           className="[&_tbody_tr]:[content-visibility:auto] [&_tbody_tr]:[contain-intrinsic-size:auto_41px]"
         />
       </AdminPanel>
@@ -365,20 +382,55 @@ export default function AdminLogs() {
         }}
         title={detailEntry ? levelLabels[detailEntry.level] || "日志" : "日志"}
         description={
-          detailEntry
-            ? `${new Date(detailEntry.timestamp * 1000).toLocaleString("zh-CN", { hour12: false })} · ${detailEntry.source}`
-            : undefined
+          detailEntry ? (
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span className="data-text">
+                {new Date(detailEntry.timestamp * 1000).toLocaleString("zh-CN", { hour12: false })}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span data-admin-i18n-skip="">{detailEntry.source}</span>
+            </span>
+          ) : undefined
+        }
+        footer={
+          detailEntry ? (
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                icon={CopyIcon}
+                onClick={() => {
+                  const text = `${new Date(detailEntry.timestamp * 1000).toLocaleString("zh-CN", { hour12: false })} [${detailEntry.level.toUpperCase()}] ${detailEntry.source}: ${detailEntry.message}`;
+                  void copyTextToClipboard(text)
+                    .then(() => toast.success("日志已复制"))
+                    .catch(() => toast.error("复制失败，请手动选择后复制"));
+                }}
+              >
+                复制日志
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                className="min-w-[84px] justify-center"
+                onClick={() => setDetailEntry(null)}
+              >
+                关闭
+              </Button>
+            </div>
+          ) : null
         }
       >
         {detailEntry ? (
           <section>
-            <h3 className="text-sm font-medium text-[var(--label-1)]">完整消息</h3>
-            <p
-              className="data-text mt-3 select-text break-words whitespace-pre-wrap text-sm leading-relaxed text-[var(--label-1)]"
-              data-admin-i18n-skip=""
-            >
-              {detailEntry.message}
-            </p>
+            <h3 className="text-sm font-medium text-kumo-default">完整消息</h3>
+            <LayerCard className="p-3.5">
+              <p
+                className="data-text select-text break-words whitespace-pre-wrap text-sm leading-relaxed text-kumo-default"
+                data-admin-i18n-skip=""
+              >
+                {detailEntry.message}
+              </p>
+            </LayerCard>
           </section>
         ) : null}
       </AdminDrawer>

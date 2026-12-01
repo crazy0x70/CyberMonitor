@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,11 +27,15 @@ func turnstileConfigured(siteKey, secretKey string) bool {
 }
 
 func clientIPFromRemoteAddr(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
-	if err == nil {
-		return host
+	trimmed := strings.TrimSpace(remoteAddr)
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = strings.Trim(trimmed, "[]")
 	}
-	return strings.TrimSpace(remoteAddr)
+	if parsed := net.ParseIP(strings.TrimSpace(host)); parsed != nil {
+		return parsed.String()
+	}
+	return strings.TrimSpace(host)
 }
 
 func verifyTurnstileToken(ctx context.Context, secretKey, token, remoteIP string) error {
@@ -67,7 +72,7 @@ func verifyTurnstileToken(ctx context.Context, secretKey, token, remoteIP string
 	}
 
 	var payload turnstileVerifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return errors.New("Turnstile 校验响应无效")
 	}
 	if !payload.Success {

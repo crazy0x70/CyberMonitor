@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,8 @@ const (
 	defaultAITemperature        = 0.2
 	aiSnapshotConcurrency       = 4
 	aiCompactFleetThreshold     = 40
+	aiOfflineQueryFleetCap      = 80
+	maxAISnapshotJSONBytes      = 48 * 1024
 	defaultAITestPrompt         = "请仅回复 ok"
 	maxTelegramMessageRunes     = 3500
 	maxAIPromptRunes            = 2000
@@ -98,16 +101,31 @@ func newAIRestrictedHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// decorateAIPrivateTargetError 将受限拨号器的内网拒绝错误改写为对管理员有指引意义的文案。
-// 只针对"解析到内网/环回"这一确定性拒绝，不影响普通网络错误的原样透出。
+// decorateAIPrivateTargetError 将受限拨号器或静态校验的内网拒绝错误改写为对管理员有
+// 指引意义的文案。只针对内网/环回确定性拒绝，不影响普通网络错误的原样透出。
 func decorateAIPrivateTargetError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(err.Error(), "callback private ip rejected") {
+	var target *privateTargetError
+	if errors.As(err, &target) {
+		return fmt.Errorf("目标 %s 是内网/环回地址，已被安全策略拒绝，%s", target.target(), aiPrivateTargetHint)
+	}
+	if strings.Contains(err.Error(), "callback private ip rejected") || strings.Contains(err.Error(), "callback private host rejected") {
 		return fmt.Errorf("目标地址解析为内网/环回地址，已被安全策略拒绝，%s", aiPrivateTargetHint)
 	}
 	return err
+}
+
+func isAITimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func readResponseBodyLimited(body io.Reader) ([]byte, error) {
@@ -150,10 +168,12 @@ func aiRequestErrorMessage(err error) string {
 	return truncateUTF8Bytes(msg, 180)
 }
 
+type aiProviderErrorDetail struct {
+	Message string `json:"message"`
+}
+
 type aiProviderErrorEnvelope struct {
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error,omitempty"`
+	Error *aiProviderErrorDetail `json:"error,omitempty"`
 }
 
 func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string, headers map[string]string, body []byte, out any) error {
@@ -173,14 +193,28 @@ func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if isAITimeoutError(err) {
+			return fmt.Errorf("AI 请求超时（超过 %ds），请检查网络连通性、模型响应速度或代理配置", int(aiHTTPTimeout/time.Second))
+		}
 		return fmt.Errorf("AI 请求失败: %s", aiRequestErrorMessage(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAISuccessBodyBytes+1))
 	if err != nil {
+		if isAITimeoutError(err) {
+			return fmt.Errorf("读取 AI 响应超时（超过 %ds），请稍后重试", int(aiHTTPTimeout/time.Second))
+		}
 		return fmt.Errorf("读取 AI 响应失败: %w", err)
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("AI 响应重定向(%d)，已拒绝跟随重定向，请检查 Base URL（如使用 https:// 或完整路径）", resp.StatusCode)
+	}
 	if resp.StatusCode >= 300 {
+		var envelope aiProviderErrorEnvelope
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Error != nil && strings.TrimSpace(envelope.Error.Message) != "" {
+			errMsg := strings.TrimSpace(truncateUTF8Bytes(envelope.Error.Message, maxHTTPErrorBodyBytes))
+			return fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, errMsg)
+		}
 		errBody := strings.TrimSpace(truncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes))
 		return fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, errBody)
 	}
@@ -190,7 +224,7 @@ func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string,
 	if err := json.Unmarshal(raw, out); err != nil {
 		var envelope aiProviderErrorEnvelope
 		if json.Unmarshal(raw, &envelope) == nil && envelope.Error != nil && envelope.Error.Message != "" {
-			return errors.New(envelope.Error.Message)
+			return errors.New(strings.TrimSpace(truncateUTF8Bytes(envelope.Error.Message, maxHTTPErrorBodyBytes)))
 		}
 		return fmt.Errorf("AI 响应解析失败: %w", err)
 	}
@@ -228,10 +262,23 @@ type aiProviderSelection struct {
 	Config   AIProviderConfig
 }
 
+type aiFleetOverview struct {
+	TotalNodes        int     `json:"total_nodes"`
+	OnlineNodes       int     `json:"online_nodes"`
+	OfflineNodes      int     `json:"offline_nodes"`
+	IncludedNodes     int     `json:"included_nodes"`
+	OmittedNodes      int     `json:"omitted_nodes,omitempty"`
+	AvgCPUPercent     float64 `json:"avg_cpu_percent"`
+	AvgMemPercent     float64 `json:"avg_mem_percent"`
+	HighLoadNodes     int     `json:"high_load_nodes,omitempty"`
+	FailingProbeNodes int     `json:"failing_probe_nodes,omitempty"`
+}
+
 type aiSnapshot struct {
-	GeneratedAt string            `json:"generated_at"`
-	Servers     []aiServerSummary `json:"servers"`
-	Diagnostics []string          `json:"diagnostics,omitempty"`
+	GeneratedAt   string            `json:"generated_at"`
+	FleetOverview *aiFleetOverview  `json:"fleet_overview,omitempty"`
+	Servers       []aiServerSummary `json:"servers"`
+	Diagnostics   []string          `json:"diagnostics,omitempty"`
 }
 
 type aiServerSummary struct {
@@ -374,12 +421,14 @@ type openAIChatResponse struct {
 			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 	} `json:"choices"`
+	Error *aiProviderErrorDetail `json:"error,omitempty"`
 }
 
 type openAIModelsResponse struct {
 	Data []struct {
 		ID string `json:"id"`
 	} `json:"data"`
+	Error *aiProviderErrorDetail `json:"error,omitempty"`
 }
 
 func defaultAISettings() AISettings {
@@ -509,15 +558,54 @@ func normalizeAIProviderConfig(cfg AIProviderConfig) AIProviderConfig {
 	return cfg
 }
 
+func normalizeAIBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return trimmed
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	lowerPath := strings.ToLower(path)
+	switch {
+	case strings.HasSuffix(lowerPath, "/chat/completions"):
+		path = strings.TrimRight(path[:len(path)-len("/chat/completions")], "/")
+	case strings.HasSuffix(lowerPath, "/models"):
+		path = strings.TrimRight(path[:len(path)-len("/models")], "/")
+	}
+	parsed.Path = path
+	parsed.RawPath = ""
+	return strings.TrimRight(parsed.String(), "/")
+}
+
 func validateAIBaseURL(raw string) error {
-	if strings.TrimSpace(raw) == "" {
+	return validateAIBaseURLPolicy(raw, false)
+}
+
+func validateAIBaseURLPolicy(raw string, allowPrivate bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return nil
 	}
-	if err := validateHTTPBaseURL(raw); err != nil {
+	if strings.ContainsAny(trimmed, "?#") {
+		return errors.New("AI base url 不允许包含查询参数或锚点")
+	}
+	if err := validateHTTPBaseURL(trimmed); err != nil {
 		if errors.Is(err, errHTTPBaseURLScheme) {
 			return errors.New("AI base url 需为 http 或 https")
 		}
 		return errors.New("AI base url 无效")
+	}
+	if !allowPrivate {
+		if err := validateHTTPCallbackURLPolicy(trimmed, false); err != nil {
+			var target *privateTargetError
+			if errors.As(err, &target) {
+				return decorateAIPrivateTargetError(err)
+			}
+			return errors.New("AI base url 无效")
+		}
 	}
 	return nil
 }
@@ -530,7 +618,7 @@ func validateAISettings(settings AISettings) error {
 		settings.OpenAI,
 	}
 	for _, cfg := range configs {
-		if err := validateAIBaseURL(cfg.BaseURL); err != nil {
+		if err := validateAIBaseURLPolicy(cfg.BaseURL, cfg.AllowPrivateBaseURL); err != nil {
 			return err
 		}
 	}
@@ -573,7 +661,7 @@ func validateAICompatibles(items []AIProviderProfile) error {
 		if name == "" {
 			return errors.New("OpenAI 兼容服务商名称不能为空")
 		}
-		if err := validateAIBaseURL(item.BaseURL); err != nil {
+		if err := validateAIBaseURLPolicy(item.BaseURL, item.AllowPrivateBaseURL); err != nil {
 			return fmt.Errorf("OpenAI 兼容服务商 %s: %w", name, err)
 		}
 	}
@@ -606,7 +694,7 @@ func applyAIProviderDefaults(provider string, cfg AIProviderConfig) AIProviderCo
 			cfg.Model = defaultOpenAIModel
 		}
 	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.BaseURL = normalizeAIBaseURL(cfg.BaseURL)
 	return cfg
 }
 
@@ -621,8 +709,8 @@ func resolveAIProviderSelectionForModels(settings AISettings, selector string, o
 }
 
 func sameAIBaseURL(a, b string) bool {
-	left := strings.TrimRight(strings.TrimSpace(a), "/")
-	right := strings.TrimRight(strings.TrimSpace(b), "/")
+	left := normalizeAIBaseURL(a)
+	right := normalizeAIBaseURL(b)
 	if left == "" || right == "" {
 		return false
 	}
@@ -720,7 +808,7 @@ func finalizeAIProviderSelectionWithOptions(selection aiProviderSelection, requi
 }
 
 func validateResolvedAISelection(selection aiProviderSelection, requireModel bool) error {
-	if err := validateAIBaseURL(selection.Config.BaseURL); err != nil {
+	if err := validateAIBaseURLPolicy(selection.Config.BaseURL, selection.Config.AllowPrivateBaseURL); err != nil {
 		return err
 	}
 	if selection.Config.APIKey == "" {
@@ -786,15 +874,21 @@ func listOpenAIModels(ctx context.Context, config AIProviderConfig) ([]string, e
 	if config.APIKey == "" {
 		return nil, errors.New("API Key 不能为空")
 	}
-	baseURL := strings.TrimRight(config.BaseURL, "/")
+	baseURL := normalizeAIBaseURL(config.BaseURL)
 	if baseURL == "" {
 		return nil, errors.New("Base URL 不能为空")
+	}
+	if err := validateAIBaseURLPolicy(baseURL, config.AllowPrivateBaseURL); err != nil {
+		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/models", baseURL)
 	headers := map[string]string{"Authorization": fmt.Sprintf("Bearer %s", config.APIKey)}
 	var parsed openAIModelsResponse
 	if err := aiDoJSON(ctx, aiHTTPClientFor(config), http.MethodGet, endpoint, headers, nil, &parsed); err != nil {
 		return nil, err
+	}
+	if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
+		return nil, errors.New(strings.TrimSpace(truncateUTF8Bytes(parsed.Error.Message, maxHTTPErrorBodyBytes)))
 	}
 	seen := make(map[string]struct{})
 	models := make([]string, 0, len(parsed.Data))
@@ -819,7 +913,7 @@ func buildAISystemPrompt(custom string) string {
 		"如果数据不足以回答，请直接说明原因。",
 		"回答简洁，必要时给出服务器名称和 ID，并指出关键指标依据。",
 		"resource_history 是采集数据汇总出的 CPU / 内存 / 网络历史摘要（各时间窗口的平均值、峰值及峰值时间），回答「负载峰值出现在什么时候」「过去一天平均情况」这类问题时直接用它。平均值与峰值都取自保存的 30 秒平均点，max_at 是峰值那个点的采集时间，window_start 是窗口内首个样本时间。",
-		"diagnostics 里出现 *_unavailable（例如 resource_history_unavailable:7d）表示对应历史数据缺失，不要当成 0。",
+		"diagnostics 里出现 *_unavailable（例如 resource_history_unavailable:7d）表示对应历史数据缺失，不要当成 0；出现 fleet_context_bounded 表示集群规模较大，fleet_overview 给出全量统计，servers 优先保留问题提及及离线/异常/高负载节点。",
 	}
 	if strings.TrimSpace(custom) != "" {
 		lines = append(lines, fmt.Sprintf("管理员提示: %s", strings.TrimSpace(custom)))
@@ -828,7 +922,7 @@ func buildAISystemPrompt(custom string) string {
 }
 
 func buildAIUserPrompt(ctx context.Context, store *Store, question string) (string, error) {
-	snapshot := buildAISnapshot(ctx, store)
+	snapshot := buildAISnapshotForQuestion(ctx, store, question)
 	payload, err := json.Marshal(snapshot)
 	if err != nil {
 		return "", err
@@ -843,6 +937,10 @@ type aiSummaryResult struct {
 }
 
 func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
+	return buildAISnapshotForQuestion(ctx, store, "")
+}
+
+func buildAISnapshotForQuestion(ctx context.Context, store *Store, question string) aiSnapshot {
 	snapshotTime := time.Now().UTC()
 	nodes := store.AdminSnapshot()
 	filteredNodes := nodes[:0]
@@ -854,7 +952,21 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 	}
 	nodes = filteredNodes
 	compact := len(nodes) > aiCompactFleetThreshold
+	overview := summarizeAIFleetOverview(nodes)
+	questionLower := strings.ToLower(strings.TrimSpace(question))
 	offlineStore := resolveAIOfflineStore(store)
+	// 超大规模集群（> aiOfflineQueryFleetCap）优先按问题提及与异常程度排序，只对头部节点
+	// 查 TSDB 离线历史，避免百台以上集群单次 AI 查询触发数百次磁盘扫描。
+	if len(nodes) > aiOfflineQueryFleetCap {
+		sort.SliceStable(nodes, func(i, j int) bool {
+			si := aiNodeViewPriorityScore(nodes[i], questionLower)
+			sj := aiNodeViewPriorityScore(nodes[j], questionLower)
+			if si != sj {
+				return si > sj
+			}
+			return nodes[i].ServerID < nodes[j].ServerID
+		})
+	}
 	servers := make([]aiServerSummary, len(nodes))
 	var (
 		wg        sync.WaitGroup
@@ -867,8 +979,12 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 		if ctx.Err() != nil {
 			break
 		}
+		nodeOfflineStore := offlineStore
+		if len(nodes) > aiOfflineQueryFleetCap && i >= aiOfflineQueryFleetCap {
+			nodeOfflineStore = nil
+		}
 		wg.Add(1)
-		go func(i int, node NodeView) {
+		go func(i int, node NodeView, nodeOffline *history.OfflineStore) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -876,9 +992,9 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 				return
 			}
 			defer func() { <-sem }()
-			results <- aiSummaryResult{index: i, summary: buildAIServerSummaryWithBudget(ctx, node, offlineStore, store, snapshotTime, compact)}
+			results <- aiSummaryResult{index: i, summary: buildAIServerSummaryWithBudget(ctx, node, nodeOffline, store, snapshotTime, compact)}
 			completed.Add(1)
-		}(i, nodes[i])
+		}(i, nodes[i], nodeOfflineStore)
 	}
 	wg.Wait()
 	close(results)
@@ -899,11 +1015,212 @@ func buildAISnapshot(ctx context.Context, store *Store) aiSnapshot {
 	if truncated {
 		diagnostics = append(diagnostics, "snapshot_truncated")
 	}
-	return aiSnapshot{
+	snap := aiSnapshot{
 		GeneratedAt: snapshotTime.Format("2006-01-02 15:04:05"),
 		Servers:     filtered,
 		Diagnostics: diagnostics,
 	}
+	if compact {
+		overviewCopy := overview
+		overviewCopy.IncludedNodes = len(filtered)
+		if overviewCopy.TotalNodes > overviewCopy.IncludedNodes {
+			overviewCopy.OmittedNodes = overviewCopy.TotalNodes - overviewCopy.IncludedNodes
+		}
+		snap.FleetOverview = &overviewCopy
+	}
+	return boundAISnapshotToBudget(snap, overview, questionLower, maxAISnapshotJSONBytes)
+}
+
+func summarizeAIFleetOverview(nodes []NodeView) aiFleetOverview {
+	overview := aiFleetOverview{TotalNodes: len(nodes)}
+	var cpuSum, memSum float64
+	sampled := 0
+	for _, node := range nodes {
+		if node.Status == "offline" {
+			overview.OfflineNodes++
+		} else {
+			overview.OnlineNodes++
+			cpuSum += node.Stats.CPU.UsagePercent
+			memSum += node.Stats.Memory.UsedPercent
+			sampled++
+			_, _, diskPct, _ := nodeDiskUsage(node.Stats.Disk)
+			if node.Stats.CPU.UsagePercent >= 80 || node.Stats.Memory.UsedPercent >= 85 || diskPct >= 85 {
+				overview.HighLoadNodes++
+			}
+		}
+		for _, test := range node.Stats.NetworkTests {
+			if test.Status != "ok" || test.PacketLoss > 0 {
+				overview.FailingProbeNodes++
+				break
+			}
+		}
+	}
+	if sampled > 0 {
+		overview.AvgCPUPercent = roundTo(cpuSum/float64(sampled), 1)
+		overview.AvgMemPercent = roundTo(memSum/float64(sampled), 1)
+	}
+	return overview
+}
+
+func aiNodeViewPriorityScore(node NodeView, questionLower string) int {
+	score := 0
+	if questionLower != "" && aiMatchesQuestion(questionLower, node.ServerID, resolveNodeDisplayName(node), resolveHostName(node.Stats), node.Group, node.Groups) {
+		score += 10000
+	}
+	if node.Status == "offline" {
+		score += 1000
+	}
+	for _, test := range node.Stats.NetworkTests {
+		if test.Status != "ok" || test.PacketLoss > 0 {
+			score += 500
+			break
+		}
+	}
+	_, _, diskPct, _ := nodeDiskUsage(node.Stats.Disk)
+	peak := max(node.Stats.CPU.UsagePercent, max(node.Stats.Memory.UsedPercent, diskPct))
+	if node.Stats.CPU.UsagePercent >= 80 || node.Stats.Memory.UsedPercent >= 85 || diskPct >= 85 {
+		score += 200
+	}
+	score += int(peak)
+	return score
+}
+
+func aiServerSummaryPriorityScore(server aiServerSummary, questionLower string) int {
+	score := 0
+	if questionLower != "" && aiMatchesQuestion(questionLower, server.ServerID, server.DisplayName, server.Hostname, server.Group, server.Groups) {
+		score += 10000
+	}
+	if server.Status == "offline" {
+		score += 1000
+	}
+	if len(server.NetworkTests) > 0 {
+		score += 500
+	}
+	peak := max(server.CPUUsage, max(server.MemUsage, server.DiskUsed))
+	if server.CPUUsage >= 80 || server.MemUsage >= 85 || server.DiskUsed >= 85 {
+		score += 200
+	}
+	score += int(peak)
+	return score
+}
+
+func aiMatchesQuestion(questionLower, serverID, displayName, hostName, group string, groups []string) bool {
+	matchToken := func(raw string, minLen int) bool {
+		token := strings.ToLower(strings.TrimSpace(raw))
+		if len([]rune(token)) < minLen {
+			return false
+		}
+		return strings.Contains(questionLower, token)
+	}
+	if matchToken(serverID, 2) || matchToken(displayName, 2) || matchToken(hostName, 2) || matchToken(group, 2) {
+		return true
+	}
+	for _, g := range groups {
+		if matchToken(g, 2) {
+			return true
+		}
+	}
+	return false
+}
+
+func compactAIServerSummaryForBudget(server aiServerSummary) aiServerSummary {
+	server.ResourceHistory = nil
+	server.NetworkTestTrends = nil
+	server.GPUs = nil
+	server.Disks = nil
+	server.CPUModel = ""
+	server.OS = ""
+	server.Arch = ""
+	server.Virtualization = ""
+	server.AgentVersion = ""
+	server.DiskType = ""
+	server.NetRecvBytes = 0
+	server.NetSendBytes = 0
+	server.FirstSeen = 0
+	server.RenewIntervalSec = 0
+	if server.OfflineSummary != nil {
+		if server.OfflineSummary.TotalCount == 0 {
+			server.OfflineSummary = nil
+		} else {
+			copied := *server.OfflineSummary
+			copied.RecentSessions = nil
+			server.OfflineSummary = &copied
+		}
+	}
+	if len(server.NetworkTests) > 0 {
+		failing := make([]aiNetworkTestSummary, 0, len(server.NetworkTests))
+		for _, item := range server.NetworkTests {
+			if item.Status != "ok" || item.PacketLoss > 0 {
+				failing = append(failing, item)
+			}
+		}
+		server.NetworkTests = failing
+	}
+	return server
+}
+
+func boundAISnapshotToBudget(snap aiSnapshot, overview aiFleetOverview, questionLower string, maxBytes int) aiSnapshot {
+	if maxBytes <= 0 || len(snap.Servers) == 0 {
+		return snap
+	}
+	if raw, err := json.Marshal(snap); err == nil && len(raw) <= maxBytes {
+		return snap
+	}
+	overviewCopy := overview
+	if overviewCopy.TotalNodes < len(snap.Servers) {
+		overviewCopy.TotalNodes = len(snap.Servers)
+	}
+	snap.FleetOverview = &overviewCopy
+
+	ranked := make([]aiServerSummary, len(snap.Servers))
+	for i, server := range snap.Servers {
+		ranked[i] = compactAIServerSummaryForBudget(server)
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		si := aiServerSummaryPriorityScore(ranked[i], questionLower)
+		sj := aiServerSummaryPriorityScore(ranked[j], questionLower)
+		if si != sj {
+			return si > sj
+		}
+		return ranked[i].ServerID < ranked[j].ServerID
+	})
+
+	snap.Servers = ranked
+	overviewCopy.IncludedNodes = len(ranked)
+	overviewCopy.OmittedNodes = max(0, overviewCopy.TotalNodes-len(ranked))
+	if !slices.Contains(snap.Diagnostics, "compact_fleet_budget") {
+		snap.Diagnostics = append(snap.Diagnostics, "compact_fleet_budget")
+	}
+	if raw, err := json.Marshal(snap); err == nil && len(raw) <= maxBytes {
+		return snap
+	}
+
+	if !slices.Contains(snap.Diagnostics, "fleet_context_bounded") {
+		snap.Diagnostics = append(snap.Diagnostics, "fleet_context_bounded")
+	}
+	lo, hi := 0, len(ranked)
+	best := 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		candidate := snap
+		candidateOverview := overviewCopy
+		candidateOverview.IncludedNodes = mid
+		candidateOverview.OmittedNodes = max(0, candidateOverview.TotalNodes-mid)
+		candidate.FleetOverview = &candidateOverview
+		candidate.Servers = ranked[:mid]
+		raw, err := json.Marshal(candidate)
+		if err == nil && len(raw) <= maxBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	overviewCopy.IncludedNodes = best
+	overviewCopy.OmittedNodes = max(0, overviewCopy.TotalNodes-best)
+	snap.FleetOverview = &overviewCopy
+	snap.Servers = ranked[:best]
+	return snap
 }
 
 func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *history.OfflineStore, store *Store, snapshotTime time.Time) aiServerSummary {
@@ -1595,9 +1912,12 @@ func callOpenAICompatible(ctx context.Context, config AIProviderConfig, systemPr
 	if config.APIKey == "" {
 		return "", errors.New("API Key 不能为空")
 	}
-	baseURL := strings.TrimRight(config.BaseURL, "/")
+	baseURL := normalizeAIBaseURL(config.BaseURL)
 	if baseURL == "" {
 		return "", errors.New("Base URL 不能为空")
+	}
+	if err := validateAIBaseURLPolicy(baseURL, config.AllowPrivateBaseURL); err != nil {
+		return "", err
 	}
 	if config.Model == "" {
 		return "", errors.New("模型不能为空")
@@ -1623,6 +1943,9 @@ func callOpenAICompatible(ctx context.Context, config AIProviderConfig, systemPr
 	var parsed openAIChatResponse
 	if err := aiDoJSON(ctx, aiHTTPClientFor(config), http.MethodPost, endpoint, headers, data, &parsed); err != nil {
 		return "", err
+	}
+	if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
+		return "", errors.New(strings.TrimSpace(truncateUTF8Bytes(parsed.Error.Message, maxHTTPErrorBodyBytes)))
 	}
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("AI 未返回结果")

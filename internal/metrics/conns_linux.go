@@ -14,41 +14,56 @@ import (
 // 容器挂载 -v /:/host:ro 时，优先读取 <root>/1/net/*（宿主机 PID 1 网络命名空间），
 // 不可用时再回退到 <root>/net/*。
 // 计数口径与 gopsutil 一致：同一文件内 (本地地址, 远端地址, 状态) 相同的条目只算一次。
-func readConnectionCounts() (int, int) {
-	root := strings.TrimSpace(os.Getenv("HOST_PROC"))
+func readConnectionCounts(hostRoot string) (int, int, bool) {
+	var root string
+	if trimmed := strings.TrimSpace(hostRoot); trimmed != "" {
+		candidate := filepath.Join(trimmed, "proc")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			root = candidate
+		}
+	}
+	if root == "" {
+		root = strings.TrimSpace(os.Getenv("HOST_PROC"))
+	}
 	if root == "" {
 		root = "/proc"
 	}
-	return readProcNetConnectionCounts(root)
+	return readProcNetConnectionCountsWithOK(root)
 }
 
 func readProcNetConnectionCounts(root string) (int, int) {
+	tcp, udp, _ := readProcNetConnectionCountsWithOK(root)
+	return tcp, udp
+}
+
+func readProcNetConnectionCountsWithOK(root string) (int, int, bool) {
+	openedAny := false
 	count := func(names ...string) int {
 		total := 0
 		for _, name := range names {
-			total += countProcNetEntries(root, name)
+			n, ok := countProcNetEntries(root, name)
+			if ok {
+				openedAny = true
+			}
+			total += n
 		}
 		return total
 	}
-	return count("tcp", "tcp6"), count("udp", "udp6")
+	return count("tcp", "tcp6"), count("udp", "udp6"), openedAny
 }
 
 func openProcNetFile(root, name string) (*os.File, error) {
 	pid1Path := filepath.Join(root, "1", "net", name)
-	if root != "/proc" {
-		if f, err := os.Open(pid1Path); err == nil {
-			return f, nil
-		}
-	} else if f, err := os.Open(pid1Path); err == nil {
+	if f, err := os.Open(pid1Path); err == nil {
 		return f, nil
 	}
 	return os.Open(filepath.Join(root, "net", name))
 }
 
-func countProcNetEntries(root, name string) int {
+func countProcNetEntries(root, name string) (int, bool) {
 	file, err := openProcNetFile(root, name)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer file.Close()
 
@@ -73,5 +88,5 @@ func countProcNetEntries(root, name string) int {
 		seen[key] = struct{}{}
 		total++
 	}
-	return total
+	return total, true
 }

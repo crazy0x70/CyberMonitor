@@ -1,4 +1,20 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import {
+  Banner,
+  Button,
+  Dialog,
+  Input,
+  InputArea,
+  Select,
+  SensitiveInput,
+  Switch,
+} from "@cloudflare/kumo";
+import {
+  CaretRightIcon,
+  WarningCircleIcon,
+  WarningIcon,
+} from "@phosphor-icons/react";
+import { toast } from "@/lib/kumo-toast";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import {
   AdminGroupedCard,
@@ -7,37 +23,6 @@ import {
   AdminSectionPanel,
 } from "@/components/admin-section-panel";
 import { AdminSaveBar } from "@/components/admin-save-bar";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import {
-  ChevronRight,
-  Info,
-  KeyRound,
-  Palette,
-  PlugZap,
-  RefreshCw,
-  ShieldCheck,
-} from "lucide-react";
-import { toast } from "sonner";
 import type {
   ConfigImportResponse,
   SettingsView,
@@ -49,18 +34,8 @@ import type {
 import { draftSignature, useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
 import { AdminApiError, adminAppLocation, fetchSystemStatus } from "@/lib/admin-api";
 import {
-  adminDialogCancelClass,
-  adminDialogContentClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
-  adminInputClass,
   adminNarrowPageShellClass,
-  adminPrimaryButtonClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
   adminTextButtonClass,
-  adminTextareaClass,
 } from "@/lib/admin-ui";
 import { adminPageSections, resolveAdminSection } from "@/lib/admin-sections";
 import {
@@ -68,15 +43,65 @@ import {
   formatUptimeZh,
   formatVersionLabel,
   getErrorMessage,
+  type AdminPage,
 } from "@/lib/admin-format";
+import { isLoopbackAgentHost } from "@/lib/agent-install";
 import { cn } from "@/lib/utils";
-import { missingSecretChannelsNotice } from "@/lib/notify-channels";
+import {
+  hasImportedSecretsRecovery,
+  inspectImportedSecretsRecovery,
+  missingSecretChannelsNotice,
+  type ImportedSecretsRecoverySummary,
+} from "@/lib/notify-channels";
+
+const IMPORT_RECOVERY_STORAGE_KEY = "cm_admin_import_recovery";
+
+function loadStoredImportRecovery(): ImportedSecretsRecoverySummary | null {
+  try {
+    const raw = window.sessionStorage.getItem(IMPORT_RECOVERY_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    window.sessionStorage.removeItem(IMPORT_RECOVERY_STORAGE_KEY);
+    const parsed = JSON.parse(raw) as Partial<ImportedSecretsRecoverySummary>;
+    const summary: ImportedSecretsRecoverySummary = {
+      missingChannelCount: Number(parsed.missingChannelCount) || 0,
+      disabledOAuthProviders: Array.isArray(parsed.disabledOAuthProviders)
+        ? parsed.disabledOAuthProviders.filter((item): item is string => typeof item === "string" && Boolean(item))
+        : [],
+      missingAIProviderCount: Number(parsed.missingAIProviderCount) || 0,
+    };
+    return hasImportedSecretsRecovery(summary) ? summary : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAdminPathCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const prefixed = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return prefixed.replace(/\/+$/, "") || "/";
+}
+
+function isValidHTTPURL(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export interface BasicSettingsProps {
   settings: SettingsView | null;
   // 当前分区（settings 页 5 分区之一，由 App 依据 URL 解析后传入）。
   section?: string | null;
   onDirtyChange?: (dirty: boolean) => void;
+  onNavigate?: (page: AdminPage, section?: string | null) => void;
+  onRequestSectionChange?: (section: string) => void;
   onSave: (payload: SettingsUpdate) => Promise<SettingsView>;
   onExport: () => Promise<void>;
   onImport: (payload: Record<string, unknown>) => Promise<ConfigImportResponse>;
@@ -241,32 +266,6 @@ type BasicSettingsStringField = {
   [K in keyof BasicSettingsDraft]: BasicSettingsDraft[K] extends string ? K : never;
 }[keyof BasicSettingsDraft];
 
-// E-01 / A-07 第 1 条：分区图标方块的图标与分区专属底色，随 h1 展示在页头左侧。
-// evolution_log.md 第 4 节图标表：入口凭证 KeyRound·灰 / 安全设置 ShieldCheck·红 /
-// 接入配置 PlugZap·青 / 站点展示 Palette·紫 / 系统信息 Info·绿。
-const SECTION_ICON_META: Record<string, { icon: ReactNode; background: string }> = {
-  credentials: {
-    icon: <KeyRound className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#8e8e93] to-[#636366]",
-  },
-  security: {
-    icon: <ShieldCheck className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#ff6b6b] to-[#e5383b]",
-  },
-  agent: {
-    icon: <PlugZap className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#5ad6c8] to-[#1fb5a3]",
-  },
-  site: {
-    icon: <Palette className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#a78bfa] to-[#7c5cf0]",
-  },
-  system: {
-    icon: <Info className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#4cd98a] to-[#1fa855]",
-  },
-};
-
 // F3 第 4 条：字段 → 分区映射（草稿字段名，camelCase）。
 // snake_case 的 payload 字段族（admin_auth.* / login_fail_* / login_lock_* /
 // turnstile_* / agent_* / admin_* / site* / home* / locale）由下方关键词表覆盖。
@@ -338,6 +337,8 @@ export default function BasicSettings({
   settings,
   section,
   onDirtyChange,
+  onNavigate,
+  onRequestSectionChange,
   onSave,
   onExport,
   onImport,
@@ -351,6 +352,9 @@ export default function BasicSettings({
 
   const [basicDraft, setBasicDraft] = useState<BasicSettingsDraft>(() => basicSettingsDraft(settings));
   const [adminPass, setAdminPass] = useState("");
+  const [importRecovery, setImportRecovery] = useState<ImportedSecretsRecoverySummary | null>(
+    () => loadStoredImportRecovery(),
+  );
   const incomingSourceDraft = basicSettingsDraft(settings);
   const incomingSourceSignature = draftSignature({ ...incomingSourceDraft, adminPass: "" });
   const incomingNonLocaleSignature = basicSettingsNonLocaleSignature(incomingSourceDraft);
@@ -386,6 +390,7 @@ export default function BasicSettings({
   } = basicDraft;
   const [isSaving, setIsSaving] = useState(false);
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  const [isImportConfirmOpen, setIsImportConfirmOpen] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isBusy = isSaving || isImporting;
@@ -584,9 +589,91 @@ export default function BasicSettings({
 
   useEffect(() => () => onValidationErrorSectionsChange?.([]), [onValidationErrorSectionsChange]);
 
+  const hasGithubAllowlist =
+    parseListValue(adminAuthDraftValue.githubAllowedLogins).length > 0 ||
+    parseListValue(adminAuthDraftValue.githubAllowedEmails).length > 0 ||
+    parseListValue(adminAuthDraftValue.githubAllowedEmailDomains).length > 0;
+  const hasOIDCAllowlist =
+    parseListValue(adminAuthDraftValue.oidcAllowedSubjects).length > 0 ||
+    parseListValue(adminAuthDraftValue.oidcAllowedEmails).length > 0 ||
+    parseListValue(adminAuthDraftValue.oidcAllowedEmailDomains).length > 0;
+  const githubReadyForAuth =
+    adminAuthDraftValue.githubEnabled &&
+    Boolean(adminAuthDraftValue.githubClientID.trim()) &&
+    hasGithubAllowlist;
+  const oidcReadyForAuth =
+    adminAuthDraftValue.oidcEnabled &&
+    isValidHTTPURL(adminAuthDraftValue.oidcIssuerURL.trim()) &&
+    Boolean(adminAuthDraftValue.oidcClientID.trim()) &&
+    hasOIDCAllowlist;
+  const hasConfiguredOAuthProvider = githubReadyForAuth || oidcReadyForAuth;
+
   const validateBasicSettings = (): { error: string; section: string } | null => {
+    const trimmedAdminPath = adminPath.trim();
+    if (!trimmedAdminPath) {
+      return { error: "后台路径不能为空。", section: "credentials" };
+    }
+    if (/[\s?#]/.test(trimmedAdminPath) || trimmedAdminPath.includes("..")) {
+      return { error: "后台路径不能包含空格、?、# 或 ..。", section: "credentials" };
+    }
+    if (normalizeAdminPathCompare(trimmedAdminPath) === "/") {
+      return { error: "后台路径不能为根路径 /。", section: "credentials" };
+    }
     if (!adminUser.trim()) {
       return { error: "管理员账号不能为空。", section: "credentials" };
+    }
+    if (adminAuthDraftValue.githubEnabled) {
+      if (!adminAuthDraftValue.githubClientID.trim()) {
+        return { error: "启用 GitHub OAuth 时必须填写 Client ID。", section: "security" };
+      }
+      const savedGithubClientID = (settings?.admin_auth?.github?.client_id || "").trim();
+      const githubClientChanged =
+        !savedGithubClientID || adminAuthDraftValue.githubClientID.trim() !== savedGithubClientID;
+      if (githubClientChanged && !adminAuthDraftValue.githubClientSecret.trim()) {
+        return { error: "启用 GitHub OAuth 时必须填写 Client Secret。", section: "security" };
+      }
+      if (!hasGithubAllowlist) {
+        return {
+          error: "启用 GitHub OAuth 时至少填写一个允许的用户名、邮箱或邮箱域名。",
+          section: "security",
+        };
+      }
+    }
+    if (adminAuthDraftValue.oidcEnabled) {
+      if (!isValidHTTPURL(adminAuthDraftValue.oidcIssuerURL.trim())) {
+        return {
+          error: "启用自定义 OIDC 时 Issuer URL 需为有效的 http:// 或 https:// 地址。",
+          section: "security",
+        };
+      }
+      if (!adminAuthDraftValue.oidcClientID.trim()) {
+        return { error: "启用自定义 OIDC 时必须填写 Client ID。", section: "security" };
+      }
+      const savedOIDCIssuer = (settings?.admin_auth?.oidc?.issuer_url || "").trim();
+      const savedOIDCClientID = (settings?.admin_auth?.oidc?.client_id || "").trim();
+      const oidcIdentityChanged =
+        !savedOIDCClientID ||
+        adminAuthDraftValue.oidcClientID.trim() !== savedOIDCClientID ||
+        adminAuthDraftValue.oidcIssuerURL.trim() !== savedOIDCIssuer;
+      if (oidcIdentityChanged && !adminAuthDraftValue.oidcClientSecret.trim()) {
+        return { error: "启用自定义 OIDC 时必须填写 Client Secret。", section: "security" };
+      }
+      if (!hasOIDCAllowlist) {
+        return {
+          error: "启用自定义 OIDC 时至少填写一个允许的 Subject、邮箱或邮箱域名。",
+          section: "security",
+        };
+      }
+    }
+    if (
+      !adminAuthDraftValue.passwordLoginEnabled &&
+      !adminAuthDraftValue.githubEnabled &&
+      !adminAuthDraftValue.oidcEnabled
+    ) {
+      return {
+        error: "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，请至少保留一种登录方式。",
+        section: "security",
+      };
     }
     const failLimit = parseStrictIntegerInput(loginFailLimit);
     if (failLimit === null || failLimit < 0) {
@@ -625,6 +712,9 @@ export default function BasicSettings({
     const validationError = validateBasicSettings();
     if (validationError) {
       setValidationErrorSections([validationError.section]);
+      if (validationError.section !== activeSection) {
+        onRequestSectionChange?.(validationError.section);
+      }
       setIsConfirmOpen(false);
       toast.error(validationError.error);
       return;
@@ -639,9 +729,13 @@ export default function BasicSettings({
           setValidationErrorSections([]);
           return next;
         } catch (error) {
-          setValidationErrorSections(
-            basicErrorSectionsFromMessage(error instanceof Error ? error.message : ""),
+          const errorSections = basicErrorSectionsFromMessage(
+            error instanceof Error ? error.message : "",
           );
+          setValidationErrorSections(errorSections);
+          if (errorSections.length > 0 && !errorSections.includes(activeSection || "")) {
+            onRequestSectionChange?.(errorSections[0]);
+          }
           throw error;
         }
       },
@@ -649,7 +743,7 @@ export default function BasicSettings({
       successToast: (next) => {
         const messages = ["基础设置已保存"];
         if (next.admin_path && next.admin_path !== previousPath) {
-          messages.push(`后台路径已更新为 ${next.admin_path}`);
+          messages.push(`后台路径已更新为 ${next.admin_path}，正在跳转至新地址…`);
         }
         if (next.admin_user && next.admin_user !== previousUser) {
           messages.push("管理员账号已变更，登录态已自动刷新");
@@ -674,7 +768,11 @@ export default function BasicSettings({
           const nextAdminPath = adminAppLocation(next.admin_path);
           const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
           if (nextAdminPath && currentLocation !== nextAdminPath) {
+            // 修改 admin_path 后旧路由已 404，需整页跳转到新入口以确保按需加载的脚本块从新基路径解析。
             window.history.replaceState({}, "", nextAdminPath);
+            window.setTimeout(() => {
+              window.location.replace(nextAdminPath);
+            }, 600);
           }
         }
       },
@@ -690,6 +788,7 @@ export default function BasicSettings({
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+    const previousPath = settings?.admin_path || "";
     void runAction({
       action: async () => {
         const payload = await parseJSONFile(file);
@@ -698,8 +797,8 @@ export default function BasicSettings({
       fallbackError: "导入配置失败",
       successToast: (response) => {
         const messages = ["配置已导入"];
-        if (response.settings?.admin_path) {
-          messages.push(`后台路径已更新为 ${response.settings.admin_path}`);
+        if (response.settings?.admin_path && response.settings.admin_path !== previousPath) {
+          messages.push(`后台路径已更新为 ${response.settings.admin_path}，正在跳转至新地址…`);
         }
         // P1：导出配置不含密钥，导入后必填项不全的渠道会静默失败；直接告知需要
         // 重新填写多少条，引导到渠道设置补全（与 App 的提示共用同一处文案）。
@@ -721,6 +820,28 @@ export default function BasicSettings({
         setAdminPass("");
         absorbSourceSignature(draftSignature({ ...canonicalDraft, adminPass: "" }));
         resetDirtyState(true);
+        const recovery = inspectImportedSecretsRecovery(canonicalSettings);
+        const needsRecovery = hasImportedSecretsRecovery(recovery);
+        const nextPath = response.settings?.admin_path || "";
+        if (nextPath && nextPath !== previousPath) {
+          const nextAdminPath = adminAppLocation(nextPath);
+          const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+          if (nextAdminPath && currentLocation !== nextAdminPath) {
+            if (needsRecovery) {
+              try {
+                window.sessionStorage.setItem(IMPORT_RECOVERY_STORAGE_KEY, JSON.stringify(recovery));
+              } catch {
+                // ignore storage failures in private contexts
+              }
+            }
+            window.history.replaceState({}, "", nextAdminPath);
+            window.setTimeout(() => {
+              window.location.replace(nextAdminPath);
+            }, 600);
+            return;
+          }
+        }
+        setImportRecovery(needsRecovery ? recovery : null);
       },
       setBusy: setIsImporting,
     });
@@ -775,10 +896,10 @@ export default function BasicSettings({
   })();
   const systemVersionStatusToneClass =
     systemVersionStatus.tone === "accent"
-      ? "text-[var(--accent-text)]"
+      ? "text-kumo-link"
       : systemVersionStatus.tone === "danger"
-        ? "text-[var(--danger-text)]"
-        : "text-[var(--label-2)]";
+        ? "text-kumo-danger"
+        : "text-kumo-subtle";
 
   const handleCheckSystemUpdate = () => {
     setLastCheckFailed(false);
@@ -798,7 +919,16 @@ export default function BasicSettings({
   const activeSection = resolveAdminSection("settings", section);
   const activeSectionLabel =
     basicSections.find((item) => item.id === activeSection)?.label || basicSections[0].label;
-  const activeSectionIconMeta = SECTION_ICON_META[activeSection || ""];
+  const effectiveAgentEndpoint =
+    agentEndpoint.trim() || settings?.agent_endpoint_suggestion?.trim() || "";
+  const isAgentEndpointLoopback = isLoopbackAgentHost(effectiveAgentEndpoint);
+  const adminPathChanged =
+    Boolean(adminPath.trim()) &&
+    normalizeAdminPathCompare(adminPath) !== normalizeAdminPathCompare(settings?.admin_path || "");
+  const nextNormalizedAdminPath = normalizeAdminPathCompare(adminPath);
+  const disablingPasswordLogin =
+    settings?.admin_auth?.password_login_enabled !== false &&
+    !adminAuthDraftValue.passwordLoginEnabled;
 
   return (
     // E-03：设置页窄版外壳（页头、表单同宽 880px）；A-12：保存入口移入浮动保存条，
@@ -808,23 +938,26 @@ export default function BasicSettings({
         breadcrumb={
           <>
             <span>基础设置</span>
-            <ChevronRight aria-hidden="true" className="h-3 w-3" />
+            <CaretRightIcon aria-hidden="true" className="h-3 w-3" />
           </>
         }
-        icon={activeSectionIconMeta?.icon}
-        iconClassName={activeSectionIconMeta?.background}
         title={activeSectionLabel}
       />
 
       {activeSection === "credentials" ? (
         <AdminSectionPanel label="入口凭证">
           <AdminGroupedCard>
-            <AdminGroupedFieldRow label="后台路径" htmlFor="admin-path">
+            <AdminGroupedFieldRow
+              label="后台路径"
+              htmlFor="admin-path"
+              hint="修改后旧入口地址会立即失效，保存后页面将自动跳转到新地址；如使用反向代理请同步更新。"
+            >
               <Input
                 id="admin-path"
                 name="admin-path"
+                aria-label="后台路径"
                 autoComplete="off"
-                className={`${adminInputClass} data-text`}
+                className="w-full data-text text-sm max-sm:text-base"
                 value={adminPath}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("adminPath")}
@@ -835,7 +968,8 @@ export default function BasicSettings({
               <Input
                 id="admin-user"
                 name="admin-user"
-                className={adminInputClass}
+                aria-label="管理员账号"
+                className="w-full text-sm max-sm:text-base"
                 autoComplete="username"
                 value={adminUser}
                 disabled={isBusy}
@@ -843,16 +977,18 @@ export default function BasicSettings({
               />
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="新密码" htmlFor="admin-pass" hint="留空则不修改当前密码。">
-              <Input
-                id="admin-pass"
-                name="admin-pass"
-                type="password"
-                className={adminInputClass}
-                autoComplete="new-password"
-                value={adminPass}
-                disabled={isBusy}
-                onChange={handleTextInputChange(setAdminPass)}
-              />
+              <div className="w-full">
+                <SensitiveInput
+                  id="admin-pass"
+                  name="admin-pass"
+                  aria-label="新密码"
+                  className="w-full text-sm max-sm:text-base"
+                  autoComplete="new-password"
+                  value={adminPass}
+                  disabled={isBusy}
+                  onChange={handleTextInputChange(setAdminPass)}
+                />
+              </div>
             </AdminGroupedFieldRow>
           </AdminGroupedCard>
         </AdminSectionPanel>
@@ -871,27 +1007,38 @@ export default function BasicSettings({
             >
               <Switch
                 id="password-login-enabled"
+                aria-label="启用密码登录"
+                size="base"
                 checked={adminAuthDraftValue.passwordLoginEnabled}
                 disabled={isBusy}
                 onCheckedChange={(checked) => updateAdminAuthDraft("passwordLoginEnabled", Boolean(checked))}
               />
             </AdminGroupedSwitchRow>
           </AdminGroupedCard>
-          {!adminAuthDraftValue.passwordLoginEnabled &&
-          !adminAuthDraftValue.githubEnabled &&
-          !adminAuthDraftValue.oidcEnabled ? (
-            <div
-              role="status"
-              className="flex items-start gap-3 rounded-[var(--r-md)] bg-[var(--warn-tint)] px-4 py-3 text-[13px] leading-relaxed text-[var(--warn-text)]"
-            >
-              <span
-                aria-hidden="true"
-                className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--warn)] text-xs font-semibold leading-none text-white"
+          {!adminAuthDraftValue.passwordLoginEnabled ? (
+            !hasConfiguredOAuthProvider ? (
+              <Banner
+                role="alert"
+                variant="error"
+                icon={<WarningCircleIcon weight="fill" className="h-5 w-5" />}
+                className="text-[13px] leading-relaxed"
               >
-                !
-              </span>
-              <span>已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，保存后将无法登录管理后台。</span>
-            </div>
+                <span>
+                  {!adminAuthDraftValue.githubEnabled && !adminAuthDraftValue.oidcEnabled
+                    ? "已关闭密码登录且未启用任何 OAuth / OIDC 登录方式，请至少保留一种可用登录方式后才能保存。"
+                    : "已关闭密码登录，但当前启用的 OAuth / OIDC 尚未填写完整（需要 Client ID、允许列表等），补全前无法保存。"}
+                </span>
+              </Banner>
+            ) : (
+              <Banner
+                role="status"
+                variant="alert"
+                icon={<WarningIcon weight="fill" className="h-5 w-5" />}
+                className="text-[13px] leading-relaxed"
+              >
+                <span>关闭密码登录后，建议先在无痕窗口验证 OAuth / OIDC 登录可用，再退出当前会话。</span>
+              </Banner>
+            )
           ) : null}
 
           <AdminSectionPanel label="GitHub OAuth" title="GitHub OAuth">
@@ -903,6 +1050,8 @@ export default function BasicSettings({
               >
                 <Switch
                   id="github-oauth-enabled"
+                  aria-label="启用"
+                  size="base"
                   checked={adminAuthDraftValue.githubEnabled}
                   disabled={isBusy}
                   onCheckedChange={(checked) => updateAdminAuthDraft("githubEnabled", Boolean(checked))}
@@ -912,7 +1061,8 @@ export default function BasicSettings({
                 <Input
                   id="github-display-name"
                   name="github-display-name"
-                  className={adminInputClass}
+                  aria-label="显示名称"
+                  className="w-full text-sm max-sm:text-base"
                   value={adminAuthDraftValue.githubDisplayName}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubDisplayName")}
@@ -922,8 +1072,9 @@ export default function BasicSettings({
                 <Input
                   id="github-client-id"
                   name="github-client-id"
+                  aria-label="Client ID"
                   autoComplete="off"
-                  className={`${adminInputClass} data-text`}
+                  className="w-full data-text text-sm max-sm:text-base"
                   value={adminAuthDraftValue.githubClientID}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubClientID")}
@@ -934,23 +1085,26 @@ export default function BasicSettings({
                 htmlFor="github-client-secret"
                 hint="重置后留空 = 保留当前 Secret，不会清空。"
               >
-                <Input
-                  id="github-client-secret"
-                  name="github-client-secret"
-                  type="password"
-                  autoComplete="off"
-                  className={`${adminInputClass} data-text`}
-                  value={adminAuthDraftValue.githubClientSecret}
-                  disabled={isBusy}
-                  onChange={handleAdminAuthInputChange("githubClientSecret")}
-                  placeholder="留空则保留当前 Secret"
-                />
+                <div className="w-full">
+                  <SensitiveInput
+                    id="github-client-secret"
+                    name="github-client-secret"
+                    aria-label="Client Secret"
+                    autoComplete="off"
+                    className="w-full data-text text-sm max-sm:text-base"
+                    value={adminAuthDraftValue.githubClientSecret}
+                    disabled={isBusy}
+                    onChange={handleAdminAuthInputChange("githubClientSecret")}
+                    placeholder="留空则保留当前 Secret"
+                  />
+                </div>
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="Scopes" htmlFor="github-scopes">
-                <Textarea
+                <InputArea
                   id="github-scopes"
                   name="github-scopes"
-                  className={adminTextareaClass}
+                  aria-label="Scopes"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.githubScopes}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubScopes")}
@@ -958,10 +1112,11 @@ export default function BasicSettings({
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的用户名" htmlFor="github-allowed-logins">
-                <Textarea
+                <InputArea
                   id="github-allowed-logins"
                   name="github-allowed-logins"
-                  className={adminTextareaClass}
+                  aria-label="允许的用户名"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.githubAllowedLogins}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubAllowedLogins")}
@@ -969,10 +1124,11 @@ export default function BasicSettings({
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的邮箱" htmlFor="github-allowed-emails">
-                <Textarea
+                <InputArea
                   id="github-allowed-emails"
                   name="github-allowed-emails"
-                  className={adminTextareaClass}
+                  aria-label="允许的邮箱"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.githubAllowedEmails}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubAllowedEmails")}
@@ -980,10 +1136,11 @@ export default function BasicSettings({
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的邮箱域名" htmlFor="github-allowed-domains">
-                <Textarea
+                <InputArea
                   id="github-allowed-domains"
                   name="github-allowed-domains"
-                  className={adminTextareaClass}
+                  aria-label="允许的邮箱域名"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.githubAllowedEmailDomains}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("githubAllowedEmailDomains")}
@@ -993,6 +1150,8 @@ export default function BasicSettings({
               <AdminGroupedSwitchRow label="要求已验证邮箱" htmlFor="github-require-verified-email">
                 <Switch
                   id="github-require-verified-email"
+                  aria-label="要求已验证邮箱"
+                  size="base"
                   checked={adminAuthDraftValue.githubRequireVerifiedEmail}
                   disabled={isBusy}
                   onCheckedChange={(checked) => updateAdminAuthDraft("githubRequireVerifiedEmail", Boolean(checked))}
@@ -1010,6 +1169,8 @@ export default function BasicSettings({
               >
                 <Switch
                   id="oidc-enabled"
+                  aria-label="启用"
+                  size="base"
                   checked={adminAuthDraftValue.oidcEnabled}
                   disabled={isBusy}
                   onCheckedChange={(checked) => updateAdminAuthDraft("oidcEnabled", Boolean(checked))}
@@ -1019,7 +1180,8 @@ export default function BasicSettings({
                 <Input
                   id="oidc-display-name"
                   name="oidc-display-name"
-                  className={adminInputClass}
+                  aria-label="显示名称"
+                  className="w-full text-sm max-sm:text-base"
                   value={adminAuthDraftValue.oidcDisplayName}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcDisplayName")}
@@ -1029,11 +1191,12 @@ export default function BasicSettings({
                 <Input
                   id="oidc-issuer-url"
                   name="oidc-issuer-url"
+                  aria-label="Issuer URL"
                   type="url"
                   autoComplete="off"
                   inputMode="url"
                   spellCheck={false}
-                  className={adminInputClass}
+                  className="w-full text-sm max-sm:text-base"
                   value={adminAuthDraftValue.oidcIssuerURL}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcIssuerURL")}
@@ -1044,8 +1207,9 @@ export default function BasicSettings({
                 <Input
                   id="oidc-client-id"
                   name="oidc-client-id"
+                  aria-label="Client ID"
                   autoComplete="off"
-                  className={`${adminInputClass} data-text`}
+                  className="w-full data-text text-sm max-sm:text-base"
                   value={adminAuthDraftValue.oidcClientID}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcClientID")}
@@ -1056,23 +1220,26 @@ export default function BasicSettings({
                 htmlFor="oidc-client-secret"
                 hint="重置后留空 = 保留当前 Secret，不会清空。"
               >
-                <Input
-                  id="oidc-client-secret"
-                  name="oidc-client-secret"
-                  type="password"
-                  autoComplete="off"
-                  className={`${adminInputClass} data-text`}
-                  value={adminAuthDraftValue.oidcClientSecret}
-                  disabled={isBusy}
-                  onChange={handleAdminAuthInputChange("oidcClientSecret")}
-                  placeholder="留空则保留当前 Secret"
-                />
+                <div className="w-full">
+                  <SensitiveInput
+                    id="oidc-client-secret"
+                    name="oidc-client-secret"
+                    aria-label="Client Secret"
+                    autoComplete="off"
+                    className="w-full data-text text-sm max-sm:text-base"
+                    value={adminAuthDraftValue.oidcClientSecret}
+                    disabled={isBusy}
+                    onChange={handleAdminAuthInputChange("oidcClientSecret")}
+                    placeholder="留空则保留当前 Secret"
+                  />
+                </div>
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="Scopes" htmlFor="oidc-scopes">
-                <Textarea
+                <InputArea
                   id="oidc-scopes"
                   name="oidc-scopes"
-                  className={adminTextareaClass}
+                  aria-label="Scopes"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.oidcScopes}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcScopes")}
@@ -1080,20 +1247,22 @@ export default function BasicSettings({
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的 Subject" htmlFor="oidc-allowed-subjects">
-                <Textarea
+                <InputArea
                   id="oidc-allowed-subjects"
                   name="oidc-allowed-subjects"
-                  className={adminTextareaClass}
+                  aria-label="允许的 Subject"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.oidcAllowedSubjects}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcAllowedSubjects")}
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的邮箱" htmlFor="oidc-allowed-emails">
-                <Textarea
+                <InputArea
                   id="oidc-allowed-emails"
                   name="oidc-allowed-emails"
-                  className={adminTextareaClass}
+                  aria-label="允许的邮箱"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.oidcAllowedEmails}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcAllowedEmails")}
@@ -1101,10 +1270,11 @@ export default function BasicSettings({
                 />
               </AdminGroupedFieldRow>
               <AdminGroupedFieldRow label="允许的邮箱域名" htmlFor="oidc-allowed-domains">
-                <Textarea
+                <InputArea
                   id="oidc-allowed-domains"
                   name="oidc-allowed-domains"
-                  className={adminTextareaClass}
+                  aria-label="允许的邮箱域名"
+                  className="min-h-[88px] w-full resize-y text-sm leading-relaxed max-sm:text-base"
                   value={adminAuthDraftValue.oidcAllowedEmailDomains}
                   disabled={isBusy}
                   onChange={handleAdminAuthInputChange("oidcAllowedEmailDomains")}
@@ -1114,6 +1284,8 @@ export default function BasicSettings({
               <AdminGroupedSwitchRow label="要求 email_verified" htmlFor="oidc-require-email-verified">
                 <Switch
                   id="oidc-require-email-verified"
+                  aria-label="要求 email_verified"
+                  size="base"
                   checked={adminAuthDraftValue.oidcRequireEmailVerified}
                   disabled={isBusy}
                   onCheckedChange={(checked) => updateAdminAuthDraft("oidcRequireEmailVerified", Boolean(checked))}
@@ -1129,10 +1301,11 @@ export default function BasicSettings({
               <Input
                 id="login-fail-limit"
                 name="login-fail-limit"
+                aria-label="失败次数上限"
                 type="number"
                 min={0}
                 autoComplete="off"
-                className={`${adminInputClass} tabular-nums`}
+                className="w-full text-sm tabular-nums max-sm:text-base"
                 value={loginFailLimit}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("loginFailLimit")}
@@ -1142,10 +1315,11 @@ export default function BasicSettings({
               <Input
                 id="login-fail-window"
                 name="login-fail-window"
+                aria-label="统计窗口（分钟）"
                 type="number"
                 min={1}
                 autoComplete="off"
-                className={`${adminInputClass} tabular-nums`}
+                className="w-full text-sm tabular-nums max-sm:text-base"
                 value={loginFailWindow}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("loginFailWindow")}
@@ -1155,10 +1329,11 @@ export default function BasicSettings({
               <Input
                 id="login-lock-minutes"
                 name="login-lock-minutes"
+                aria-label="锁定时长（分钟）"
                 type="number"
                 min={1}
                 autoComplete="off"
-                className={`${adminInputClass} tabular-nums`}
+                className="w-full text-sm tabular-nums max-sm:text-base"
                 value={loginLockMinutes}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("loginLockMinutes")}
@@ -1173,8 +1348,9 @@ export default function BasicSettings({
               <Input
                 id="turnstile-site-key"
                 name="turnstile-site-key"
+                aria-label="Site Key"
                 autoComplete="off"
-                className={`${adminInputClass} data-text`}
+                className="w-full data-text text-sm max-sm:text-base"
                 value={turnstileSiteKey}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("turnstileSiteKey")}
@@ -1182,17 +1358,19 @@ export default function BasicSettings({
               />
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="Secret Key" htmlFor="turnstile-secret-key">
-              <Input
-                id="turnstile-secret-key"
-                name="turnstile-secret-key"
-                type="password"
-                autoComplete="off"
-                className={`${adminInputClass} data-text`}
-                value={turnstileSecretKey}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("turnstileSecretKey")}
-                placeholder={settings?.turnstile_site_key ? "已配置（留空保持不变）" : "0x4AAAAA…"}
-              />
+              <div className="w-full">
+                <SensitiveInput
+                  id="turnstile-secret-key"
+                  name="turnstile-secret-key"
+                  aria-label="Secret Key"
+                  autoComplete="off"
+                  className="w-full data-text text-sm max-sm:text-base"
+                  value={turnstileSecretKey}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("turnstileSecretKey")}
+                  placeholder={settings?.turnstile_site_key ? "已配置（留空保持不变）" : "0x4AAAAA…"}
+                />
+              </div>
             </AdminGroupedFieldRow>
           </AdminGroupedCard>
         </AdminSectionPanel>
@@ -1200,17 +1378,18 @@ export default function BasicSettings({
       ) : null}
 
       {activeSection === "agent" ? (
-        <AdminSectionPanel label="接入配置">
+        <AdminSectionPanel label="接入配置" className="space-y-4">
           <AdminGroupedCard>
             <AdminGroupedFieldRow label="Agent 对接地址" htmlFor="agent-endpoint">
               <Input
                 id="agent-endpoint"
                 name="agent-endpoint"
+                aria-label="Agent 对接地址"
                 type="url"
                 autoComplete="off"
                 inputMode="url"
                 spellCheck={false}
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={agentEndpoint}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("agentEndpoint")}
@@ -1226,18 +1405,35 @@ export default function BasicSettings({
                   : "建议使用高强度随机 Token，修改后新接入 Agent 需使用新 Token。"
               }
             >
-              <Input
-                id="agent-token"
-                name="agent-token"
-                autoComplete="off"
-                className={`${adminInputClass} data-text`}
-                value={agentToken}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("agentToken")}
-                placeholder={settings?.agent_token_set ? "已配置（输入新值可更换）" : "例如：cm-agent-token-abc123…"}
-              />
+              <div className="w-full">
+                <SensitiveInput
+                  id="agent-token"
+                  name="agent-token"
+                  aria-label="Agent Token"
+                  autoComplete="off"
+                  className="w-full data-text text-sm max-sm:text-base"
+                  value={agentToken}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("agentToken")}
+                  placeholder={settings?.agent_token_set ? "已配置（输入新值可更换）" : "例如：cm-agent-token-abc123…"}
+                />
+              </div>
             </AdminGroupedFieldRow>
           </AdminGroupedCard>
+          {isAgentEndpointLoopback ? (
+            <Banner
+              role="status"
+              variant="alert"
+              icon={<WarningIcon weight="fill" className="h-5 w-5" />}
+              className="text-[13px] leading-relaxed"
+            >
+              <span>
+                {agentEndpoint.trim()
+                  ? "当前 Agent 对接地址指向本机回环地址（如 localhost / 127.0.0.1），仅本机 Agent 可达；接入远程服务器前请填写公网或内网可达的域名 / IP。"
+                  : "当前未设置 Agent 对接地址，默认推断地址为本机回环地址；接入远程服务器前请填写公网或内网可达的域名 / IP。"}
+              </span>
+            </Banner>
+          ) : null}
         </AdminSectionPanel>
       ) : null}
 
@@ -1248,8 +1444,9 @@ export default function BasicSettings({
               <Input
                 id="site-title"
                 name="site-title"
+                aria-label="站点 Title"
                 autoComplete="off"
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={siteTitle}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("siteTitle")}
@@ -1259,11 +1456,12 @@ export default function BasicSettings({
               <Input
                 id="site-icon"
                 name="site-icon"
+                aria-label="站点 Icon"
                 type="url"
                 autoComplete="off"
                 inputMode="url"
                 spellCheck={false}
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={siteIcon}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("siteIcon")}
@@ -1274,11 +1472,12 @@ export default function BasicSettings({
               <Input
                 id="site-background-image"
                 name="site-background-image"
+                aria-label="首页背景图"
                 type="url"
                 autoComplete="off"
                 inputMode="url"
                 spellCheck={false}
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={siteBackgroundImage}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("siteBackgroundImage")}
@@ -1289,8 +1488,9 @@ export default function BasicSettings({
               <Input
                 id="home-title"
                 name="home-title"
+                aria-label="首页标题"
                 autoComplete="off"
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={homeTitle}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("homeTitle")}
@@ -1300,37 +1500,42 @@ export default function BasicSettings({
               <Input
                 id="home-subtitle"
                 name="home-subtitle"
+                aria-label="首页副标题"
                 autoComplete="off"
-                className={adminInputClass}
+                className="w-full text-sm max-sm:text-base"
                 value={homeSubtitle}
                 disabled={isBusy}
                 onChange={handleTextFieldChange("homeSubtitle")}
               />
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="界面语言" htmlFor="site-locale">
-              <Select
-                value={locale}
-                disabled={isBusy}
-                onValueChange={(value) => {
-                  if (isBusy) {
-                    return;
-                  }
-                  updateBasicDraft("locale", normalizeLocaleValue(value || undefined));
-                }}
-              >
-                <SelectTrigger id="site-locale" size="sm" className={cn(adminSelectTriggerClass, "w-full sm:w-56")}>
-                  <SelectValue placeholder="选择语言…">
-                    {localeOptions.find((item) => item.value === locale)?.label || locale}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className={adminSelectContentClass}>
+              <div className="w-full sm:w-56">
+                <Select
+                  id="site-locale"
+                  aria-label="界面语言"
+                  value={locale}
+                  disabled={isBusy}
+                  placeholder="选择语言…"
+                  className="w-full text-sm"
+                  renderValue={(value) => (
+                    <span data-admin-i18n-skip="">
+                      {localeOptions.find((item) => item.value === value)?.label || value}
+                    </span>
+                  )}
+                  onValueChange={(value) => {
+                    if (isBusy || value === null) {
+                      return;
+                    }
+                    updateBasicDraft("locale", normalizeLocaleValue(value || undefined));
+                  }}
+                >
                   {localeOptions.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {item.label}
-                    </SelectItem>
+                    <Select.Option key={item.value} value={item.value} className="text-sm">
+                      <span data-admin-i18n-skip="">{item.label}</span>
+                    </Select.Option>
                   ))}
-                </SelectContent>
-              </Select>
+                </Select>
+              </div>
             </AdminGroupedFieldRow>
             <AdminGroupedSwitchRow
               label="国家地区分组导航"
@@ -1339,6 +1544,8 @@ export default function BasicSettings({
             >
               <Switch
                 id="region-group-enabled"
+                aria-label="国家地区分组导航"
+                size="base"
                 checked={regionGroupEnabled}
                 disabled={isBusy}
                 onCheckedChange={(checked) => {
@@ -1363,7 +1570,7 @@ export default function BasicSettings({
             <AdminGroupedFieldRow
               label={
                 <span className="block">
-                  <span className="block text-[15px] font-semibold leading-5 text-[var(--label-1)]">
+                  <span className="block text-[15px] font-semibold leading-5 text-kumo-default">
                     版本
                   </span>
                   <span
@@ -1375,7 +1582,7 @@ export default function BasicSettings({
               }
             >
               <div className="flex w-full flex-wrap items-center justify-end gap-x-3 gap-y-1.5 sm:w-auto">
-                <span className="data-text text-[15px] leading-none text-[var(--label-2)]">
+                <span className="data-text text-[15px] leading-none text-kumo-subtle">
                   {systemVersionLabel}
                 </span>
                 {systemUpdateEntryVisible && systemUpdateInfo?.html_url ? (
@@ -1391,7 +1598,9 @@ export default function BasicSettings({
                 {systemUpdateEntryVisible ? (
                   <Button
                     type="button"
-                    className={cn(adminPrimaryButtonClass, "h-[30px] min-w-0 px-4")}
+                    variant="primary"
+                    size="sm"
+                    loading={systemUpdateBusy}
                     disabled={systemUpdateActionDisabled}
                     onClick={() => {
                       onTriggerSystemUpdate().catch((error) => {
@@ -1399,15 +1608,15 @@ export default function BasicSettings({
                       });
                     }}
                   >
-                    {systemUpdateBusy ? (
-                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                    ) : null}
                     {systemUpdateBusy ? "更新中…" : "更新"}
                   </Button>
                 ) : (
-                  <button
+                  <Button
                     type="button"
-                    className={adminTextButtonClass}
+                    variant="ghost"
+                    size="sm"
+                    loading={refreshingSystemUpdate}
+                    className={cn(adminTextButtonClass, "h-8 shadow-none")}
                     disabled={
                       refreshingSystemUpdate ||
                       startingSystemUpdate ||
@@ -1416,7 +1625,7 @@ export default function BasicSettings({
                     onClick={handleCheckSystemUpdate}
                   >
                     检查
-                  </button>
+                  </Button>
                 )}
               </div>
             </AdminGroupedFieldRow>
@@ -1425,9 +1634,11 @@ export default function BasicSettings({
           <AdminSectionPanel label="配置备份" title="配置备份">
             <AdminGroupedCard>
               <AdminGroupedFieldRow label="导出配置" hint="下载当前配置（不含密钥）">
-                <button
+                <Button
                   type="button"
-                  className={adminTextButtonClass}
+                  variant="ghost"
+                  size="sm"
+                  className={cn(adminTextButtonClass, "h-8 shadow-none")}
                   disabled={isBusy}
                   onClick={() => {
                     void runAction({
@@ -1437,31 +1648,141 @@ export default function BasicSettings({
                   }}
                 >
                   导出
-                </button>
+                </Button>
               </AdminGroupedFieldRow>
-              <AdminGroupedFieldRow label="导入配置" hint="从备份文件恢复，密钥保持不变">
-                <AlertDialog>
-                  <AlertDialogTrigger className={adminTextButtonClass} type="button" disabled={isBusy}>
-                    {isImporting ? "导入中…" : "导入…"}
-                  </AlertDialogTrigger>
-                  <AlertDialogContent className={adminDialogContentClass} variant="danger">
-                    <AlertDialogHeader className={adminDialogHeaderClass}>
-                      <AlertDialogTitle>确认导入配置？当前环境凭证与 Agent 运行时任务会保留。</AlertDialogTitle>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter className={adminDialogFooterClass}>
-                      <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-                      <AlertDialogAction
-                        className={adminDialogDangerActionClass}
-                        onClick={() => fileInputRef.current?.click()}
+              <AdminGroupedFieldRow
+                label="导入配置"
+                hint="同实例恢复会保留原有密钥；迁移到新实例时需重新填写通知渠道、OAuth 与 AI 密钥"
+              >
+                <Dialog.Root
+                  role="alertdialog"
+                  open={isImportConfirmOpen}
+                  onOpenChange={setIsImportConfirmOpen}
+                >
+                  <Dialog.Trigger
+                    render={(props) => (
+                      <Button
+                        {...props}
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        loading={isImporting}
+                        className={cn(adminTextButtonClass, "h-8 shadow-none")}
                         disabled={isBusy}
                       >
+                        {isImporting ? "导入中…" : "导入…"}
+                      </Button>
+                    )}
+                  />
+                  <Dialog className="p-6">
+                    <Dialog.Title className="text-base font-semibold text-kumo-default">
+                      确认导入配置？
+                    </Dialog.Title>
+                    <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
+                      当前环境凭证与 Agent 运行时任务会保留；导出文件不含敏感密钥，迁移到新实例后缺失密钥的通知渠道与 OAuth 登录会被自动停用，需重新补全。
+                    </Dialog.Description>
+                    <div className="mt-6 flex items-center justify-end gap-2">
+                      <Dialog.Close
+                        render={(props) => (
+                          <Button variant="secondary" {...props}>
+                            取消
+                          </Button>
+                        )}
+                      />
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        loading={isImporting}
+                        disabled={isBusy}
+                        onClick={() => {
+                          setIsImportConfirmOpen(false);
+                          fileInputRef.current?.click();
+                        }}
+                      >
                         {isImporting ? "导入中…" : "确认导入"}
-                      </AlertDialogAction>
-                    </AlertDialogFooter>
-                  </AlertDialogContent>
-                </AlertDialog>
+                      </Button>
+                    </div>
+                  </Dialog>
+                </Dialog.Root>
               </AdminGroupedFieldRow>
             </AdminGroupedCard>
+
+            {importRecovery ? (
+              <Banner
+                role="status"
+                variant="alert"
+                icon={<WarningIcon weight="fill" className="h-5 w-5" />}
+                className="mt-3 text-[13px] leading-relaxed"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <p className="font-semibold">导入完成，以下密钥需要重新补全：</p>
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {importRecovery.missingChannelCount > 0 ? (
+                          <li>{`${importRecovery.missingChannelCount} 个通知渠道缺少密钥（已自动停用）`}</li>
+                        ) : null}
+                        {importRecovery.disabledOAuthProviders.length > 0 ? (
+                          <li>
+                            <span>以下 OAuth / OIDC 登录缺少 Client Secret（已自动停用）：</span>
+                            <span data-admin-i18n-skip="">
+                              {importRecovery.disabledOAuthProviders.join(" / ")}
+                            </span>
+                          </li>
+                        ) : null}
+                        {importRecovery.missingAIProviderCount > 0 ? (
+                          <li>{`${importRecovery.missingAIProviderCount} 个 AI 服务商缺少 API Key`}</li>
+                        ) : null}
+                      </ul>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className={cn(adminTextButtonClass, "h-7 shrink-0 text-xs shadow-none")}
+                      onClick={() => setImportRecovery(null)}
+                    >
+                      知道了
+                    </Button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {importRecovery.missingChannelCount > 0 && onNavigate ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className={cn(adminTextButtonClass, "h-7 shadow-none")}
+                        onClick={() => onNavigate("alerts", "channels")}
+                      >
+                        前往渠道设置
+                      </Button>
+                    ) : null}
+                    {importRecovery.disabledOAuthProviders.length > 0 && onRequestSectionChange ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className={cn(adminTextButtonClass, "h-7 shadow-none")}
+                        onClick={() => onRequestSectionChange("security")}
+                      >
+                        前往安全设置
+                      </Button>
+                    ) : null}
+                    {importRecovery.missingAIProviderCount > 0 && onNavigate ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className={cn(adminTextButtonClass, "h-7 shadow-none")}
+                        onClick={() => onNavigate("ai")}
+                      >
+                        前往运维助手
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              </Banner>
+            ) : null}
 
             <input
               ref={fileInputRef}
@@ -1488,34 +1809,31 @@ export default function BasicSettings({
                 htmlFor="resource-history-days"
                 hint="每 30 秒记录节点 CPU、内存、网络，供 AI 运维助手分析历史；修改后立即生效，缩短保留期会删除更早的数据。"
               >
-                <Select
-                  value={resourceHistoryDays}
-                  disabled={isBusy}
-                  onValueChange={(value) => {
-                    if (isBusy) {
-                      return;
-                    }
-                    updateBasicDraft("resourceHistoryDays", String(value || "7"));
-                  }}
-                >
-                  <SelectTrigger
+                <div className="w-full sm:w-40">
+                  <Select
                     id="resource-history-days"
-                    size="sm"
-                    className={cn(adminSelectTriggerClass, "w-full sm:w-40")}
+                    aria-label="资源历史保留"
+                    value={resourceHistoryDays}
+                    disabled={isBusy}
+                    placeholder="选择保留期…"
+                    className="w-full text-sm"
+                    renderValue={(value) =>
+                      resourceHistoryDayOptions.find((item) => item.value === value)?.label || value
+                    }
+                    onValueChange={(value) => {
+                      if (isBusy || value === null) {
+                        return;
+                      }
+                      updateBasicDraft("resourceHistoryDays", String(value || "7"));
+                    }}
                   >
-                    <SelectValue placeholder="选择保留期…">
-                      {resourceHistoryDayOptions.find((item) => item.value === resourceHistoryDays)?.label ||
-                        resourceHistoryDays}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent className={adminSelectContentClass}>
                     {resourceHistoryDayOptions.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
+                      <Select.Option key={item.value} value={item.value} className="text-sm">
                         {item.label}
-                      </SelectItem>
+                      </Select.Option>
                     ))}
-                  </SelectContent>
-                </Select>
+                  </Select>
+                </div>
               </AdminGroupedFieldRow>
             </AdminGroupedCard>
           </AdminSectionPanel>
@@ -1541,7 +1859,7 @@ export default function BasicSettings({
                 },
               ].map((row) => (
                 <AdminGroupedFieldRow key={row.label} label={row.label}>
-                  <span className="data-text text-[13px] leading-5 text-[var(--label-1)]">
+                  <span className="data-text text-[13px] leading-5 text-kumo-default">
                     {row.value}
                   </span>
                 </AdminGroupedFieldRow>
@@ -1561,6 +1879,9 @@ export default function BasicSettings({
             const validationError = validateBasicSettings();
             if (validationError) {
               setValidationErrorSections([validationError.section]);
+              if (validationError.section !== activeSection) {
+                onRequestSectionChange?.(validationError.section);
+              }
               toast.error(validationError.error);
               return;
             }
@@ -1571,19 +1892,52 @@ export default function BasicSettings({
         />
       ) : null}
 
-      <AlertDialog open={isConfirmOpen} onOpenChange={setIsConfirmOpen}>
-        <AlertDialogContent className={adminDialogContentClass}>
-          <AlertDialogHeader className={adminDialogHeaderClass}>
-            <AlertDialogTitle>确认保存基础设置？</AlertDialogTitle>
-          </AlertDialogHeader>
-          <AlertDialogFooter className={adminDialogFooterClass}>
-            <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={persistSettings} className={adminPrimaryButtonClass}>
+      <Dialog.Root role="alertdialog" open={isConfirmOpen} onOpenChange={setIsConfirmOpen}>
+        <Dialog className="p-6">
+          <Dialog.Title className="text-base font-semibold text-kumo-default">
+            确认保存基础设置？
+          </Dialog.Title>
+          {adminPathChanged || disablingPasswordLogin ? (
+            <Dialog.Description className="mt-2 space-y-1.5 text-sm leading-relaxed text-kumo-subtle">
+              {adminPathChanged ? (
+                <span className="block">
+                  <span>后台路径将变更为 </span>
+                  <span className="data-text font-medium text-kumo-default" data-admin-i18n-skip="">
+                    {nextNormalizedAdminPath}
+                  </span>
+                  <span>，原路径会立即失效，保存后页面将自动跳转到新地址。</span>
+                </span>
+              ) : null}
+              {disablingPasswordLogin ? (
+                <span className="block">
+                  密码登录将被关闭；请先在无痕窗口确认 OAuth / OIDC 登录可用，以免锁出管理后台。
+                </span>
+              ) : null}
+            </Dialog.Description>
+          ) : null}
+          <div className="mt-6 flex items-center justify-end gap-2">
+            <Dialog.Close
+              render={(props) => (
+                <Button variant="secondary" {...props}>
+                  取消
+                </Button>
+              )}
+            />
+            <Button
+              type="button"
+              variant={disablingPasswordLogin ? "destructive" : "primary"}
+              loading={isSaving}
+              disabled={isBusy}
+              onClick={() => {
+                setIsConfirmOpen(false);
+                persistSettings();
+              }}
+            >
               确认保存
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
     </div>
   );
 }

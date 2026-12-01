@@ -12,11 +12,15 @@ services:
       # 如需分离管理端与展示接口，请同时取消下一行注释，并设置 CM_PUBLIC_LISTEN=25013。
       # - "25013:25013"
     environment:
+      # 可选：监听地址（默认 :25012；管理端与未拆分时的展示页共用此地址）。
+      # CM_LISTEN: ":25012"
       # 可选：启用“硬隔离”模式后，展示页与管理后台分别监听不同端口。
       # 例如：CM_PUBLIC_LISTEN=25013
       # 新版 Agent 默认优先尝试 gRPC；如果前置代理不支持 HTTP/2 / h2c，会自动回退到 HTTP。
       CM_PUBLIC_LISTEN: "${CM_PUBLIC_LISTEN:-}"
       CM_DATA_DIR: /data
+      # 可选：通过 Nginx / Caddy 等反向代理对外提供服务时设为 "true"，以信任 X-Forwarded-* 请求头。
+      # CM_TRUST_PROXY_HEADERS: "false"
       # 管理后台 Docker 一键更新需要显式 opt-in；挂载 docker.sock 并确认风险后再改为 "1"。
       CM_ENABLE_DOCKER_UPDATE: "0"
     volumes:

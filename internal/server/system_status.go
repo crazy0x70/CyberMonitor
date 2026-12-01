@@ -263,7 +263,7 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	thresholdRules := make(map[string]struct{}, len(s.settings.AlertRules))
+	thresholdRules := make(map[string]AlertRule, len(s.settings.AlertRules))
 	for _, rule := range s.settings.AlertRules {
 		if !rule.Enabled {
 			continue
@@ -271,7 +271,7 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 		if rule.Metric == alertMetricOffline || rule.Metric == alertMetricExpiry || rule.Metric == alertMetricTrafficQuota {
 			continue
 		}
-		thresholdRules[rule.ID] = struct{}{}
+		thresholdRules[rule.ID] = rule
 	}
 
 	var counts SystemStatusAlerts
@@ -284,15 +284,25 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 		if !ok {
 			continue
 		}
-		if _, isThreshold := thresholdRules[ruleID]; !isThreshold {
+		rule, isThreshold := thresholdRules[ruleID]
+		if !isThreshold {
+			continue
+		}
+		profile := s.profiles[nodeID]
+		if !isAlertEnabled(profile) || !ruleScopeMatches(rule.Scope, nodeID, profile) {
 			continue
 		}
 		counts.Firing++
 		nodes[nodeID] = struct{}{}
 	}
-	if s.offlineAlertRuleLocked().Enabled && s.settings.AlertOfflineSec > 0 {
+	offlineRule := s.offlineAlertRuleLocked()
+	if offlineRule.Enabled && s.settings.AlertOfflineSec > 0 {
 		for nodeID, state := range s.alerted {
 			if state.RecoveryPending {
+				continue
+			}
+			profile := s.profiles[nodeID]
+			if !isAlertEnabled(profile) || !ruleScopeMatches(offlineRule.Scope, nodeID, profile) {
 				continue
 			}
 			counts.Firing++
@@ -304,7 +314,7 @@ func (s *Store) alertStatusCounts() SystemStatusAlerts {
 }
 
 // systemStatusDataDir 统计数据目录占用：state.json 单文件大小、history 目录
-// （network + offline 两个 TSDB）总大小、以及所在文件系统的剩余空间。任一统计
+// （network + resource + offline 三个 TSDB）总大小、以及所在文件系统的剩余空间。任一统计
 // 失败（如测试中的裸 Store 没有数据目录）保持 0。
 func systemStatusDataDir(store *Store, monitor *systemStatusMonitor, now time.Time) SystemStatusDataDir {
 	var result SystemStatusDataDir

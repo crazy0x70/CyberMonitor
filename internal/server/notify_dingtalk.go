@@ -53,23 +53,43 @@ func newDingtalkNotifier(ch NotifyChannel) (Notifier, error) {
 	}, nil
 }
 
+const dingtalkMarkdownByteLimit = 18000
+
 func (n *dingtalkNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
 		return errors.New("钉钉消息为空")
 	}
 	title, _ := splitNotifyTitleBody(text)
-	// atMobiles 为 nil 时编码为 null，钉钉期望数组；空列表显式下发。
-	atMobiles := n.atMobiles
-	if atMobiles == nil {
-		atMobiles = []string{}
+	chunks := splitNotifyTextByBytes(text, dingtalkMarkdownByteLimit)
+	total := len(chunks)
+	for index, chunk := range chunks {
+		isLast := index == total-1
+		atMobiles := []string{}
+		isAtAll := false
+		if isLast {
+			if n.atMobiles != nil {
+				atMobiles = n.atMobiles
+			}
+			isAtAll = n.atAll
+		}
+		if err := n.sendMarkdown(ctx, title, chunk, atMobiles, isAtAll); err != nil {
+			if total > 1 {
+				return fmt.Errorf("钉钉第 %d/%d 条消息发送失败: %w", index+1, total, err)
+			}
+			return err
+		}
 	}
+	return nil
+}
+
+func (n *dingtalkNotifier) sendMarkdown(ctx context.Context, title, text string, atMobiles []string, isAtAll bool) error {
 	payload := map[string]any{
 		"msgtype":  "markdown",
 		"markdown": map[string]string{"title": title, "text": text},
 		"at": map[string]any{
 			"atMobiles": atMobiles,
-			"isAtAll":   n.atAll,
+			"isAtAll":   isAtAll,
 		},
 	}
 	endpoint := dingtalkSignedWebhook(n.webhook, time.Now().UnixMilli(), n.signSecret)
@@ -91,17 +111,27 @@ func (n *dingtalkNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 }
 
 // dingtalkSignedWebhook 在 webhook 上追加 timestamp 与 sign 查询参数（ts 毫秒）。
-// webhook 已带查询串（含 access_token）时用 & 拼接，否则用 ?。未配置 secret 时
-// 原样返回。
+// 通过 url.Parse 去掉锚点并追加查询参数，避免 #fragment 吞掉签名参数。未配置 secret 时原样返回。
 func dingtalkSignedWebhook(webhook string, tsMillis int64, secret string) string {
 	if secret == "" {
 		return webhook
 	}
-	separator := "?"
-	if strings.Contains(webhook, "?") {
-		separator = "&"
+	signedParams := fmt.Sprintf("timestamp=%d&sign=%s", tsMillis, url.QueryEscape(dingtalkSignBase64(tsMillis, secret)))
+	parsed, err := url.Parse(webhook)
+	if err != nil {
+		separator := "?"
+		if strings.Contains(webhook, "?") {
+			separator = "&"
+		}
+		return webhook + separator + signedParams
 	}
-	return fmt.Sprintf("%s%stimestamp=%d&sign=%s", webhook, separator, tsMillis, url.QueryEscape(dingtalkSignBase64(tsMillis, secret)))
+	parsed.Fragment = ""
+	if parsed.RawQuery == "" {
+		parsed.RawQuery = signedParams
+	} else {
+		parsed.RawQuery += "&" + signedParams
+	}
+	return parsed.String()
 }
 
 // dingtalkSignBase64 计算钉钉加签：HmacSHA256 的 key 为 secret，消息为

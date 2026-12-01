@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"math"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,7 +30,7 @@ type MigrationSample struct {
 type NetworkStore struct {
 	db               *tsdb.DB
 	appendMu         sync.Mutex
-	closed           bool
+	closed           atomic.Bool
 	latestSeriesTime map[string]int64
 	latestLoaded     bool
 	capLogUntil      atomic.Int64
@@ -68,16 +67,13 @@ func OpenNetworkStore(dir string) (*NetworkStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("network history dir required")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
 
 	opts := tsdb.DefaultOptions()
 	opts.RetentionDuration = int64(networkRetention / time.Millisecond)
 	opts.OutOfOrderTimeWindow = int64(networkOutOfOrderWindow / time.Millisecond)
 	opts.MaxBytes = networkMaxBytes
 
-	db, err := tsdb.Open(dir, nil, nil, opts, nil)
+	db, err := openTSDBWithRecovery(dir, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -92,11 +88,11 @@ func (s *NetworkStore) Close() error {
 		return nil
 	}
 	s.appendMu.Lock()
-	if s.closed || s.db == nil {
+	if s.closed.Load() || s.db == nil {
 		s.appendMu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.closed.Store(true)
 	db := s.db
 	s.appendMu.Unlock()
 	return db.Close()
@@ -118,7 +114,7 @@ func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestRes
 
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilNetworkStore
 	}
 
@@ -164,7 +160,7 @@ func (s *NetworkStore) AppendMigrationSamples(samples []MigrationSample) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilNetworkStore
 	}
 
@@ -204,7 +200,7 @@ func (s *NetworkStore) QueryPublicRange(ctx context.Context, nodeID string, from
 }
 
 func (s *NetworkStore) QueryRangeRaw(ctx context.Context, nodeID string, from, to time.Time) (map[string]*NetworkHistoryEntry, error) {
-	return s.queryRangeWithOptions(ctx, nodeID, from, to, true, 0)
+	return s.queryRangeWithOptions(ctx, nodeID, from, to, true, 0, false)
 }
 
 const maxOverviewLatencyReservoir = 4096
@@ -251,15 +247,25 @@ type NetworkOverviewStats struct {
 
 // QueryOverviewStats 流式扫描 TSDB 原始样本并返回每个探测目标的精确窗口统计。
 func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, from, to time.Time) (map[string]*NetworkOverviewStats, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilNetworkStore
 	}
 	nodeID = normalizeNodeID(nodeID)
 	if nodeID == "" || to.Before(from) {
 		return map[string]*NetworkOverviewStats{}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mint := from.UnixMilli()
 	maxt := to.UnixMilli()
+	cutoffMillis := to.UTC().Add(-networkRetentionDays * 24 * time.Hour).UnixMilli()
+	if cutoffMillis > mint {
+		mint = cutoffMillis
+	}
+	if mint > maxt {
+		return map[string]*NetworkOverviewStats{}, nil
+	}
 	querier, err := s.db.Querier(mint, maxt)
 	if err != nil {
 		return nil, err
@@ -284,6 +290,9 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 	rng := overviewReservoirRNG(0x9e3779b97f4a7c15)
 	dropped := 0
 	for seriesSet.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		series := seriesSet.At()
 		seriesLabels := series.Labels()
 		metricName := strings.TrimSpace(seriesLabels.Get(labels.MetricName))
@@ -302,11 +311,21 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 		}
 
 		iterator := series.Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}
-			_, value := iterator.At()
+			tsMillis, value := iterator.At()
+			if tsMillis < cutoffMillis {
+				continue
+			}
 			if math.IsNaN(value) || math.IsInf(value, 0) {
 				continue
 			}
@@ -343,7 +362,7 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 }
 
 func (s *NetworkStore) HasNodeHistory(nodeID string) (bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return false, errNilNetworkStore
 	}
 	var err error
@@ -368,7 +387,7 @@ func (s *NetworkStore) queryRange(
 	from, to time.Time,
 	includeAvailability bool,
 ) (map[string]*NetworkHistoryEntry, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilNetworkStore
 	}
 	nodeID = normalizeNodeID(nodeID)
@@ -380,7 +399,7 @@ func (s *NetworkStore) queryRange(
 	}
 
 	bucketMillis := downsampleBucketMillis(from.UnixMilli(), to.UnixMilli())
-	return s.queryRangeWithOptions(ctx, nodeID, from, to, includeAvailability, bucketMillis)
+	return s.queryRangeWithOptions(ctx, nodeID, from, to, includeAvailability, bucketMillis, true)
 }
 
 func (s *NetworkStore) queryRangeWithOptions(
@@ -389,8 +408,9 @@ func (s *NetworkStore) queryRangeWithOptions(
 	from, to time.Time,
 	includeAvailability bool,
 	bucketMillis int64,
+	applyRetentionCutoff bool,
 ) (map[string]*NetworkHistoryEntry, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilNetworkStore
 	}
 	nodeID = normalizeNodeID(nodeID)
@@ -400,19 +420,28 @@ func (s *NetworkStore) queryRangeWithOptions(
 	if to.Before(from) {
 		return map[string]*NetworkHistoryEntry{}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	mint := from.UnixMilli()
 	maxt := to.UnixMilli()
+	var cutoffSeconds int64
+	if applyRetentionCutoff {
+		cutoffSeconds = to.UTC().Add(-networkRetentionDays * 24 * time.Hour).Unix()
+		if cutoffMillis := cutoffSeconds * 1000; cutoffMillis > mint {
+			mint = cutoffMillis
+		}
+		if mint > maxt {
+			return map[string]*NetworkHistoryEntry{}, nil
+		}
+	}
+
 	querier, err := s.db.Querier(mint, maxt)
 	if err != nil {
 		return nil, err
 	}
 	defer querier.Close()
-
-	cutoffSeconds := to.UTC().Add(-networkRetentionDays * 24 * time.Hour).Unix()
-	if bucketMillis == 0 {
-		cutoffSeconds = 0
-	}
 
 	accumulators := make(map[string]*seriesAccumulator)
 	dropped, err := collectMetricSeriesBatch(
@@ -449,7 +478,7 @@ func (s *NetworkStore) Clear() error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilNetworkStore
 	}
 	if err := s.deleteMetricSeries(networkMetricNames(true)); err != nil {
@@ -473,7 +502,7 @@ func (s *NetworkStore) DeleteNode(nodeID string) error {
 	}
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilNetworkStore
 	}
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "node_id", nodeID)
@@ -558,7 +587,10 @@ func (s *NetworkStore) appendPreparedMetricSample(
 		return err
 	}
 	if appended {
-		latestSeriesTimeUpdates[networkSeriesTimestampKey(metricName, nodeID, sample.seriesKey)] = sample.timestampMillis
+		key := networkSeriesTimestampKey(metricName, nodeID, sample.seriesKey)
+		if existing, ok := latestSeriesTimeUpdates[key]; !ok || sample.timestampMillis > existing {
+			latestSeriesTimeUpdates[key] = sample.timestampMillis
+		}
 	}
 	return nil
 }
@@ -684,10 +716,13 @@ func (s *NetworkStore) recordLatestSeriesTime(latestSeriesTimeUpdates map[string
 		}
 	}
 	for key, tsMillis := range latestSeriesTimeUpdates {
-		if _, exists := s.latestSeriesTime[key]; !exists && len(s.latestSeriesTime) >= maxLatestSeriesTimeEntries {
+		existing, exists := s.latestSeriesTime[key]
+		if !exists && len(s.latestSeriesTime) >= maxLatestSeriesTimeEntries {
 			continue
 		}
-		s.latestSeriesTime[key] = tsMillis
+		if !exists || tsMillis > existing {
+			s.latestSeriesTime[key] = tsMillis
+		}
 	}
 }
 
@@ -855,6 +890,9 @@ func collectMetricSeriesBatch(
 	}, nameMatcher, nodeMatcher)
 	dropped := 0
 	for seriesSet.Next() {
+		if err := ctx.Err(); err != nil {
+			return dropped, err
+		}
 		series := seriesSet.At()
 		seriesLabels := series.Labels()
 		metricName := strings.TrimSpace(seriesLabels.Get(labels.MetricName))
@@ -866,7 +904,14 @@ func collectMetricSeriesBatch(
 		}
 
 		iterator := series.Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return dropped, err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -138,15 +139,15 @@ func (w *sizeLimitedWriter) Write(p []byte) (int, error) {
 			return len(p), err
 		}
 	}
-	if w.size+int64(len(p)) > w.maxSize {
+	if w.size > 0 && w.size+int64(len(p)) > w.maxSize {
 		if err := w.rotateLocked(); err != nil {
-			return len(p), err
+			return 0, err
 		}
 	}
 	n, err := w.file.Write(p)
 	w.size += int64(n)
 	if err != nil {
-		return len(p), err
+		return n, err
 	}
 	return len(p), nil
 }
@@ -200,6 +201,11 @@ func rotateLogFile(path string, backups int) error {
 	if path == "" || backups <= 0 {
 		return nil
 	}
+	// Windows 下目标文件已存在时 os.Rename 会报错，先移除最旧的归档文件。
+	oldest := fmt.Sprintf("%s.%d", path, backups)
+	if err := os.Remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	for idx := backups; idx >= 1; idx-- {
 		src := path
 		if idx > 1 {
@@ -221,13 +227,12 @@ func rotateLogFile(path string, backups int) error {
 
 func setupLogger(dataDir string) func() {
 	runtimeAdminLogs.Reset()
-	serverOutput := io.Writer(os.Stdout)
-	reportOutput := io.Writer(os.Stdout)
+	stdoutSafe := sanitizingLogWriter{dst: os.Stdout}
 	serverCapture := adminLogCaptureWriter{source: "server"}
 	reportCapture := adminLogCaptureWriter{source: "report"}
 	if dataDir == "" {
-		log.SetOutput(io.MultiWriter(serverOutput, serverCapture))
-		reportLogger.SetOutput(io.MultiWriter(reportOutput, reportCapture))
+		log.SetOutput(io.MultiWriter(stdoutSafe, serverCapture))
+		reportLogger.SetOutput(io.MultiWriter(stdoutSafe, reportCapture))
 		return func() {}
 	}
 	serverPath := filepath.Join(dataDir, "server.log")
@@ -236,13 +241,12 @@ func setupLogger(dataDir string) func() {
 	runtimeAdminLogs.SeedFile(reportPath, "report")
 	serverWriter := &sizeLimitedWriter{path: serverPath, maxSize: maxLogSize}
 	reportWriter := &sizeLimitedWriter{path: reportPath, maxSize: maxLogSize}
-	serverOutput = io.MultiWriter(os.Stdout, serverWriter, serverCapture)
-	reportOutput = io.MultiWriter(reportWriter, reportCapture)
-	log.SetOutput(serverOutput)
-	reportLogger.SetOutput(reportOutput)
+	// 将 capture 放在磁盘写入器之前，避免磁盘满导致 serverWriter 返回错误时中断管理端日志采集。
+	log.SetOutput(io.MultiWriter(stdoutSafe, serverCapture, sanitizingLogWriter{dst: serverWriter}))
+	reportLogger.SetOutput(io.MultiWriter(reportCapture, sanitizingLogWriter{dst: reportWriter}))
 	return func() {
-		log.SetOutput(io.MultiWriter(os.Stdout, serverCapture))
-		reportLogger.SetOutput(io.MultiWriter(os.Stdout, reportCapture))
+		log.SetOutput(io.MultiWriter(stdoutSafe, serverCapture))
+		reportLogger.SetOutput(io.MultiWriter(stdoutSafe, reportCapture))
 		_ = serverWriter.Close()
 		_ = reportWriter.Close()
 	}
@@ -293,7 +297,7 @@ func verifyEmbeddedWebAssets() error {
 			return fmt.Errorf("读取内嵌页面 %s 失败: %w", item.page, err)
 		}
 		for _, ref := range webAssetRefPattern.FindAllStringSubmatch(string(data), -1) {
-			if _, err := webFS.Open(filepath.Join(item.dir, ref[1])); err != nil {
+			if _, err := webFS.Open(path.Join(item.dir, ref[1])); err != nil {
 				return fmt.Errorf("内嵌前端资源缺失: %s 引用的 assets/%s 不存在，dist 构建不完整（重新执行 npm run build:admin 后再编译）", item.page, ref[1])
 			}
 		}
@@ -424,7 +428,7 @@ type NodeProfile struct {
 	// updateNodeStats 按增量累加的运行数据（均落盘）。
 	TrafficLimitBytes        uint64                  `json:"traffic_limit_bytes,omitempty"`
 	TrafficLimitType         string                  `json:"traffic_limit_type,omitempty"` // sum|max|up|down，默认 sum
-	TrafficResetDay          int                     `json:"traffic_reset_day,omitempty"`  // 1–28，默认 1
+	TrafficResetDay          int                     `json:"traffic_reset_day,omitempty"`  // 1–31，默认 1
 	TrafficCounter           *TrafficCounter         `json:"traffic_counter,omitempty"`
 	TestIntervalSec          int                     `json:"test_interval_sec"`
 	TestSelections           []TestSelection         `json:"test_selections,omitempty"`
@@ -528,6 +532,8 @@ func publicNodeView(view NodeView) NodeView {
 	// 它们只用于管理端判断节点的升级方式与远程升级能力），一并清零。
 	view.Stats.DockerManagedUpdate = false
 	view.Stats.AgentRemoteUpdate = false
+	view.DiskType = publicDiskTypeLabel(view.DiskType)
+	view.Stats.DiskType = publicDiskTypeLabel(view.Stats.DiskType)
 	view.Stats.DiskDetails = sanitizePublicDiskDevices(view.Stats.DiskDetails)
 	if metrics.IsPhysicalHostMarker(view.Virtualization) {
 		view.Virtualization = ""
@@ -566,6 +572,7 @@ type PublicNodeHistoryResponse struct {
 type Hub struct {
 	mu      sync.RWMutex
 	clients map[*websocket.Conn]*hubClient
+	closed  bool
 }
 
 type hubMessage struct {
@@ -582,6 +589,7 @@ type hubClient struct {
 	send           chan hubMessage
 	done           chan struct{}
 	once           sync.Once
+	onClose        func()
 }
 
 type loginAttempt struct {
@@ -615,6 +623,9 @@ func (c *hubClient) close() error {
 	}
 	c.once.Do(func() {
 		close(c.done)
+		if c.onClose != nil {
+			c.onClose()
+		}
 	})
 	if c.conn == nil {
 		return nil
@@ -798,8 +809,16 @@ func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) e
 		agentRegisterRate: make(map[string]agentRateWindow),
 		startedAt:         time.Now(),
 	}
-	if _, err := recoverLegacyHistoryAndPendingCleanup(dataPath, historyPath, historyManager, persistedSnapshot); err != nil {
+	replayed, err := recoverLegacyHistoryAndPendingCleanup(dataPath, historyPath, historyManager, persistedSnapshot)
+	if err != nil {
 		return wrapDataPathError("恢复历史清理任务失败", dataPath, err)
+	}
+	store.pendingClearNodes = replayed.PendingHistoryClear
+	if len(replayed.PendingHistoryDeletes) > 0 {
+		store.pendingNodeDeletes = make(map[string]struct{}, len(replayed.PendingHistoryDeletes))
+		for _, nodeID := range replayed.PendingHistoryDeletes {
+			store.pendingNodeDeletes[nodeID] = struct{}{}
+		}
 	}
 	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
 	agentAPI := newAgentAPI(store, hub)
@@ -902,7 +921,9 @@ func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) e
 	if !loaded {
 		log.Printf("初始管理员账号: %s", settings.AdminUser)
 		if settings.AdminPassPlain != "" {
-			log.Printf("初始管理员密码: %s（自动生成，仅首次打印，请尽快登录修改）", settings.AdminPassPlain)
+			// 自动生成的初始密码仅输出到 stdout（供控制台/docker logs 首次读取），绝不写入 server.log 或管理端日志。
+			_, _ = fmt.Fprintf(os.Stdout, "%s 初始管理员密码: %s（自动生成，仅首次打印，请尽快登录修改）\n", time.Now().Format("2006/01/02 15:04:05"), settings.AdminPassPlain)
+			log.Printf("初始管理员密码: 已自动生成（仅输出至标准输出，不写入日志文件，请尽快登录修改）")
 		} else {
 			log.Printf("初始管理员密码: 已设置（不回显）")
 		}
@@ -1196,14 +1217,25 @@ func withGzip(next http.Handler) http.Handler {
 
 func acceptsGzip(r *http.Request) bool {
 	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		encoding := strings.TrimSpace(strings.ToLower(part))
-		if idx := strings.IndexByte(encoding, ';'); idx >= 0 {
-			encoding = strings.TrimSpace(encoding[:idx])
-			if strings.Contains(encoding, "q=0") {
-				continue
+		part = strings.TrimSpace(strings.ToLower(part))
+		if part == "" {
+			continue
+		}
+		encoding := part
+		qZero := false
+		if idx := strings.IndexByte(part, ';'); idx >= 0 {
+			encoding = strings.TrimSpace(part[:idx])
+			for _, param := range strings.Split(part[idx+1:], ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if !ok || strings.TrimSpace(k) != "q" {
+					continue
+				}
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+					qZero = true
+				}
 			}
 		}
-		if encoding == "gzip" {
+		if encoding == "gzip" && !qZero {
 			return true
 		}
 	}
@@ -1226,17 +1258,21 @@ type gzipResponseWriter struct {
 	buf     []byte
 }
 
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 func (g *gzipResponseWriter) WriteHeader(status int) {
 	if g.decided {
 		return
 	}
 	g.status = status
-	if g.Header().Get("Content-Length") != "" {
-		g.decide()
+	if g.status < 200 || g.status == http.StatusNoContent || g.status == http.StatusNotModified || g.Header().Get("Content-Length") != "" {
+		g.decide(false)
 	}
 }
 
-func (g *gzipResponseWriter) decide() {
+func (g *gzipResponseWriter) decide(finishing bool) {
 	if g.decided {
 		return
 	}
@@ -1244,12 +1280,16 @@ func (g *gzipResponseWriter) decide() {
 	if g.status == 0 {
 		g.status = http.StatusOK
 	}
+	if g.status < 200 || g.status == http.StatusNoContent || g.status == http.StatusNotModified {
+		g.passthrough()
+		return
+	}
 	header := g.Header()
 	sizeKnownSmall := false
 	if cl := header.Get("Content-Length"); cl != "" {
 		n, err := strconv.Atoi(cl)
 		sizeKnownSmall = err == nil && n < gzipMinBodyBytes
-	} else if len(g.buf) > 0 {
+	} else if finishing || len(g.buf) > 0 {
 		sizeKnownSmall = len(g.buf) < gzipMinBodyBytes
 	}
 	compressible := header.Get("Content-Encoding") == "" && !sizeKnownSmall &&
@@ -1266,7 +1306,7 @@ func (g *gzipResponseWriter) decide() {
 	g.on = true
 	g.ResponseWriter.WriteHeader(g.status)
 	if len(g.buf) > 0 {
-		g.gz.Write(g.buf)
+		_, _ = g.gz.Write(g.buf)
 		g.buf = nil
 	}
 }
@@ -1280,17 +1320,17 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 	}
 	g.buf = append(g.buf, p...)
 	if len(g.buf) >= gzipDecisionBufferBytes {
-		g.decide()
+		g.decide(false)
 	}
 	return len(p), nil
 }
 
 func (g *gzipResponseWriter) finish() {
 	if !g.on {
-		g.decide()
+		g.decide(true)
 	}
 	if g.on {
-		g.gz.Close()
+		_ = g.gz.Close()
 		gzipWriterPool.Put(g.gz)
 		g.gz = nil
 		return
@@ -1303,7 +1343,7 @@ func (g *gzipResponseWriter) finish() {
 func (g *gzipResponseWriter) passthrough() {
 	g.ResponseWriter.WriteHeader(g.status)
 	if len(g.buf) > 0 {
-		g.ResponseWriter.Write(g.buf)
+		_, _ = g.ResponseWriter.Write(g.buf)
 		g.buf = nil
 	}
 }
@@ -2100,7 +2140,10 @@ func (s *Store) RecordAlertDelivery(events []AlertEvent, results map[string]bool
 }
 
 func resolveAlertDisplay(profile *NodeProfile, stats metrics.NodeStats, nodeID string) string {
-	display := strings.TrimSpace(profile.Alias)
+	var display string
+	if profile != nil {
+		display = strings.TrimSpace(profile.Alias)
+	}
 	if display == "" {
 		display = strings.TrimSpace(stats.NodeName)
 	}
@@ -2360,6 +2403,14 @@ func cloneDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
 	return cloned
 }
 
+func publicDiskTypeLabel(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "cloud") || trimmed == "云盘" {
+		return "HDD"
+	}
+	return raw
+}
+
 func sanitizePublicDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
 	if len(src) == 0 {
 		return nil
@@ -2369,7 +2420,7 @@ func sanitizePublicDiskDevices(src []metrics.DiskDevice) []metrics.DiskDevice {
 		sanitized[i] = metrics.DiskDevice{
 			Name:             device.Name,
 			Model:            device.Model,
-			Type:             device.Type,
+			Type:             publicDiskTypeLabel(device.Type),
 			System:           device.System,
 			Total:            device.Total,
 			Used:             device.Used,
@@ -3038,6 +3089,9 @@ func (s *Store) reconcileProfiles(now time.Time) bool {
 		if s.applyAutoRenewLocked(profile, now) {
 			changed = true
 		}
+		if expireStaleAgentUpdateLocked(profile, now) {
+			changed = true
+		}
 	}
 	return changed
 }
@@ -3270,6 +3324,10 @@ func (s *Store) AdminNodeIDs() []string {
 }
 
 func (h *Hub) Add(conn *websocket.Conn, variant string, adminTokenSalt string, adminExpiresAt time.Time, initialPayload []byte) (*hubClient, error) {
+	return h.AddWithOnClose(conn, variant, adminTokenSalt, adminExpiresAt, initialPayload, nil)
+}
+
+func (h *Hub) AddWithOnClose(conn *websocket.Conn, variant string, adminTokenSalt string, adminExpiresAt time.Time, initialPayload []byte, onClose func()) (*hubClient, error) {
 	client := &hubClient{
 		conn:           conn,
 		variant:        variant,
@@ -3277,9 +3335,13 @@ func (h *Hub) Add(conn *websocket.Conn, variant string, adminTokenSalt string, a
 		adminExpiresAt: adminExpiresAt,
 		send:           make(chan hubMessage, wsSendQueueSize),
 		done:           make(chan struct{}),
+		onClose:        onClose,
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, errors.New("hub closed")
+	}
 	h.clients[conn] = client
 	select {
 	case client.send <- hubMessage{payload: initialPayload, prepared: nil}:
@@ -3315,8 +3377,18 @@ func (h *Hub) CloseAll() {
 	if h == nil {
 		return
 	}
-	for _, client := range h.snapshotClients() {
-		h.removeClient(client)
+	h.mu.Lock()
+	h.closed = true
+	clients := make([]*hubClient, 0, len(h.clients))
+	for conn, client := range h.clients {
+		delete(h.clients, conn)
+		if client != nil {
+			clients = append(clients, client)
+		}
+	}
+	h.mu.Unlock()
+	for _, client := range clients {
+		_ = client.close()
 	}
 }
 
@@ -3868,7 +3940,7 @@ func clientIPFromRequest(r *http.Request, trustedProxyHeaders bool) string {
 }
 
 // forwardedForClientIP 返回 X-Forwarded-For 最右一个非空且合法（net.ParseIP）的条目；
-// 无合法条目时返回空串，调用方回退 RemoteAddr。多行头按出现顺序拼接后取最右。
+// 兼容带端口/IPv6 方括号的代理格式并统一规范化输出；无合法条目时返回空串，由调用方回退 RemoteAddr。
 func forwardedForClientIP(values []string) string {
 	last := ""
 	for _, value := range values {
@@ -3878,10 +3950,18 @@ func forwardedForClientIP(values []string) string {
 			}
 		}
 	}
-	if last == "" || net.ParseIP(last) == nil {
+	if last == "" {
 		return ""
 	}
-	return last
+	if parsed := net.ParseIP(strings.Trim(last, "[]")); parsed != nil {
+		return parsed.String()
+	}
+	if host, _, err := net.SplitHostPort(last); err == nil {
+		if parsed := net.ParseIP(strings.Trim(host, "[]")); parsed != nil {
+			return parsed.String()
+		}
+	}
+	return ""
 }
 
 func (s *Store) allowLoginAttempt(key string, now time.Time) (bool, time.Duration) {
@@ -4232,7 +4312,7 @@ func (s *Store) settingsViewLocked() SettingsView {
 		Commit:                s.buildCommit,
 		Groups:                slices.Clone(s.settings.Groups),
 		GroupTree:             cloneGroupNodes(s.settings.GroupTree),
-		TestCatalog:           slices.Clone(s.settings.TestCatalog),
+		TestCatalog:           cloneTestCatalog(s.settings.TestCatalog),
 		AlertRules:            cloneAlertRules(s.settings.AlertRules),
 		AlertRuleStatus:       s.alertRuleStatusLocked(),
 	}
@@ -4242,22 +4322,27 @@ func (s *Store) settingsViewLocked() SettingsView {
 // 供前端「正常 / 告警中 N 台」徽标直接取用）。
 func (s *Store) alertRuleStatusLocked() map[string]AlertRuleStatusView {
 	status := make(map[string]AlertRuleStatusView, len(s.settings.AlertRules))
-	enabledRules := make(map[string]bool, len(s.settings.AlertRules))
+	enabledRules := make(map[string]AlertRule, len(s.settings.AlertRules))
 	for _, rule := range s.settings.AlertRules {
 		status[rule.ID] = AlertRuleStatusView{}
 		if rule.Enabled {
-			enabledRules[rule.ID] = true
+			enabledRules[rule.ID] = rule
 		}
 	}
 	// B-03：内置 offline 规则由离线引擎（s.alerted）驱动，firing = 处于离线告警
 	// 状态的节点数；RecoveryPending 条目处于恢复通知补发阶段，不计入。
-	// 仅在规则启用且离线阈值 > 0 时统计，避免停用规则或关闭离线告警后残留幽灵计数。
-	if enabledRules[offlineAlertRuleID] && s.settings.AlertOfflineSec > 0 {
+	// 仅在规则启用且离线阈值 > 0、节点未静音且命中规则范围时统计，避免幽灵计数。
+	if offlineRule, ok := enabledRules[offlineAlertRuleID]; ok && s.settings.AlertOfflineSec > 0 {
 		entry := status[offlineAlertRuleID]
-		for _, state := range s.alerted {
-			if !state.RecoveryPending {
-				entry.Firing++
+		for nodeID, state := range s.alerted {
+			if state.RecoveryPending {
+				continue
 			}
+			profile := s.profiles[nodeID]
+			if !isAlertEnabled(profile) || !ruleScopeMatches(offlineRule.Scope, nodeID, profile) {
+				continue
+			}
+			entry.Firing++
 		}
 		status[offlineAlertRuleID] = entry
 	}
@@ -4265,8 +4350,16 @@ func (s *Store) alertRuleStatusLocked() map[string]AlertRuleStatusView {
 		if state.State != ruleStateFiring {
 			continue
 		}
-		_, ruleID, ok := parseRuleStateKey(key)
-		if !ok || !enabledRules[ruleID] {
+		nodeID, ruleID, ok := parseRuleStateKey(key)
+		if !ok {
+			continue
+		}
+		rule, enabled := enabledRules[ruleID]
+		if !enabled {
+			continue
+		}
+		profile := s.profiles[nodeID]
+		if !isAlertEnabled(profile) || !ruleScopeMatches(rule.Scope, nodeID, profile) {
 			continue
 		}
 		entry := status[ruleID]
@@ -4345,6 +4438,13 @@ func refreshAdminSessionCookie(w http.ResponseWriter, r *http.Request, secret st
 	return nil
 }
 
+func adminCookiePath(r *http.Request, trustedProxyHeaders bool) string {
+	if prefix := forwardedPrefix(r, trustedProxyHeaders); prefix != "" {
+		return prefix
+	}
+	return "/"
+}
+
 func setAdminSessionCookie(w http.ResponseWriter, r *http.Request, token string, exp int64, trustedProxyHeaders bool) {
 	if w == nil {
 		return
@@ -4352,12 +4452,16 @@ func setAdminSessionCookie(w http.ResponseWriter, r *http.Request, token string,
 	cookie := &http.Cookie{
 		Name:     adminSessionCookieName,
 		Value:    token,
-		Path:     "/",
+		Path:     adminCookiePath(r, trustedProxyHeaders),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	}
 	if exp > 0 {
-		cookie.Expires = time.Unix(exp, 0)
+		expTime := time.Unix(exp, 0)
+		cookie.Expires = expTime
+		if maxAge := int(time.Until(expTime).Seconds()); maxAge > 0 {
+			cookie.MaxAge = maxAge
+		}
 	}
 	if requestIsSecure(r, trustedProxyHeaders) {
 		cookie.Secure = true
@@ -4372,7 +4476,7 @@ func clearAdminSessionCookie(w http.ResponseWriter, r *http.Request, trustedProx
 	cookie := &http.Cookie{
 		Name:     adminSessionCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     adminCookiePath(r, trustedProxyHeaders),
 		HttpOnly: true,
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0),
@@ -4531,7 +4635,7 @@ func settingsViewToUpdate(view SettingsView) SettingsUpdate {
 	aiSettings := cloneAISettings(view.AISettings)
 	groups := slices.Clone(view.Groups)
 	groupTree := cloneGroupNodes(view.GroupTree)
-	testCatalog := slices.Clone(view.TestCatalog)
+	testCatalog := cloneTestCatalog(view.TestCatalog)
 	notifyChannels := notifyChannelsFromViewForUpdate(view.NotifyChannels)
 	alertRules := cloneAlertRules(view.AlertRules)
 
@@ -4996,11 +5100,13 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 		s.settings.LoginLockSec = lockSec
 	}
 	if update.AdminAuth != nil {
-		normalized := normalizeAdminAuthSettings(*update.AdminAuth)
-		normalized = preserveAdminAuthSecrets(normalized, s.settings.AdminAuth)
+		// 先保留同端点旧密钥，再在未强行改写 PasswordLoginEnabled 前做校验，
+		// 保证未配置有效 OAuth/OIDC 时禁用密码登录明确返回 400。
+		normalized := preserveAdminAuthSecrets(*update.AdminAuth, s.settings.AdminAuth)
 		if err := validateAdminAuthSettings(normalized); err != nil {
 			return fail(err)
 		}
+		normalized = normalizeAdminAuthSettings(normalized)
 		if !adminAuthSettingsEqual(s.settings.AdminAuth, normalized) {
 			s.settings.AdminAuth = normalized
 			tokenSalt, err := randomToken(adminTokenLength)
@@ -5038,15 +5144,21 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 		}
 		s.settings.ResourceHistoryDays = days
 	}
-	// F1：group_moves 必须在写入新树之前执行——先把节点归属从 From 迁到 To，
-	// 新树落地后再由 pruneProfileGroupSelectionsLocked 清掉映射到无效目标的条目。
+	scopeRulesChanged := false
+	scopeCatalogChanged := false
+	// F1：group_moves 必须在写入新树之前执行——先把节点归属与规则/探测范围从 From 迁到 To，
+	// 新树落地后再由 pruneProfileGroupSelectionsLocked / pruneScopeGroupSelectionsLocked 清掉无效引用。
 	if update.GroupMoves != nil {
 		s.applyProfileGroupMovesLocked(*update.GroupMoves)
+		rc, cc := s.applyScopeGroupMovesLocked(*update.GroupMoves)
+		scopeRulesChanged = scopeRulesChanged || rc
+		scopeCatalogChanged = scopeCatalogChanged || cc
 	}
 	if update.Groups != nil {
 		s.settings.Groups = normalizeGroups(*update.Groups)
-		if len(s.settings.GroupTree) == 0 {
-			s.settings.GroupTree = buildGroupTree(s.settings.Groups)
+		if update.GroupTree == nil {
+			s.settings.GroupTree = reconcileGroupTreeFromGroups(s.settings.GroupTree, s.settings.Groups)
+			s.settings.Groups = flattenGroupTree(s.settings.GroupTree)
 		}
 	}
 	if update.GroupTree != nil {
@@ -5054,7 +5166,7 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 		s.settings.Groups = flattenGroupTree(s.settings.GroupTree)
 	}
 	if update.TestCatalog != nil {
-		previousCatalog := slices.Clone(s.settings.TestCatalog)
+		previousCatalog := cloneTestCatalog(s.settings.TestCatalog)
 		s.settings.TestCatalog = normalizedCatalog
 		s.markAgentConfigRefreshForCatalogChangeLocked(previousCatalog, normalizedCatalog)
 		// O-01：任一目录项的 Scope 变化 → 对所有节点标记 agent 配置刷新（范围
@@ -5065,11 +5177,19 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 	}
 	if update.Groups != nil || update.GroupTree != nil || update.GroupMoves != nil {
 		s.pruneProfileGroupSelectionsLocked()
+		rc, cc := s.pruneScopeGroupSelectionsLocked()
+		scopeRulesChanged = scopeRulesChanged || rc
+		scopeCatalogChanged = scopeCatalogChanged || cc
 	}
-	// 规则变更后旧样本环语义失效（阈值/操作符可能已改），整体重建。位置必须在
-	// 所有校验通过之后：fail() 只回滚 s.settings，样本环一旦提前清空无法回滚，
-	// 会让「保存失败、规则实际未变」的全部节点重新预热、漏报一整个窗口。
-	if update.AlertRules != nil {
+	if scopeCatalogChanged {
+		for nodeID := range s.profiles {
+			s.markAgentConfigRefreshLocked(nodeID)
+		}
+		s.bumpProbesOverviewGen()
+	}
+	// 规则变更或分组树/范围变动后，旧样本环语义及规则状态可能失效，整体重建并清理。
+	// 位置必须在所有校验通过之后：fail() 只回滚 s.settings，样本环一旦提前清空无法回滚。
+	if update.AlertRules != nil || scopeRulesChanged || update.Groups != nil || update.GroupTree != nil || update.GroupMoves != nil {
 		s.clearRuleSamplesLocked()
 		s.bumpExpiryConfigGen()
 	}
@@ -5090,7 +5210,7 @@ func (s *Store) UpdateSettings(update SettingsUpdate) (SettingsView, error) {
 }
 
 func (s *Store) ImportConfig(payload ConfigTransferData) (SettingsView, error) {
-	if payload.Version <= 0 {
+	if payload.Version <= 0 || payload.Version > configExportVersion {
 		return SettingsView{}, errors.New("导入文件版本无效")
 	}
 
@@ -5131,13 +5251,17 @@ func (s *Store) ImportConfig(payload ConfigTransferData) (SettingsView, error) {
 	now := time.Now()
 	previousAgentConfigs := s.agentConfigProjectionsLocked(now)
 	s.settings = staged.settings
-	// 导入的规则可能与旧规则同 ID 但阈值/持续窗口不同，旧样本的 violated 语义
-	// 已失效；与 UpdateSettings 保存规则一致，提交后清空正式 Store 的样本环，
-	// 让窗口重新预热，避免用旧样本直接判定告警/恢复。
+	s.profiles = normalizedProfiles
+	for nodeID, profile := range s.profiles {
+		if !isAlertEnabled(profile) {
+			delete(s.alerted, nodeID)
+		}
+	}
+	// 导入的规则与节点档案可能已改变阈值/范围/静音状态；必须在 s.profiles 切换后清理
+	// 样本环与失效告警状态，避免按旧档案残留幽灵告警。
 	s.clearRuleSamplesLocked()
 	s.bumpExpiryConfigGen()
 	s.bumpProbesOverviewGen()
-	s.profiles = normalizedProfiles
 	s.reconcileAgentConfigRefreshLocked(previousAgentConfigs, now)
 	s.mu.Unlock()
 	if err := s.persist(); err != nil {
@@ -5700,8 +5824,8 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 		profile.Groups = normalizeGroupSelections(profile.Groups)
 	}
 	if update.Group != nil || update.Tags != nil || update.Groups != nil {
-
 		profile.GroupSeeded = true
+		s.pruneStaleAlertStatesLocked()
 	}
 	if update.Region != nil {
 		profile.Region, _ = normalizeRegionCode(*update.Region)
@@ -5737,7 +5861,7 @@ func (s *Store) UpdateProfile(nodeID string, update NodeProfileUpdate) (NodeProf
 		profile.HideFromAll = *update.HideFromDisplay
 		profile.HideFromDisplay = *update.HideFromDisplay
 	}
-	expiryChanged := false
+	expiryChanged := update.Group != nil || update.Tags != nil || update.Groups != nil
 	if update.AutoRenew != nil {
 		if profile.AutoRenew != *update.AutoRenew {
 			expiryChanged = true
@@ -6236,6 +6360,17 @@ func (s *Store) unmarkPendingNodeDeleteLocked(nodeID string) {
 	}
 }
 
+func cloneAlertScopePtr(scope *AlertScope) *AlertScope {
+	if scope == nil {
+		return nil
+	}
+	copied := *scope
+	copied.Nodes = slices.Clone(scope.Nodes)
+	copied.Groups = slices.Clone(scope.Groups)
+	copied.Exclude = slices.Clone(scope.Exclude)
+	return &copied
+}
+
 func removeNodeFromAlertScope(scope *AlertScope, nodeID string) {
 	if scope == nil {
 		return
@@ -6261,7 +6396,13 @@ func (s *Store) pruneDeletedNodeFromScopesLocked(nodeID string) {
 		removeNodeFromAlertScope(&s.settings.AlertRules[i].Scope, nodeID)
 	}
 	for i := range s.settings.TestCatalog {
-		removeNodeFromAlertScope(s.settings.TestCatalog[i].Scope, nodeID)
+		if s.settings.TestCatalog[i].Scope == nil {
+			continue
+		}
+		// Copy-on-write 替换 *AlertScope 指针，避免就地修改与并发只读快照产生数据竞争。
+		copied := cloneAlertScopePtr(s.settings.TestCatalog[i].Scope)
+		removeNodeFromAlertScope(copied, nodeID)
+		s.settings.TestCatalog[i].Scope = copied
 	}
 }
 
@@ -6270,7 +6411,12 @@ func (s *Store) clearNodesFromScopesLocked() {
 		clearNodesFromAlertScope(&s.settings.AlertRules[i].Scope)
 	}
 	for i := range s.settings.TestCatalog {
-		clearNodesFromAlertScope(s.settings.TestCatalog[i].Scope)
+		if s.settings.TestCatalog[i].Scope == nil {
+			continue
+		}
+		copied := cloneAlertScopePtr(s.settings.TestCatalog[i].Scope)
+		clearNodesFromAlertScope(copied)
+		s.settings.TestCatalog[i].Scope = copied
 	}
 }
 
@@ -6281,6 +6427,7 @@ func (s *Store) deleteNodeMemoryLocked(nodeID string) {
 	s.clearNodeRuleStatesLocked(nodeID)
 	delete(s.offlineSessions, nodeID)
 	delete(s.configRefresh, nodeID)
+	delete(s.agentRegisterRate, "register:"+nodeID)
 	s.pruneDeletedNodeFromScopesLocked(nodeID)
 	s.bumpProbesOverviewGen()
 }
@@ -7076,17 +7223,37 @@ type groupMoveRule struct {
 	toTag     string
 }
 
-// applyProfileGroupMovesLocked 按 F1 的 group_moves 把节点归属从 From 迁移到 To：
-//   - From 为分组（"A"）：该分组下所有归属整体替换前缀（"A"→"B"、"A:t"→"B:t"）；
-//   - From 为标签（"A:t"）：仅精确匹配该条归属，替换为 To。
-//
-// 映射产生的重复条目会被去掉；映射到新树中不存在的目标由随后的
-// pruneProfileGroupSelectionsLocked 清理。分组会随 AgentConfig 下发，受影响
-// 节点需标记 agent 配置刷新。须在写入新分组树之前调用。
-func (s *Store) applyProfileGroupMovesLocked(moves []GroupMove) {
-	if len(moves) == 0 {
-		return
+func reconcileGroupTreeFromGroups(existing []GroupNode, groups []string) []GroupNode {
+	if len(existing) == 0 {
+		return buildGroupTree(groups)
 	}
+	childrenByName := make(map[string][]GroupNode, len(existing))
+	for _, node := range existing {
+		name := normalizeGroupName(node.Name)
+		if name == "" {
+			continue
+		}
+		childrenByName[name] = cloneGroupNodes(node.Children)
+	}
+	reconciled := make([]GroupNode, 0, len(groups))
+	for _, raw := range groups {
+		groupName, tag := parseGroupSelection(raw)
+		if groupName == "" || !isValidGroupName(groupName) {
+			continue
+		}
+		children := childrenByName[groupName]
+		if tag != "" {
+			children = append(cloneGroupNodes(children), GroupNode{Name: tag})
+		}
+		reconciled = append(reconciled, GroupNode{
+			Name:     groupName,
+			Children: children,
+		})
+	}
+	return normalizeGroupTree(reconciled)
+}
+
+func parseGroupMoves(moves []GroupMove) ([]groupMoveRule, map[string]string) {
 	groupRules := make([]groupMoveRule, 0, len(moves))
 	tagRules := make(map[string]string, len(moves))
 	for _, move := range moves {
@@ -7101,6 +7268,64 @@ func (s *Store) applyProfileGroupMovesLocked(moves []GroupMove) {
 		}
 		tagRules[fromGroup+"\x00"+fromTag] = canonicalGroupSelection(toGroup, toTag)
 	}
+	return groupRules, tagRules
+}
+
+func mapGroupSelections(selections []string, groupRules []groupMoveRule, tagRules map[string]string) ([]string, bool) {
+	if len(selections) == 0 {
+		return selections, false
+	}
+	mapped := make([]string, 0, len(selections))
+	seen := make(map[string]struct{}, len(selections))
+	changed := false
+	for _, selection := range selections {
+		next := selection
+		group, tag := parseGroupSelection(selection)
+		if group != "" {
+			if tag != "" {
+				if target, ok := tagRules[group+"\x00"+tag]; ok {
+					next = target
+				}
+			}
+			if next == selection {
+				for _, rule := range groupRules {
+					if group != rule.fromGroup {
+						continue
+					}
+					nextTag := tag
+					if nextTag == "" {
+						nextTag = rule.toTag
+					}
+					next = canonicalGroupSelection(rule.toGroup, nextTag)
+					break
+				}
+			}
+		}
+		if _, dup := seen[next]; dup {
+			changed = true
+			continue
+		}
+		seen[next] = struct{}{}
+		if next != selection {
+			changed = true
+		}
+		mapped = append(mapped, next)
+	}
+	return mapped, changed
+}
+
+// applyProfileGroupMovesLocked 按 F1 的 group_moves 把节点归属从 From 迁移到 To：
+//   - From 为分组（"A"）：该分组下所有归属整体替换前缀（"A"→"B"、"A:t"→"B:t"）；
+//   - From 为标签（"A:t"）：仅精确匹配该条归属，替换为 To。
+//
+// 映射产生的重复条目会被去掉；映射到新树中不存在的目标由随后的
+// pruneProfileGroupSelectionsLocked 清理。分组会随 AgentConfig 下发，受影响
+// 节点需标记 agent 配置刷新。须在写入新分组树之前调用。
+func (s *Store) applyProfileGroupMovesLocked(moves []GroupMove) {
+	if len(moves) == 0 {
+		return
+	}
+	groupRules, tagRules := parseGroupMoves(moves)
 	if len(groupRules) == 0 && len(tagRules) == 0 {
 		return
 	}
@@ -7108,42 +7333,7 @@ func (s *Store) applyProfileGroupMovesLocked(moves []GroupMove) {
 		if profile == nil || len(profile.Groups) == 0 {
 			continue
 		}
-		mapped := make([]string, 0, len(profile.Groups))
-		seen := make(map[string]struct{}, len(profile.Groups))
-		changed := false
-		for _, selection := range profile.Groups {
-			next := selection
-			group, tag := parseGroupSelection(selection)
-			if group != "" {
-				if tag != "" {
-					if target, ok := tagRules[group+"\x00"+tag]; ok {
-						next = target
-					}
-				}
-				if next == selection {
-					for _, rule := range groupRules {
-						if group != rule.fromGroup {
-							continue
-						}
-						nextTag := tag
-						if nextTag == "" {
-							nextTag = rule.toTag
-						}
-						next = canonicalGroupSelection(rule.toGroup, nextTag)
-						break
-					}
-				}
-			}
-			if _, dup := seen[next]; dup {
-				changed = true
-				continue
-			}
-			seen[next] = struct{}{}
-			if next != selection {
-				changed = true
-			}
-			mapped = append(mapped, next)
-		}
+		mapped, changed := mapGroupSelections(profile.Groups, groupRules, tagRules)
 		if !changed {
 			continue
 		}
@@ -7153,6 +7343,76 @@ func (s *Store) applyProfileGroupMovesLocked(moves []GroupMove) {
 		profile.Tags = tags
 		s.markAgentConfigRefreshLocked(nodeID)
 	}
+}
+
+// applyScopeGroupMovesLocked 同步迁移告警规则与探测目录 Scope.Groups 中的分组引用，
+// 避免重命名/移动分组后规则与范围探测静默失效。
+func (s *Store) applyScopeGroupMovesLocked(moves []GroupMove) (rulesChanged, catalogChanged bool) {
+	if len(moves) == 0 {
+		return false, false
+	}
+	groupRules, tagRules := parseGroupMoves(moves)
+	if len(groupRules) == 0 && len(tagRules) == 0 {
+		return false, false
+	}
+	for i := range s.settings.AlertRules {
+		if len(s.settings.AlertRules[i].Scope.Groups) == 0 {
+			continue
+		}
+		if mapped, changed := mapGroupSelections(s.settings.AlertRules[i].Scope.Groups, groupRules, tagRules); changed {
+			s.settings.AlertRules[i].Scope.Groups = mapped
+			rulesChanged = true
+		}
+	}
+	for i := range s.settings.TestCatalog {
+		scope := s.settings.TestCatalog[i].Scope
+		if scope == nil || len(scope.Groups) == 0 {
+			continue
+		}
+		if mapped, changed := mapGroupSelections(scope.Groups, groupRules, tagRules); changed {
+			copied := cloneAlertScopePtr(scope)
+			copied.Groups = mapped
+			s.settings.TestCatalog[i].Scope = copied
+			catalogChanged = true
+		}
+	}
+	return rulesChanged, catalogChanged
+}
+
+// pruneScopeGroupSelectionsLocked 清理告警规则与探测目录 Scope.Groups 中指向已删除分组/标签的悬空引用。
+func (s *Store) pruneScopeGroupSelectionsLocked() (rulesChanged, catalogChanged bool) {
+	groupNames, tagKeys, treeMode := groupSelectionSets(s.settings)
+	for i := range s.settings.AlertRules {
+		groups := s.settings.AlertRules[i].Scope.Groups
+		if len(groups) == 0 {
+			continue
+		}
+		kept := filterGroupSelections(groups, groupNames, tagKeys, treeMode)
+		if len(kept) != len(groups) {
+			if len(kept) == 0 {
+				kept = nil
+			}
+			s.settings.AlertRules[i].Scope.Groups = kept
+			rulesChanged = true
+		}
+	}
+	for i := range s.settings.TestCatalog {
+		scope := s.settings.TestCatalog[i].Scope
+		if scope == nil || len(scope.Groups) == 0 {
+			continue
+		}
+		kept := filterGroupSelections(scope.Groups, groupNames, tagKeys, treeMode)
+		if len(kept) != len(scope.Groups) {
+			if len(kept) == 0 {
+				kept = nil
+			}
+			copied := cloneAlertScopePtr(scope)
+			copied.Groups = kept
+			s.settings.TestCatalog[i].Scope = copied
+			catalogChanged = true
+		}
+	}
+	return rulesChanged, catalogChanged
 }
 
 func generateToken(secret, subject, tokenSalt string) (string, int64, error) {
@@ -7498,14 +7758,15 @@ var sharedWebhookClient = sync.OnceValue(func() *http.Client {
 			ExpectContinueTimeout: time.Second,
 			IdleConnTimeout:       60 * time.Second,
 		},
-		CheckRedirect: webhookRedirectPolicy,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 })
 
 // sharedWebhookClientAllowPrivate 是通知渠道显式开启“允许内网地址”后的出站客户端：
-// 超时、传输参数与 sharedWebhookClient 一致（不设 Proxy），也不再做地址判定，
-// 让 fake-ip 代理（198.18.0.0/15）与内网自建服务可达。重定向语义不变（最多 10
-// 跳、删 Referer、每跳重新校验），只是校验改用 allow-private 版本。
+// 超时、传输参数与 sharedWebhookClient 一致（不设 Proxy、不跟随重定向），仅放行内网/环回目标，
+// 让 fake-ip 代理（198.18.0.0/15）与内网自建服务可达，同时避免 307/308 把凭据或正文重放至第三方。
 var sharedWebhookClientAllowPrivate = sync.OnceValue(func() *http.Client {
 	return &http.Client{
 		Timeout: 6 * time.Second,
@@ -7516,25 +7777,11 @@ var sharedWebhookClientAllowPrivate = sync.OnceValue(func() *http.Client {
 			ExpectContinueTimeout: time.Second,
 			IdleConnTimeout:       60 * time.Second,
 		},
-		CheckRedirect: webhookRedirectPolicyAllowPrivate,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 })
-
-func webhookRedirectPolicy(req *http.Request, via []*http.Request) error {
-	return webhookRedirectPolicyUsing(req, via, validateWebhookURL)
-}
-
-func webhookRedirectPolicyAllowPrivate(req *http.Request, via []*http.Request) error {
-	return webhookRedirectPolicyUsing(req, via, validateWebhookURLAllowPrivate)
-}
-
-func webhookRedirectPolicyUsing(req *http.Request, via []*http.Request, validate func(string) error) error {
-	if len(via) >= 10 {
-		return errors.New("webhook redirect limit exceeded")
-	}
-	req.Header.Del("Referer")
-	return validate(req.URL.String())
-}
 
 func noRedirectHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{

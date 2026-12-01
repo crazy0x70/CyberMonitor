@@ -329,7 +329,7 @@ func (a *agentAPI) config(nodeID, token string, remoteUpdateCapable bool) (Agent
 		if apiErr := a.validateAgentToken(nodeID, token); apiErr != nil {
 			return AgentConfig{}, false, apiErr
 		}
-		if !a.store.allowAgentRate("config:"+nodeID, agentIngestWindow, defaultAgentIngestLimit, time.Now(), false) {
+		if !a.store.allowAgentRate("config:"+nodeID, agentIngestWindow, defaultAgentIngestLimit, time.Now(), true) {
 			return AgentConfig{}, false, agentRateLimitError()
 		}
 		config, leaseUpdated := a.store.DeliverAgentConfig(nodeID, remoteUpdateCapable)
@@ -358,13 +358,23 @@ func agentRemoteUpdateCapableHeader(header string) bool {
 }
 
 func (a *agentAPI) register(nodeID, bootstrapToken string) (string, *agentAPIError) {
+	_, token, apiErr := a.registerNormalized(nodeID, bootstrapToken)
+	return token, apiErr
+}
+
+func (a *agentAPI) registerNormalized(nodeID, bootstrapToken string) (string, string, *agentAPIError) {
 	nodeID, apiErr := normalizeAgentNodeID(nodeID)
 	if apiErr != nil {
-		return "", apiErr
+		return "", "", apiErr
 	}
-	unlock := a.store.lockAgentNodeRead(nodeID)
+	// 同节点注册持写锁串行化，防止并发 bootstrap 注册在首次 persist 完成前提前返回未落盘的 token。
+	unlock := a.store.lockAgentNodeMutation(nodeID)
 	defer unlock()
-	return a.store.registerAgentAuthToken(nodeID, bootstrapToken, time.Now())
+	token, apiErr := a.store.registerAgentAuthToken(nodeID, bootstrapToken, time.Now())
+	if apiErr != nil {
+		return "", "", apiErr
+	}
+	return nodeID, token, nil
 }
 
 func (a *agentAPI) reportUpdate(nodeID, token string, report AgentUpdateReport) *agentAPIError {
@@ -375,9 +385,12 @@ func (a *agentAPI) reportUpdate(nodeID, token string, report AgentUpdateReport) 
 	if _, ok := normalizeAgentUpdateReportState(report.State); !ok {
 		return badAgentRequest("invalid agent update state")
 	}
+	report.ID = cleanAgentText(report.ID, 128)
+	report.Version = cleanAgentText(report.Version, 64)
 	report.Message = cleanAgentText(report.Message, 240)
 	applied, apiErr := func() (bool, *agentAPIError) {
-		unlock := a.store.lockAgentNodeRead(nodeID)
+		// 同节点升级状态上报持写锁串行化，保证 applyAgentUpdateReportNodeLocked 落盘失败回滚不覆盖并发上报。
+		unlock := a.store.lockAgentNodeMutation(nodeID)
 		defer unlock()
 		if apiErr := a.validateAgentToken(nodeID, token); apiErr != nil {
 			return false, apiErr
@@ -410,6 +423,8 @@ func newAgentRPCServer(api *agentAPI) *grpc.Server {
 	codec := agentrpc.GobCodec{}
 	server := grpc.NewServer(
 		grpc.ForceServerCodec(codec),
+		grpc.MaxRecvMsgSize(maxJSONBodySize),
+		grpc.MaxSendMsgSize(maxJSONBodySize),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    30 * time.Second,
 			Timeout: 10 * time.Second,
@@ -443,7 +458,7 @@ func stopGRPCServer(server *grpc.Server, timeout time.Duration) {
 
 func wrapPublicHandler(httpHandler http.Handler, grpcServer *grpc.Server) http.Handler {
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isAgentGRPCRequest(r) {
+		if grpcServer != nil && isAgentGRPCRequest(r) {
 			grpcServer.ServeHTTP(w, r)
 			return
 		}
@@ -475,12 +490,12 @@ func (s *agentRPCServer) Register(ctx context.Context, req *agentrpc.RegisterReq
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	agentToken, apiErr := s.api.register(req.NodeID, req.BootstrapToken)
+	nodeID, agentToken, apiErr := s.api.registerNormalized(req.NodeID, req.BootstrapToken)
 	if apiErr != nil {
 		return nil, grpcStatusFromAPIError(apiErr)
 	}
 	return &agentrpc.RegisterResponse{
-		NodeID:     strings.TrimSpace(req.NodeID),
+		NodeID:     nodeID,
 		AgentToken: agentToken,
 	}, nil
 }

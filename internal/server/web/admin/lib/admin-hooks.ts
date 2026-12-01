@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
+import { toast } from "@/lib/kumo-toast";
 import { AdminApiError } from "@/lib/admin-api";
 import { getErrorMessage } from "@/lib/admin-format";
 

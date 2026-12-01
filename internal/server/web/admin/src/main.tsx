@@ -20,7 +20,8 @@ function resolveBootTheme() {
 
 const bootTheme = resolveBootTheme();
 document.documentElement.classList.toggle("dark", bootTheme === "dark");
-document.documentElement.setAttribute("data-theme", bootTheme);
+document.documentElement.setAttribute("data-mode", bootTheme);
+document.documentElement.setAttribute("data-theme", "kumo");
 document.documentElement.style.colorScheme = bootTheme;
 
 createRoot(document.getElementById("root")!).render(

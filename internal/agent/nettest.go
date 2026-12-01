@@ -160,6 +160,26 @@ func RunNetworkTests(ctx context.Context, configs []metrics.NetworkTestConfig) [
 	sem := make(chan struct{}, workers)
 
 	for i, cfg := range configs {
+		if ctx != nil && ctx.Err() != nil {
+			status := "error"
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				status = "timeout"
+			}
+			out <- indexedResult{
+				index: i,
+				result: metrics.NetworkTestResult{
+					Name:       cfg.Name,
+					Type:       cfg.Type,
+					Host:       cfg.Host,
+					Port:       cfg.Port,
+					PacketLoss: 100,
+					Status:     status,
+					Error:      ctx.Err().Error(),
+					CheckedAt:  time.Now().Unix(),
+				},
+			}
+			continue
+		}
 		sem <- struct{}{}
 		go func(index int, config metrics.NetworkTestConfig) {
 			defer func() { <-sem }()
@@ -214,6 +234,39 @@ func runSingleNetworkTest(
 		Status: "error",
 	}
 
+	kind := strings.ToLower(strings.TrimSpace(config.Type))
+	if kind == "" {
+		if config.Port > 0 {
+			kind = "tcp"
+		} else {
+			kind = "icmp"
+		}
+	}
+	port := config.Port
+	if kind == "tcp" {
+		if port == 0 {
+			port = defaultTCPPort
+		}
+		if port < 1 || port > 65535 {
+			result.Type = kind
+			result.Port = port
+			result.Error = fmt.Sprintf("TCP 端口无效: %d", port)
+			result.PacketLoss = 100
+			result.CheckedAt = now().Unix()
+			return result
+		}
+	} else if kind == "icmp" {
+		port = 0
+	} else {
+		result.Type = kind
+		result.Error = fmt.Sprintf("不支持的网络测试类型: %s", kind)
+		result.PacketLoss = 100
+		result.CheckedAt = now().Unix()
+		return result
+	}
+	result.Type = kind
+	result.Port = port
+
 	probeHosts, err := resolveNetworkTestProbeHost(ctx, config)
 	if err != nil {
 		result.Error = err.Error()
@@ -222,9 +275,9 @@ func runSingleNetworkTest(
 		return result
 	}
 
-	switch config.Type {
+	switch kind {
 	case "tcp":
-		latency, status, errText := probeTCPCandidates(ctx, probeHosts, config.Port, tcpProbe)
+		latency, status, errText := probeTCPCandidates(ctx, probeHosts, port, tcpProbe)
 		result.LatencyMs = latency
 		result.Status = status
 		if status == "ok" {
@@ -309,6 +362,9 @@ var pingHost = func(ctx context.Context, host string) (*float64, float64, string
 
 	output, err := cmd.CombinedOutput()
 	if err != nil && len(output) == 0 {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, 100, "timeout", ctx.Err().Error()
+		}
 		return nil, 100, "error", err.Error()
 	}
 
@@ -321,6 +377,13 @@ var pingHost = func(ctx context.Context, host string) (*float64, float64, string
 	}
 	if err != nil && status == "ok" {
 		status = "error"
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && status != "ok" {
+		status = "timeout"
+		loss = 100
+		if parseErr == "" {
+			parseErr = ctx.Err().Error()
+		}
 	}
 	if loss >= 100 || status != "ok" {
 		latency = nil
@@ -346,11 +409,29 @@ func probeICMPCandidates(ctx context.Context, hosts []string, probe func(context
 	var latency *float64
 	var loss float64
 	var status, errText string
+	probed := false
 	for _, host := range hosts {
+		if ctx.Err() != nil {
+			if !probed {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, 100, "timeout", ctx.Err().Error()
+				}
+				return nil, 100, "error", ctx.Err().Error()
+			}
+			break
+		}
+		budget := candidateBudget(ctx, icmpTimeout)
+		if budget <= 0 {
+			if !probed {
+				return nil, 100, "timeout", context.DeadlineExceeded.Error()
+			}
+			break
+		}
 		// 每候选切片 = min(名义预算, 轮剩余)：v4 耗尽超时后 v6 仍有剩余可用，且整轮有上界。
-		probeCtx, cancelProbe := context.WithTimeout(ctx, candidateBudget(ctx, icmpTimeout))
+		probeCtx, cancelProbe := context.WithTimeout(ctx, budget)
 		latency, loss, status, errText = probe(probeCtx, host)
 		cancelProbe()
+		probed = true
 		if status == "ok" {
 			return latency, loss, status, ""
 		}
@@ -365,8 +446,24 @@ func probeTCPCandidates(ctx context.Context, hosts []string, port int, probe fun
 	var status, errText string
 	var failures []string
 	for _, host := range hosts {
+		if ctx.Err() != nil {
+			if len(failures) == 0 {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, "timeout", ctx.Err().Error()
+				}
+				return nil, "error", ctx.Err().Error()
+			}
+			break
+		}
+		budget := candidateBudget(ctx, tcpTimeout)
+		if budget <= 0 {
+			if len(failures) == 0 {
+				return nil, "timeout", context.DeadlineExceeded.Error()
+			}
+			break
+		}
 		// 每候选切片 = min(名义预算, 轮剩余)：v4 耗尽超时后 v6 仍有剩余可用，且整轮有上界。
-		probeCtx, cancelProbe := context.WithTimeout(ctx, candidateBudget(ctx, tcpTimeout))
+		probeCtx, cancelProbe := context.WithTimeout(ctx, budget)
 		latency, status, errText = probe(probeCtx, host, port)
 		cancelProbe()
 		if status == "ok" {
@@ -424,6 +521,12 @@ func resolvePublicProbeHostWithResolver(ctx context.Context, host string, lookup
 		return []string{canonicalProbeIP(ip)}, nil
 	}
 	name := normalizeProbeHostname(host)
+	if ip := net.ParseIP(name); ip != nil {
+		if err := validatePublicProbeIP(ip); err != nil {
+			return nil, err
+		}
+		return []string{canonicalProbeIP(ip)}, nil
+	}
 	if err := validateProbeHost(name); err != nil {
 		return nil, err
 	}
@@ -446,7 +549,7 @@ func resolvePublicProbeHostWithResolver(ctx context.Context, host string, lookup
 		return nil, errors.New("解析远程网络测试主机失败: empty address set")
 	}
 	seen := make(map[string]struct{}, len(ips))
-	resolved := make([]string, 0, len(ips))
+	resolved := make([]string, 0, min(len(ips), maxProbeCandidates))
 	for _, ip := range ips {
 		if err := validatePublicProbeIP(ip); err != nil {
 			return nil, err
@@ -456,9 +559,8 @@ func resolvePublicProbeHostWithResolver(ctx context.Context, host string, lookup
 			continue
 		}
 		seen[literal] = struct{}{}
-		resolved = append(resolved, literal)
-		if len(resolved) == maxProbeCandidates {
-			break
+		if len(resolved) < maxProbeCandidates {
+			resolved = append(resolved, literal)
 		}
 	}
 	return resolved, nil

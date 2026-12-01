@@ -1,4 +1,26 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type ComponentType, type ReactNode } from "react";
+import {
+  Badge,
+  Banner,
+  Button,
+  Dialog,
+  DropdownMenu,
+  Input,
+  LayerCard,
+  Select,
+  SensitiveInput,
+  Switch,
+} from "@cloudflare/kumo";
+import {
+  BellIcon,
+  CaretRightIcon,
+  EnvelopeSimpleIcon,
+  HashIcon,
+  PaperPlaneTiltIcon,
+  PlusIcon,
+  TrashIcon,
+  WarningIcon,
+} from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import {
@@ -14,16 +36,6 @@ import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AlertRuleDrawer } from "@/components/alert-rule-drawer";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import {
   BarkIcon,
   DingtalkIcon,
   FeishuIcon,
@@ -31,33 +43,6 @@ import {
   WecomIcon,
   type BrandIconProps,
 } from "@/components/brand-icons";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import {
-  Bell,
-  BellRing,
-  ChevronRight,
-  Hash,
-  Mail,
-  Plus,
-  Send,
-  Trash2,
-} from "lucide-react";
 import {
   draftSignature,
   useAsyncAction,
@@ -65,27 +50,13 @@ import {
   useDraftReconcile,
 } from "@/lib/admin-hooks";
 import { testNotifyChannelDraft } from "@/lib/admin-api";
+import { getErrorMessage } from "@/lib/admin-format";
 import { cn } from "@/lib/utils";
 import {
-  adminCompactActionButtonClass,
-  adminDangerBadgeClass,
-  adminDangerOutlineButtonClass,
-  adminDialogCancelClass,
-  adminDialogContentClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
   adminDrawerSectionTitleClass,
   adminFieldErrorClass,
-  adminInputClass,
-  adminNeutralBadgeClass,
   adminNarrowPageShellClass,
-  adminOutlineButtonClass,
-  adminPrimaryButtonClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
   adminSubtleOutlineBadgeClass,
-  adminSuccessBadgeClass,
   adminTextButtonClass,
 } from "@/lib/admin-ui";
 import { adminPageSections, resolveAdminSection } from "@/lib/admin-sections";
@@ -128,8 +99,7 @@ import {
 // 字段规格表与必填判定在 lib/notify-channels.ts：页面、告警策略渠道列与配置导入
 // 提示共用同一份口径。类型展示元数据（类型名 / 图标）留在本页。
 
-// 类型展示元数据：类型名与图标（A-04：除邮件外均为官方品牌标识，Slack 保留
-// lucide Hash——官方 Logo 包无法获取，见 evolution_log.md §12.4）。
+// 类型展示元数据：类型名与图标（A-04：除邮件与 Slack 外均为官方品牌标识）。
 // 列表行 32px / 菜单 20px 图标方块，标识占方块 60%。
 const CHANNEL_TYPE_META: Record<NotifyChannelType, { label: string; icon: ComponentType<BrandIconProps> }> = {
   telegram: {
@@ -146,7 +116,7 @@ const CHANNEL_TYPE_META: Record<NotifyChannelType, { label: string; icon: Compon
   },
   slack: {
     label: "Slack",
-    icon: Hash,
+    icon: HashIcon,
   },
   dingtalk: {
     label: "钉钉",
@@ -158,7 +128,7 @@ const CHANNEL_TYPE_META: Record<NotifyChannelType, { label: string; icon: Compon
   },
   email: {
     label: "邮件",
-    icon: Mail,
+    icon: EnvelopeSimpleIcon,
   },
 };
 
@@ -314,7 +284,7 @@ function channelDisplayName(channel: ChannelDraft): string {
 }
 
 // 必填项缺失（P1）：必填口径完全来自 lib/notify-channels.ts（与 validateChannelDraft
-// 共用同一个判定），不在这里另列规则。缺失字段清单用于列表徒标、横幅与抽屉预填错误。
+// 共用同一个判定），不在这里另列规则。缺失字段清单用于列表徽标、横幅与抽屉预填错误。
 function channelMissingFields(channel: ChannelDraft): ChannelFieldSpec[] {
   return missingRequiredChannelFields(
     channel.type,
@@ -364,8 +334,7 @@ function buildChannelPayload(channel: ChannelDraft): NotifyChannel {
   return payload;
 }
 
-// 类型图标方块：--r-sm 圆角、--surface-raised 底、1px --hairline 描边，
-// 原色品牌标识占方块 60%（A-04）。
+// 类型图标方块：原色品牌标识占方块 60%（A-04）。
 function ChannelTypeIcon({
   type,
   className,
@@ -379,7 +348,7 @@ function ChannelTypeIcon({
     <span
       aria-hidden="true"
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-raised)]",
+        "flex shrink-0 items-center justify-center rounded-md border border-kumo-hairline bg-kumo-elevated",
         className,
       )}
     >
@@ -388,7 +357,7 @@ function ChannelTypeIcon({
   );
 }
 
-// 列表行状态徽标：正常（LastTest 成功）/ 测试失败（--danger，hover 经 title 显示
+// 列表行状态徽标：正常（LastTest 成功）/ 测试失败（error，hover 经 title 显示
 // 错误原文）/ 未测试（中性）。
 function ChannelTestStatusBadge({ lastTest }: { lastTest: ChannelTestResult | null }) {
   const tested = lastTest !== null;
@@ -396,33 +365,29 @@ function ChannelTestStatusBadge({ lastTest }: { lastTest: ChannelTestResult | nu
   return (
     <span
       title={failed && lastTest.error ? lastTest.error : undefined}
-      className={cn(
-        "inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium",
-        failed ? adminDangerBadgeClass : tested ? adminSuccessBadgeClass : adminNeutralBadgeClass,
-      )}
+      className="inline-flex shrink-0"
     >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "h-1.5 w-1.5 rounded-full",
-          failed ? "bg-[var(--danger)]" : tested ? "bg-[var(--status-ok)]" : "bg-[var(--label-4)]",
-        )}
-      />
-      {failed ? "测试失败" : tested ? "正常" : "未测试"}
+      <Badge
+        variant={failed ? "error" : tested ? "success" : "neutral"}
+        appearance="dot"
+      >
+        {failed ? "测试失败" : tested ? "正常" : "未测试"}
+      </Badge>
     </span>
   );
 }
 
-// 必填项不全的启用渠道（P1）：徒标优先级高于测试状态——缺密钥时「未测试 / 正常」
+// 必填项不全的启用渠道（P1）：徽标优先级高于测试状态——缺密钥时「未测试 / 正常」
 // 不具有参考意义。title 列出缺少的字段，与抽屉里的必填错误一致。
 function ChannelRequiredFieldsBadge({ missing }: { missing: ChannelFieldSpec[] }) {
   return (
     <span
       title={`缺少必填项：${missing.map((field) => field.label).join("、")}`}
-      className="inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-tint)] px-2.5 text-xs font-medium text-[var(--warn-text)]"
+      className="inline-flex shrink-0"
     >
-      <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--warn)]" />
-      缺少必填项
+      <Badge variant="warning" appearance="dot">
+        缺少必填项
+      </Badge>
     </span>
   );
 }
@@ -430,15 +395,14 @@ function ChannelRequiredFieldsBadge({ missing }: { missing: ChannelFieldSpec[] }
 // 告警页顶部提示横幅（A-14 样式）：未配置渠道 / 渠道缺必填项共用。
 function ChannelNoticeBanner({ children }: { children: ReactNode }) {
   return (
-    <div className="flex items-start gap-4 rounded-[var(--r-md)] bg-[var(--warn-tint)] px-4 py-3">
-      <span
-        aria-hidden="true"
-        className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--warn)] text-xs font-semibold leading-none text-white"
-      >
-        !
-      </span>
+    <Banner
+      role="status"
+      variant="alert"
+      icon={<WarningIcon weight="fill" className="h-5 w-5" />}
+      className="text-[13px] leading-relaxed"
+    >
       <p className="text-[13px] leading-relaxed">{children}</p>
-    </div>
+    </Banner>
   );
 }
 
@@ -448,28 +412,18 @@ function ChannelSettingsLink({ onClick }: { onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="inline rounded-[var(--r-sm)] font-medium text-[var(--accent-text)] underline decoration-[color-mix(in_srgb,var(--accent-text)_45%,transparent)] underline-offset-2 transition-colors duration-150 hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--primary)]"
+      className="inline rounded-sm font-medium text-kumo-link underline decoration-kumo-link/45 underline-offset-2 transition-colors duration-150 hover:text-kumo-info focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand"
     >
       渠道设置
     </button>
   );
 }
 
-// E-01 / A-07 第 1 条：分区图标方块的图标与分区专属底色，随 h1 展示在页头左侧。
-// evolution_log.md 第 4 节图标表：告警策略 BellRing·橙 / 渠道设置 Send·蓝。
-const SECTION_ICON_META: Record<string, { icon: ReactNode; background: string }> = {
-  policy: {
-    icon: <BellRing className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#ffb35c] to-[#ff8a1f]",
-  },
-  channels: {
-    icon: <Send className="h-5 w-5" />,
-    background: "bg-linear-to-br from-[#4f8bff] to-[#0a64ff]",
-  },
-};
+// 扁平抽屉内分组行：去掉卡片内边距与左侧缩进，令标签、控件与分隔线同 section 标题左对齐。
+const drawerGroupedRowClass = "px-0 [&:not(:last-child)]:after:left-0";
 
 // 规则列表「渠道」列（A-08）：未指定渠道时显示「全部渠道」文字；没有任何启用
-// 渠道时显示「无可用渠道」（--warn）；指定渠道时仍显示渠道类型小图标，最多 3 个
+// 渠道时显示「无可用渠道」；指定渠道时仍显示渠道类型小图标，最多 3 个
 // 加「+N」（channel_ids 为空 = 全部已启用渠道）。
 // P1：必填项不全的启用渠道同样不可投递，与停用/删除一样从可用目标中剔出——所选
 // 渠道全部缺必填时显示「无可用渠道」。
@@ -479,9 +433,9 @@ function RuleChannelIcons({ rule, channels }: { rule: AlertRuleDraft; channels: 
   const channelIds = Array.from(new Set(rule.channelIds));
   if (channelIds.length === 0) {
     if (channels.every((channel) => !isUsable(channel))) {
-      return <span className="text-[13px] text-[var(--warn-text)]">无可用渠道</span>;
+      return <span className="text-[13px] text-kumo-warning">无可用渠道</span>;
     }
-    return <span className="text-[13px] text-[var(--label-2)]">全部渠道</span>;
+    return <span className="text-[13px] text-kumo-subtle">全部渠道</span>;
   }
   const resolved = channelIds
     .map((id) => channels.find((channel) => channel.id === id))
@@ -499,12 +453,12 @@ function RuleChannelIcons({ rule, channels }: { rule: AlertRuleDraft; channels: 
   // 一个「—」返回。
   if (usable.length === 0) {
     if (missingCount > 0 && disabledCount === 0 && incompleteCount === 0) {
-      return <span className="text-[13px] text-[var(--warn-text)]">渠道已删除</span>;
+      return <span className="text-[13px] text-kumo-warning">渠道已删除</span>;
     }
     if (disabledCount > 0 && missingCount === 0 && incompleteCount === 0) {
-      return <span className="text-[13px] text-[var(--warn-text)]">渠道已停用</span>;
+      return <span className="text-[13px] text-kumo-warning">渠道已停用</span>;
     }
-    return <span className="text-[13px] text-[var(--warn-text)]">无可用渠道</span>;
+    return <span className="text-[13px] text-kumo-warning">无可用渠道</span>;
   }
 
   const shown = usable.slice(0, 3);
@@ -531,10 +485,10 @@ function RuleChannelIcons({ rule, channels }: { rule: AlertRuleDraft; channels: 
         />
       ))}
       {rest > 0 ? (
-        <span className="text-[11px] font-semibold text-[var(--label-3)]">+{rest}</span>
+        <span className="text-[11px] font-semibold text-kumo-subtle">+{rest}</span>
       ) : null}
       {issueText ? (
-        <span className="text-[13px] text-[var(--warn-text)]">{issueText}</span>
+        <span className="text-[13px] text-kumo-warning">{issueText}</span>
       ) : null}
     </span>
   );
@@ -592,6 +546,7 @@ export default function NotificationAlert({
     (rule) => new Set(rule.channelIds).size > 1,
   );
   const [ruleForm, setRuleForm] = useState<AlertRuleDraft | null>(null);
+  const [ruleDrawerDirty, setRuleDrawerDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const isBusy = isSaving || saving || testingChannelId !== null;
@@ -608,7 +563,7 @@ export default function NotificationAlert({
   const [sourceSignature, absorbSourceSignature, discardDraft] = useDraftReconcile({
     draftSignature: currentDraftSignature,
     nextSourceSignature: alertSettingsSignature(makeAlertSettingsDraft(settings)),
-    isBusy,
+    isBusy: isBusy || ruleDrawerDirty,
     resetDraft: () => {
       const draft = makeAlertSettingsDraft(settings);
       setOfflineMinutes(draft.offlineMinutes);
@@ -616,6 +571,7 @@ export default function NotificationAlert({
       setRules(draft.rules);
       setEditingChannelId(null);
       setRuleForm(null);
+      setRuleDrawerDirty(false);
     },
     warningText: "服务端告警配置已更新，当前未保存修改已保留。",
     onCleaned: () => {
@@ -624,25 +580,31 @@ export default function NotificationAlert({
   });
   // A-03：isDirty 由「草稿签名 ≠ 已吸收的服务端签名」派生——改回原值后保存条自动消失。
   const isDirty = sourceSignature !== currentDraftSignature;
-  useDirtyNotification(onDirtyChange, isDirty);
+  useDirtyNotification(onDirtyChange, isDirty || ruleDrawerDirty);
 
   // 与侧栏共用 ADMIN_PAGE_SECTIONS 这一份分区定义；非法 section 回落第一分区。
   const alertSections = adminPageSections("alerts");
   const activeSection = resolveAdminSection("alerts", section);
   const activeSectionLabel =
     alertSections.find((item) => item.id === activeSection)?.label || alertSections[0].label;
-  const activeSectionIconMeta = SECTION_ICON_META[activeSection || ""];
 
   // 横幅条件（F5）：没有任何启用渠道时提示（渠道设置与告警策略两个分区顶部都会
   // 渲染本横幅）。
   // P1：必填项不全的启用渠道无法投递（配置导出不含密钥，导入后渠道看起来正常但
-  // 每次发送都会失败）。两者都用草稿计算：增删渠道 / 输入密钥后徒标与横幅即时变化。
+  // 每次发送都会失败）。两者都用草稿计算：增删渠道 / 输入密钥后徽标与横幅即时变化。
   const channelCompleteness = useMemo(() => {
     const enabledChannels = channels.filter((channel) => channel.enabled);
     const incompleteCount = enabledChannels.filter(
       (channel) => channelMissingFields(channel).length > 0,
     ).length;
-    return { enabledCount: enabledChannels.length, incompleteCount };
+    const disabledIncompleteCount = channels.filter(
+      (channel) => !channel.enabled && channelMissingFields(channel).length > 0,
+    ).length;
+    return {
+      enabledCount: enabledChannels.length,
+      incompleteCount,
+      disabledIncompleteCount,
+    };
   }, [channels]);
 
   // 存在校验错误的分区上报给侧栏红点；fieldErrors 清空（保存成功/修正输入）后自动消失。
@@ -798,6 +760,9 @@ export default function NotificationAlert({
     setChannels((current) =>
       current.map((channel) => (channel.id === channelId ? { ...channel, ...patch } : channel)),
     );
+    if (channelId === editingChannelId) {
+      setDrawerTestResult(null);
+    }
   };
 
   const openChannelDrawer = (channelId: string) => {
@@ -976,6 +941,7 @@ export default function NotificationAlert({
 
   const closeRuleDrawer = () => {
     setRuleForm(null);
+    setRuleDrawerDirty(false);
   };
 
   const addRule = () => {
@@ -1111,8 +1077,20 @@ export default function NotificationAlert({
       return;
     }
     clearChannelFieldErrors(channel.id);
+    setDrawerTestResult(null);
     void runAction({
-      action: () => testNotifyChannelDraft(buildChannelPayload(channel)),
+      action: async () => {
+        try {
+          return await testNotifyChannelDraft(buildChannelPayload(channel));
+        } catch (error) {
+          setDrawerTestResult({
+            at: Math.floor(Date.now() / 1000),
+            ok: false,
+            error: getErrorMessage(error, "测试发送失败"),
+          });
+          throw error;
+        }
+      },
       fallbackError: "测试发送失败",
       setBusy: (on) => setTestingChannelId(on ? channel.id : null),
       onSuccess: (result) => {
@@ -1156,24 +1134,36 @@ export default function NotificationAlert({
         breadcrumb={
           <>
             <span>通知告警</span>
-            <ChevronRight aria-hidden="true" className="h-3 w-3" />
+            <CaretRightIcon aria-hidden="true" className="h-3 w-3" />
           </>
         }
-        icon={activeSectionIconMeta?.icon}
-        iconClassName={activeSectionIconMeta?.background}
         title={activeSectionLabel}
       />
 
       {channelCompleteness.enabledCount === 0 ? (
         // F5：没有任何启用渠道时在「渠道设置」「告警策略」两分区顶部提示（A-14 横幅样式）。
         <ChannelNoticeBanner>
-          <span className="font-semibold text-[var(--label-1)]">尚未配置任何通知渠道：</span>
-          <span className="text-[var(--label-2)]">
-            {/* A-08：改为「所有告警都不会发出」（不只离线告警）；
-                分段文案各自独立文本节点（i18n 逐节点匹配），带「渠道设置」跳转入口。 */}
-            {"所有告警都不会发出。请先在"}
-            <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
-            {"中添加并启用通知渠道。"}
+          <span className="font-semibold text-kumo-default">
+            {channels.length === 0 ? "尚未配置任何通知渠道：" : "尚未启用任何通知渠道："}
+          </span>
+          <span className="text-kumo-default/80">
+            {activeSection === "channels" ? (
+              channels.length === 0 ? (
+                "所有告警都不会发出。请点击「添加渠道」添加并启用通知渠道。"
+              ) : channelCompleteness.disabledIncompleteCount > 0 ? (
+                "所有告警都不会发出。请先补全下方标注「缺少必填项」的渠道并启用。"
+              ) : (
+                "所有告警都不会发出。请开启下方至少一个通知渠道。"
+              )
+            ) : (
+              <>
+                {/* A-08：改为「所有告警都不会发出」（不只离线告警）；
+                    分段文案各自独立文本节点（i18n 逐节点匹配），带「渠道设置」跳转入口。 */}
+                {"所有告警都不会发出。请先在"}
+                <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
+                {"中添加并启用通知渠道。"}
+              </>
+            )}
           </span>
         </ChannelNoticeBanner>
       ) : channelCompleteness.incompleteCount > 0 ? (
@@ -1182,19 +1172,31 @@ export default function NotificationAlert({
         <ChannelNoticeBanner>
           {channelCompleteness.incompleteCount === channelCompleteness.enabledCount ? (
             <>
-              <span className="font-semibold text-[var(--label-1)]">所有启用渠道都缺少必填项：</span>
-              <span className="text-[var(--label-2)]">
-                {"所有告警都不会发出。请先补全"}
-                <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
-                {"后重新保存。"}
+              <span className="font-semibold text-kumo-default">所有启用渠道都缺少必填项：</span>
+              <span className="text-kumo-default/80">
+                {activeSection === "channels" ? (
+                  "所有告警都不会发出。请先补全下方标注「缺少必填项」的渠道后重新保存。"
+                ) : (
+                  <>
+                    {"所有告警都不会发出。请先补全"}
+                    <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
+                    {"后重新保存。"}
+                  </>
+                )}
               </span>
             </>
           ) : (
-            <span className="text-[var(--label-2)]">
+            <span className="text-kumo-default/80">
               {`${channelCompleteness.incompleteCount} 个渠道缺少必填项，告警无法通过它们发出。`}
-              {"请前往"}
-              <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
-              {"补全。"}
+              {activeSection === "channels" ? (
+                "请点击下方对应渠道补全后保存。"
+              ) : (
+                <>
+                  {"请前往"}
+                  <ChannelSettingsLink onClick={() => onRequestSectionChange?.("channels")} />
+                  {"补全。"}
+                </>
+              )}
             </span>
           )}
         </ChannelNoticeBanner>
@@ -1218,10 +1220,12 @@ export default function NotificationAlert({
                       id="offline-minutes"
                       type="number"
                       name="offline-minutes"
+                      aria-label="离线判定时间"
                       min={1}
                       autoComplete="off"
                       inputMode="numeric"
-                      className={`${adminInputClass} tabular-nums w-[96px] text-right`}
+                      variant={offlineMinutesError ? "error" : "default"}
+                      className="w-[96px] text-right text-sm tabular-nums max-sm:text-base"
                       aria-invalid={Boolean(offlineMinutesError)}
                       aria-describedby={offlineMinutesError ? "offline-minutes-error" : undefined}
                       value={offlineMinutes}
@@ -1238,7 +1242,7 @@ export default function NotificationAlert({
                         );
                       }}
                     />
-                    <span className="text-[13px] font-medium text-[var(--label-2)]">分钟</span>
+                    <span className="text-[13px] font-medium text-kumo-subtle">分钟</span>
                   </div>
                   {offlineMinutesError ? (
                     <p
@@ -1260,12 +1264,12 @@ export default function NotificationAlert({
             actions={
               <Button
                 type="button"
-                variant="outline"
-                className={adminCompactActionButtonClass}
+                variant="secondary"
+                icon={PlusIcon}
+                className="text-sm"
                 disabled={isBusy}
                 onClick={addRule}
               >
-                <Plus className="h-3.5 w-3.5" />
                 新增规则
               </Button>
             }
@@ -1283,7 +1287,9 @@ export default function NotificationAlert({
                   render: (rule) => (
                     <span
                       className="text-sm font-medium"
-                      data-admin-i18n-skip={rule.name.trim() ? true : undefined}
+                      data-admin-i18n-skip={
+                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                      }
                     >
                       {ruleDisplayName(rule)}
                     </span>
@@ -1293,7 +1299,7 @@ export default function NotificationAlert({
                   key: "condition",
                   label: "条件",
                   render: (rule) => (
-                    <span className="text-[13px] text-[var(--label-2)]">
+                    <span className="text-[13px] text-kumo-subtle">
                       {ruleConditionText(
                         rule.metric === OFFLINE_ALERT_RULE_ID && effectiveOfflineDurationSec !== null
                           ? { ...rule, durationSec: effectiveOfflineDurationSec }
@@ -1306,7 +1312,7 @@ export default function NotificationAlert({
                   key: "scope",
                   label: "范围",
                   render: (rule) => (
-                    <span className="text-[13px] text-[var(--label-2)]">{ruleScopeText(rule)}</span>
+                    <span className="text-[13px] text-kumo-subtle">{ruleScopeText(rule)}</span>
                   ),
                 },
                 {
@@ -1371,30 +1377,34 @@ export default function NotificationAlert({
           title="通知渠道"
           actions={
             <DropdownMenu>
-              <DropdownMenuTrigger
-                render={(
+              <DropdownMenu.Trigger
+                render={
                   <Button
                     type="button"
-                    variant="outline"
-                    className={adminCompactActionButtonClass}
+                    variant="secondary"
+                    icon={PlusIcon}
+                    className="text-sm"
                     disabled={isBusy}
                   >
-                    <Plus className="h-3.5 w-3.5" />
                     添加渠道
                   </Button>
-                )}
+                }
               />
-              <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenu.Content align="end" className="w-48">
                 {CHANNEL_TYPES.map((type) => {
                   const meta = CHANNEL_TYPE_META[type];
                   return (
-                    <DropdownMenuItem key={type} onClick={() => addChannel(type)}>
-                      <ChannelTypeIcon type={type} className="size-5" />
-                      <span className="ml-2.5">{meta.label}</span>
-                    </DropdownMenuItem>
+                    <DropdownMenu.Item
+                      key={type}
+                      className="text-sm"
+                      icon={<ChannelTypeIcon type={type} className="size-5" />}
+                      onClick={() => addChannel(type)}
+                    >
+                      {meta.label}
+                    </DropdownMenu.Item>
                   );
                 })}
-              </DropdownMenuContent>
+              </DropdownMenu.Content>
             </DropdownMenu>
           }
         >
@@ -1403,30 +1413,33 @@ export default function NotificationAlert({
               <div className="px-4 py-10">
                 {/* A-06：空态文案不再指向「右上角」，主按钮「添加渠道」复用同一类型下拉菜单。 */}
                 <AdminEmptyState
-                  icon={<Bell />}
+                  icon={<BellIcon />}
                   title="还没有通知渠道"
                   description="配置飞书、Telegram、邮件等 7 种通知方式。"
                   action={
                     <DropdownMenu>
-                      <DropdownMenuTrigger
-                        render={(
-                          <Button type="button" disabled={isBusy}>
-                            <Plus className="h-4 w-4" />
+                      <DropdownMenu.Trigger
+                        render={
+                          <Button type="button" variant="primary" icon={PlusIcon} disabled={isBusy}>
                             添加渠道
                           </Button>
-                        )}
+                        }
                       />
-                      <DropdownMenuContent align="center" className="w-48">
+                      <DropdownMenu.Content align="center" className="w-48">
                         {CHANNEL_TYPES.map((type) => {
                           const meta = CHANNEL_TYPE_META[type];
                           return (
-                            <DropdownMenuItem key={type} onClick={() => addChannel(type)}>
-                              <ChannelTypeIcon type={type} className="size-5" />
-                              <span className="ml-2.5">{meta.label}</span>
-                            </DropdownMenuItem>
+                            <DropdownMenu.Item
+                              key={type}
+                              className="text-sm"
+                              icon={<ChannelTypeIcon type={type} className="size-5" />}
+                              onClick={() => addChannel(type)}
+                            >
+                              {meta.label}
+                            </DropdownMenu.Item>
                           );
                         })}
-                      </DropdownMenuContent>
+                      </DropdownMenu.Content>
                     </DropdownMenu>
                   }
                 />
@@ -1435,8 +1448,9 @@ export default function NotificationAlert({
               channels.map((channel) => {
                 const meta = CHANNEL_TYPE_META[channel.type];
                 const summary = channelSummary(channel);
-                // P1：启用但必填不全的渠道看起来「未测试」却永远发不出去，徒标优先。
-                const missingFields = channel.enabled ? channelMissingFields(channel) : [];
+                // P1：无论渠道当前是否启用，只要必填项不全（如导出配置迁移导入后服务端自动停用），
+                // 都在列表行清晰标注「缺少必填项」，引导用户点击补全。
+                const missingFields = channelMissingFields(channel);
                 return (
                   <div
                     key={channel.id}
@@ -1452,17 +1466,17 @@ export default function NotificationAlert({
                           openChannelDrawerFromRow(channel);
                         }
                       }}
-                      className="flex min-w-0 flex-1 basis-[180px] cursor-pointer items-center gap-3 rounded-md py-1 pr-1 pl-1 outline-none hover:bg-[rgba(0,0,0,0.025)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] sm:basis-auto dark:hover:bg-[rgba(255,255,255,0.05)]"
+                      className="flex min-w-0 flex-1 basis-[180px] cursor-pointer items-center gap-3 rounded-md py-1 pr-1 pl-1 outline-none transition-colors hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand sm:basis-auto"
                     >
                       <ChannelTypeIcon type={channel.type} className="size-8" />
                       <span className="min-w-0 flex-1">
                         <span
-                          className="block truncate text-[15px] font-semibold leading-5 text-[var(--label-1)]"
+                          className="block truncate text-[15px] font-semibold leading-5 text-kumo-default"
                           data-admin-i18n-skip={channel.name.trim() ? true : undefined}
                         >
                           {channelDisplayName(channel)}
                         </span>
-                        <span className="block truncate text-[13px] leading-4 text-[var(--label-3)]">
+                        <span className="block truncate text-[13px] leading-4 text-kumo-subtle">
                           {meta.label}
                           {summary ? (
                             <>
@@ -1480,14 +1494,17 @@ export default function NotificationAlert({
                     ) : (
                       <ChannelTestStatusBadge lastTest={channel.lastTest} />
                     )}
-                    <button
+                    <Button
                       type="button"
-                      className={cn(adminTextButtonClass, "h-8 shrink-0 px-2.5 text-[13px]")}
+                      variant="ghost"
+                      size="sm"
+                      loading={testingChannelId === channel.id}
+                      className={cn(adminTextButtonClass, "h-8 shrink-0 px-2.5 text-[13px] shadow-none")}
                       disabled={isBusy}
                       onClick={() => handleRowTest(channel)}
                     >
                       {testingChannelId === channel.id ? "测试中…" : "测试"}
-                    </button>
+                    </Button>
                     <Switch
                       size="sm"
                       checked={channel.enabled}
@@ -1495,15 +1512,17 @@ export default function NotificationAlert({
                       onCheckedChange={(checked) => handleChannelEnabledChange(channel, Boolean(checked))}
                       aria-label="启用渠道"
                     />
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      shape="circle"
+                      size="sm"
+                      icon={CaretRightIcon}
                       aria-label="编辑渠道"
-                      className="flex size-8 shrink-0 items-center justify-center rounded-full text-[var(--label-4)] outline-none transition-colors duration-[var(--dur-2)] hover:text-[var(--label-2)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]"
+                      className="size-8 shrink-0 text-kumo-subtle hover:text-kumo-default"
                       disabled={isBusy}
                       onClick={() => openChannelDrawerFromRow(channel)}
-                    >
-                      <ChevronRight aria-hidden="true" className="h-4 w-4" />
-                    </button>
+                    />
                   </div>
                 );
               })
@@ -1556,8 +1575,8 @@ export default function NotificationAlert({
                   className={cn(
                     "mb-2.5 text-[13px] font-medium leading-relaxed",
                     drawerTestResult.ok
-                      ? "text-[var(--status-ok)]"
-                      : "text-[var(--danger-text)]",
+                      ? "text-kumo-success"
+                      : "text-kumo-danger",
                   )}
                 >
                   {drawerTestResult.ok
@@ -1568,28 +1587,27 @@ export default function NotificationAlert({
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
-                  variant="outline"
-                  className={cn(adminDangerOutlineButtonClass, "min-w-[84px] px-4")}
+                  variant="secondary-destructive"
+                  icon={TrashIcon}
                   disabled={isBusy}
                   onClick={() => removeChannel(editingChannel.id)}
                 >
-                  <Trash2 className="h-4 w-4" />
                   删除
                 </Button>
                 <div className="ml-auto flex gap-2">
                   <Button
                     type="button"
-                    variant="outline"
-                    className={cn(adminOutlineButtonClass, "min-w-[92px] px-4")}
+                    variant="secondary"
+                    icon={PaperPlaneTiltIcon}
+                    loading={testingChannelId === editingChannel.id}
                     disabled={isBusy}
                     onClick={() => handleDrawerTest(editingChannel)}
                   >
-                    <Send className="h-3.5 w-3.5" />
                     {testingChannelId === editingChannel.id ? "测试中…" : "发送测试"}
                   </Button>
                   <Button
                     type="button"
-                    className={cn(adminPrimaryButtonClass, "min-w-[84px] px-4")}
+                    variant="primary"
                     disabled={isBusy}
                     onClick={closeChannelDrawer}
                   >
@@ -1610,13 +1628,14 @@ export default function NotificationAlert({
                 <>
                   <section>
                     <h3 className={adminDrawerSectionTitleClass}>基础</h3>
-                    <AdminGroupedFieldRow label="名称" htmlFor="notify-channel-name">
+                    <AdminGroupedFieldRow label="名称" htmlFor="notify-channel-name" className={drawerGroupedRowClass}>
                       <div className="w-full space-y-1.5">
                         <Input
                           id="notify-channel-name"
                           name="notify-channel-name"
+                          aria-label="名称"
                           autoComplete="off"
-                          className={`${adminInputClass} w-full`}
+                          className="w-full text-sm max-sm:text-base"
                           value={channel.name}
                           placeholder={meta.label}
                           disabled={isBusy}
@@ -1626,7 +1645,7 @@ export default function NotificationAlert({
                         />
                       </div>
                     </AdminGroupedFieldRow>
-                    <AdminGroupedFieldRow label="类型">
+                    <AdminGroupedFieldRow label="类型" className={drawerGroupedRowClass}>
                       <Badge variant="outline" className={adminSubtleOutlineBadgeClass}>
                         {meta.label}
                       </Badge>
@@ -1635,9 +1654,12 @@ export default function NotificationAlert({
                       label="启用"
                       htmlFor="notify-channel-enabled"
                       hint="停用后该渠道不再发送任何告警通知。"
+                      className={drawerGroupedRowClass}
                     >
                       <Switch
                         id="notify-channel-enabled"
+                        aria-label="启用"
+                        size="base"
                         checked={channel.enabled}
                         disabled={isBusy}
                         onCheckedChange={(checked) =>
@@ -1652,9 +1674,12 @@ export default function NotificationAlert({
                       label="允许内网地址"
                       htmlFor="notify-channel-allow-private"
                       hint="目标解析到内网或保留地址时放行；仅对可信目标开启。"
+                      className={drawerGroupedRowClass}
                     >
                       <Switch
                         id="notify-channel-allow-private"
+                        aria-label="允许内网地址"
+                        size="base"
                         checked={channel.config.allow_private === "true"}
                         disabled={isBusy}
                         onCheckedChange={(on) =>
@@ -1668,7 +1693,7 @@ export default function NotificationAlert({
                       />
                     </AdminGroupedSwitchRow>
                   </section>
-                    {spec.groups.map((group) => (
+                  {spec.groups.map((group) => (
                     <section key={group.title}>
                       <h3 className={adminDrawerSectionTitleClass}>{group.title}</h3>
                       {group.fields.map((field) => {
@@ -1695,9 +1720,12 @@ export default function NotificationAlert({
                               label={field.label}
                               htmlFor={fieldID}
                               hint={field.hint}
+                              className={drawerGroupedRowClass}
                             >
                               <Switch
                                 id={fieldID}
+                                aria-label={field.label}
+                                size="base"
                                 checked={checked}
                                 disabled={isBusy}
                                 onCheckedChange={(on) =>
@@ -1718,31 +1746,29 @@ export default function NotificationAlert({
                               label={field.label}
                               htmlFor={fieldID}
                               hint={field.hint}
+                              className={drawerGroupedRowClass}
                             >
                               <div className="w-full space-y-1.5">
                                 <Select
+                                  id={fieldID}
+                                  aria-label={field.label}
                                   value={selectValue}
-                                  onValueChange={(next) =>
-                                    handleChannelFieldValueChange(channel, field, next || "")
+                                  disabled={isBusy}
+                                  className="w-full text-sm"
+                                  renderValue={(val) =>
+                                    field.options?.find((item) => item.value === val)?.label || val
                                   }
+                                  onValueChange={(next) => {
+                                    if (next !== null) {
+                                      handleChannelFieldValueChange(channel, field, next);
+                                    }
+                                  }}
                                 >
-                                  <SelectTrigger
-                                    id={fieldID}
-                                    size="sm"
-                                    disabled={isBusy}
-                                    className={`${adminSelectTriggerClass} w-full`}
-                                  >
-                                    <SelectValue>
-                                      {field.options.find((item) => item.value === selectValue)?.label || selectValue}
-                                    </SelectValue>
-                                  </SelectTrigger>
-                                  <SelectContent className={adminSelectContentClass}>
-                                    {field.options.map((item) => (
-                                      <SelectItem key={item.value} value={item.value}>
-                                        {item.label}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
+                                  {field.options.map((item) => (
+                                    <Select.Option key={item.value} value={item.value} className="text-sm">
+                                      {item.label}
+                                    </Select.Option>
+                                  ))}
                                 </Select>
                                 {error ? (
                                   <p className={adminFieldErrorClass} aria-live="polite">
@@ -1759,48 +1785,70 @@ export default function NotificationAlert({
                             label={field.label}
                             htmlFor={fieldID}
                             hint={field.hint}
+                            className={drawerGroupedRowClass}
                           >
                             <div className="w-full space-y-1.5">
                               <div className={cn("w-full", clearable && "flex items-center gap-1.5")}>
-                                <Input
-                                  id={fieldID}
-                                  name={fieldID}
-                                  type={field.secret ? "password" : field.numericRange ? "number" : field.url ? "url" : "text"}
-                                  inputMode={field.numericRange ? "numeric" : field.url ? "url" : undefined}
-                                  min={field.numericRange ? field.numericRange.min : undefined}
-                                  max={field.numericRange ? field.numericRange.max : undefined}
-                                  autoComplete="off"
-                                  spellCheck={false}
-                                  className={cn(
-                                    adminInputClass,
-                                    clearable ? "min-w-0 flex-1" : "w-full",
-                                    field.secret && "data-text placeholder:font-sans",
-                                  )}
-                                  aria-invalid={Boolean(error)}
-                                  aria-describedby={error ? `${fieldID}-error` : undefined}
-                                  value={clearing ? "" : value}
-                                  disabled={isBusy || clearing}
-                                  onChange={(event) =>
-                                    handleChannelFieldValueChange(channel, field, event.target.value)
-                                  }
-                                  placeholder={
-                                    clearing
-                                      ? "保存后清除"
-                                      : field.secret
-                                        ? configured
-                                          ? "已配置（留空保持不变）"
-                                          : field.placeholder
-                                        : field.placeholder
-                                  }
-                                />
+                                {field.secret ? (
+                                  <div className={clearable ? "min-w-0 flex-1" : "w-full"}>
+                                    <SensitiveInput
+                                      key={`${channel.id}:${field.key}`}
+                                      id={fieldID}
+                                      name={fieldID}
+                                      aria-label={field.label}
+                                      autoComplete="off"
+                                      spellCheck={false}
+                                      variant={error ? "error" : "default"}
+                                      className="w-full data-text text-sm placeholder:font-sans max-sm:text-base"
+                                      aria-invalid={Boolean(error)}
+                                      aria-describedby={error ? `${fieldID}-error` : undefined}
+                                      value={clearing ? "" : value}
+                                      disabled={isBusy || clearing}
+                                      onChange={(event) =>
+                                        handleChannelFieldValueChange(channel, field, event.target.value)
+                                      }
+                                      placeholder={
+                                        clearing
+                                          ? "保存后清除"
+                                          : configured
+                                            ? "已配置（留空保持不变）"
+                                            : field.placeholder
+                                      }
+                                    />
+                                  </div>
+                                ) : (
+                                  <Input
+                                    id={fieldID}
+                                    name={fieldID}
+                                    aria-label={field.label}
+                                    type={field.numericRange ? "number" : field.url ? "url" : "text"}
+                                    inputMode={field.numericRange ? "numeric" : field.url ? "url" : undefined}
+                                    min={field.numericRange ? field.numericRange.min : undefined}
+                                    max={field.numericRange ? field.numericRange.max : undefined}
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    variant={error ? "error" : "default"}
+                                    className="w-full text-sm max-sm:text-base"
+                                    aria-invalid={Boolean(error)}
+                                    aria-describedby={error ? `${fieldID}-error` : undefined}
+                                    value={value}
+                                    disabled={isBusy}
+                                    onChange={(event) =>
+                                      handleChannelFieldValueChange(channel, field, event.target.value)
+                                    }
+                                    placeholder={field.placeholder}
+                                  />
+                                )}
                                 {clearable ? (
                                   <Button
                                     type="button"
-                                    variant={null}
+                                    variant="ghost"
+                                    size="sm"
                                     className={cn(
-                                      adminTextButtonClass,
-                                      "h-9 shrink-0 whitespace-nowrap",
-                                      !clearing && "text-[var(--danger-text)] hover:bg-[var(--danger-tint)] hover:text-[var(--danger-text)]",
+                                      "h-9 shrink-0 whitespace-nowrap shadow-none",
+                                      clearing
+                                        ? adminTextButtonClass
+                                        : "text-kumo-danger hover:bg-kumo-danger-tint hover:text-kumo-danger",
                                     )}
                                     disabled={isBusy}
                                     onClick={() =>
@@ -1834,27 +1882,32 @@ export default function NotificationAlert({
       {/* F4 规则抽屉（A-01 步骤 1 起为共享组件）：基础 / 范围 / 通知分组卡片 +
           底部「删除 → 模拟评估 → 完成」；「完成」只写回本页规则草稿，真正保存走
           浮动保存条。内置 offline 规则不传 onDelete（不显示删除）。 */}
-      {effectiveRuleForm ? (
-        <AlertRuleDrawer
-          open
-          rule={effectiveRuleForm}
-          isNew={!rules.some((item) => item.id === effectiveRuleForm.id)}
-          nodes={nodes}
-          groupTree={settings?.group_tree || []}
-          channels={channels}
-          probes={settings?.test_catalog || []}
-          initialErrors={drawerInitialErrors}
-          onDone={handleRuleDone}
-          onDelete={
-            effectiveRuleForm.metric === OFFLINE_ALERT_RULE_ID
-              ? undefined
-              : () => removeRule(effectiveRuleForm.id)
-          }
-          onClose={closeRuleDrawer}
-        />
-      ) : null}
+      {effectiveRuleForm ? (() => {
+        const isNewRule = !rules.some((item) => item.id === effectiveRuleForm.id);
+        return (
+          <AlertRuleDrawer
+            open
+            rule={effectiveRuleForm}
+            isNew={isNewRule}
+            nodes={nodes}
+            groupTree={settings?.group_tree || []}
+            channels={channels}
+            probes={settings?.test_catalog || []}
+            initialErrors={drawerInitialErrors}
+            onDirtyChange={setRuleDrawerDirty}
+            onDone={handleRuleDone}
+            onDelete={
+              isNewRule || effectiveRuleForm.metric === OFFLINE_ALERT_RULE_ID
+                ? undefined
+                : () => removeRule(effectiveRuleForm.id)
+            }
+            onClose={closeRuleDrawer}
+          />
+        );
+      })() : null}
 
-      <AlertDialog
+      <Dialog.Root
+        role="alertdialog"
         open={pendingChannelDelete !== null}
         onOpenChange={(open) => {
           if (!open) {
@@ -1862,22 +1915,27 @@ export default function NotificationAlert({
           }
         }}
       >
-        <AlertDialogContent className={adminDialogContentClass} variant="danger">
-          <AlertDialogHeader className={adminDialogHeaderClass}>
-            <AlertDialogTitle>该渠道仍被告警规则引用</AlertDialogTitle>
-            <AlertDialogDescription>
-              删除后引用该渠道的规则会同步移除该渠道。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <div className="max-h-48 space-y-2 overflow-y-auto px-6 text-[13px] leading-relaxed text-[var(--label-1)]">
+        <Dialog className="p-6">
+          <Dialog.Title className="text-base font-semibold text-kumo-default">
+            该渠道仍被告警规则引用
+          </Dialog.Title>
+          <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
+            删除后引用该渠道的规则会同步移除该渠道。
+          </Dialog.Description>
+          <LayerCard className="mt-4 max-h-48 space-y-2 overflow-y-auto p-3 text-[13px] leading-relaxed text-kumo-default">
             {pendingChannelFallbackRules.length > 0 ? (
               <div>
-                <p className="text-[var(--warn-text)]">
+                <p className="text-kumo-warning">
                   删除后这些规则将改为发送到全部已启用渠道：
                 </p>
                 <ul className="mt-1 space-y-1">
                   {pendingChannelFallbackRules.map((rule) => (
-                    <li key={rule.id} data-admin-i18n-skip={rule.name.trim() ? true : undefined}>
+                    <li
+                      key={rule.id}
+                      data-admin-i18n-skip={
+                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                      }
+                    >
                       {ruleDisplayName(rule)}
                     </li>
                   ))}
@@ -1889,25 +1947,37 @@ export default function NotificationAlert({
                 <p>以下规则将不再发送到该渠道：</p>
                 <ul className="mt-1 space-y-1">
                   {pendingChannelDropRules.map((rule) => (
-                    <li key={rule.id} data-admin-i18n-skip={rule.name.trim() ? true : undefined}>
+                    <li
+                      key={rule.id}
+                      data-admin-i18n-skip={
+                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                      }
+                    >
                       {ruleDisplayName(rule)}
                     </li>
                   ))}
                 </ul>
               </div>
             ) : null}
-          </div>
-          <AlertDialogFooter className={adminDialogFooterClass}>
-            <AlertDialogCancel className={adminDialogCancelClass}>取消</AlertDialogCancel>
-            <AlertDialogAction
-              className={adminDialogDangerActionClass}
+          </LayerCard>
+          <div className="mt-6 flex items-center justify-end gap-2">
+            <Dialog.Close
+              render={(props) => (
+                <Button variant="secondary" {...props}>
+                  取消
+                </Button>
+              )}
+            />
+            <Button
+              type="button"
+              variant="destructive"
               onClick={confirmChannelDelete}
             >
               仍然删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
     </div>
   );
 }

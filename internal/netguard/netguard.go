@@ -19,7 +19,7 @@ func AddrFromIP(ip net.IP) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	if addr.Is4In6() {
-		addr = netip.AddrFrom4([4]byte(addr.As4()))
+		addr = addr.Unmap()
 	}
 	return addr, true
 }
@@ -43,6 +43,7 @@ var blockedSpecialUsePrefixes = mustParsePrefixes([]string{
 	"192.0.0.0/24",
 	"192.0.2.0/24",
 	"192.31.196.0/24",
+	"192.52.193.0/24",
 	"192.88.99.0/24",
 	"192.168.0.0/16",
 	"192.175.48.0/24",
@@ -61,8 +62,10 @@ var blockedSpecialUsePrefixes = mustParsePrefixes([]string{
 	"2001:db8::/32",
 	"2002::/16",
 	"3fff::/20",
+	"5f00::/16",
 	"fc00::/7",
 	"fe80::/10",
+	"fec0::/10",
 	"ff00::/8",
 })
 

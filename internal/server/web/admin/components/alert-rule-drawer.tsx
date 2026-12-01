@@ -1,40 +1,28 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Banner,
+  Button,
+  DropdownMenu,
+  Input,
+  LayerCard,
+  Select,
+  Switch,
+  Table,
+} from "@cloudflare/kumo";
+import { CaretUpDownIcon, TrashIcon } from "@phosphor-icons/react";
+import { toast } from "@/lib/kumo-toast";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { adminStatusBadgeClass } from "@/components/admin-data-table";
 import {
   AdminGroupedFieldRow,
   AdminGroupedSwitchRow,
 } from "@/components/admin-section-panel";
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { ChevronsUpDown, Trash2 } from "lucide-react";
 import { useAsyncAction } from "@/lib/admin-hooks";
 import { previewAlertRule } from "@/lib/admin-api";
 import { cn } from "@/lib/utils";
 import {
   adminDrawerSectionTitleClass,
   adminFieldErrorClass,
-  adminInputClass,
-  adminOutlineButtonClass,
-  adminPrimaryButtonClass,
-  adminSelectContentClass,
-  adminSelectTriggerClass,
 } from "@/lib/admin-ui";
 import { flattenGroupTree, resolveNodeId, resolveNodeName } from "@/lib/admin-format";
 import type {
@@ -80,6 +68,7 @@ export type AlertRuleDrawerProps = {
   onDone: (draft: AlertRuleDraft) => void; // 「完成」：只回写草稿
   onDelete?: () => void; // 不传则不显示删除（offline 规则不传）
   onClose: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   lockedNodeId?: string; // 传入时表示「节点抽屉内编辑仅此节点规则」
   initialErrors?: Record<string, string>; // 页面级保存校验失败自动打开抽屉时注入错误文案
 };
@@ -124,51 +113,47 @@ export function RuleMultiSelect({
   const hasSelection = selected.length > 0;
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger
-        render={(
-          <button
+      <DropdownMenu.Trigger
+        render={
+          <Button
             id={id}
             type="button"
-            className={cn(
-              adminSelectTriggerClass,
-              "flex h-9 w-full items-center justify-between gap-2 text-left",
-            )}
+            variant="outline"
             disabled={disabled}
+            className="w-full justify-between gap-2 bg-kumo-control text-left text-sm font-normal text-kumo-default shadow-none hover:bg-kumo-control"
           >
-            <span className={cn("truncate", !hasSelection && "text-[var(--label-4)]")}>
+            <span className={cn("truncate", !hasSelection && "text-kumo-placeholder")}>
               {hasSelection ? summary : emptyText}
             </span>
-            <ChevronsUpDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--label-3)]" />
-          </button>
-        )}
+            <CaretUpDownIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-kumo-subtle" />
+          </Button>
+        }
       />
-      <DropdownMenuContent align="end" className="w-[min(20rem,calc(100vw-3rem))]">
+      <DropdownMenu.Content align="end" className="w-[min(20rem,calc(100vw-3rem))]">
         {options.length === 0 ? (
-          <p className="px-2 py-3 text-center text-xs text-[var(--label-3)]">{emptyText}</p>
+          <p className="px-2 py-3 text-center text-xs text-kumo-subtle">{emptyText}</p>
         ) : (
           <div className="max-h-64 overflow-y-auto p-1">
             {options.map((option) => (
-              <DropdownMenuCheckboxItem
+              <DropdownMenu.CheckboxItem
                 key={option.value}
                 checked={selected.includes(option.value)}
                 closeOnClick={false}
                 onCheckedChange={(checked) => onToggle(option.value, Boolean(checked))}
-                className={option.indent ? "pl-6" : undefined}
+                className={cn("text-sm", option.indent && "pl-10")}
               >
                 {option.label}
-              </DropdownMenuCheckboxItem>
+              </DropdownMenu.CheckboxItem>
             ))}
           </div>
         )}
-      </DropdownMenuContent>
+      </DropdownMenu.Content>
     </DropdownMenu>
   );
 }
 
-// F4 规则抽屉「删除」危险文字按钮：规格对齐 adminTextButtonClass，仅换 danger 色
-// （admin-ui.ts 不在本批文件范围内，类内联在本组件）。
-const adminRuleDangerTextButtonClass =
-  "inline-flex h-9 items-center gap-1 rounded-full px-2 text-sm font-medium text-[var(--danger-text)] outline-none [transition:transform_var(--dur-1),scale_var(--dur-1),background-color_var(--dur-2)] hover:bg-[var(--danger-tint)] active:scale-[0.97] focus-visible:ring-[3px] focus-visible:ring-[var(--primary-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent disabled:pointer-events-none disabled:opacity-50";
+// 扁平抽屉内分组行：去掉卡片内边距与左侧缩进，令标签、控件与分隔线同 section 标题左对齐。
+const drawerGroupedRowClass = "px-0 [&:not(:last-child)]:after:left-0";
 
 export function AlertRuleDrawer({
   open,
@@ -181,23 +166,36 @@ export function AlertRuleDrawer({
   onDone,
   onDelete,
   onClose,
+  onDirtyChange,
   lockedNodeId,
   initialErrors,
 }: AlertRuleDrawerProps) {
   // 抽屉内的独立编辑副本：「完成」才通过 onDone 写回页面草稿。
   const [form, setForm] = useState<AlertRuleDraft>(() => copyRuleDraft(rule));
+  const [baselineSignature, setBaselineSignature] = useState(() => JSON.stringify(copyRuleDraft(rule)));
   const [errors, setErrors] = useState<Record<string, string>>(() => ({ ...(initialErrors || {}) }));
   const [preview, setPreview] = useState<AlertRulePreviewItem[] | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const previewSectionRef = useRef<HTMLElement | null>(null);
   const busy = previewing;
   const runAction = useAsyncAction();
 
   const initialErrorsKey = JSON.stringify(initialErrors || {});
+  const currentFormSignature = useMemo(() => JSON.stringify(form), [form]);
+  const isDrawerDirty = open && currentFormSignature !== baselineSignature;
+
+  useEffect(() => {
+    onDirtyChange?.(isDrawerDirty);
+  }, [isDrawerDirty, onDirtyChange]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   // 打开（或外部换入新规则）时重建编辑副本，避免外层因 1s 快照重渲染而覆盖未提交的表单输入。
   useEffect(() => {
     if (open) {
-      setForm(copyRuleDraft(rule));
+      const next = copyRuleDraft(rule);
+      setForm(next);
+      setBaselineSignature(JSON.stringify(next));
       setPreview(null);
     }
   }, [open, rule]);
@@ -306,6 +304,9 @@ export function AlertRuleDrawer({
       setBusy: setPreviewing,
       onSuccess: (data) => {
         setPreview(data.results || []);
+        requestAnimationFrame(() => {
+          previewSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
       },
     });
   };
@@ -326,14 +327,15 @@ export function AlertRuleDrawer({
   const nodeOptions = nodes
     .map((node) => {
       const id = resolveNodeId(node);
-      return { value: id, label: resolveNodeName(node) || id };
+      const label = resolveNodeName(node) || id;
+      return { value: id, label: <span data-admin-i18n-skip="">{label}</span> };
     })
     .filter((option) => option.value);
   const groupOptions = flattenGroupTree(groupTree || []).flatMap((entry) => [
-    { value: entry.group, label: entry.group },
+    { value: entry.group, label: <span data-admin-i18n-skip="">{entry.group}</span> },
     ...entry.tags.map((tag) => ({
       value: `${entry.group}:${tag}`,
-      label: `${entry.group} / ${tag}`,
+      label: <span data-admin-i18n-skip="">{`${entry.group} / ${tag}`}</span>,
       indent: true,
     })),
   ]);
@@ -370,7 +372,7 @@ export function AlertRuleDrawer({
               {channel.enabled ? null : (
                 <>
                   <span>{` · `}</span>
-                  <span className="text-[var(--warn-text)]">已停用</span>
+                  <span className="text-kumo-warning">已停用</span>
                 </>
               )}
             </>
@@ -398,6 +400,13 @@ export function AlertRuleDrawer({
       open={open}
       onOpenChange={(next) => {
         if (!next) {
+          if (busy) {
+            return;
+          }
+          if (isDrawerDirty) {
+            toast.warning("规则有未保存修改，请点击「完成」或「取消」。");
+            return;
+          }
           onClose();
         }
       }}
@@ -405,7 +414,7 @@ export function AlertRuleDrawer({
         isOfflineRule ? (
           <span>节点离线</span>
         ) : (
-          <span data-admin-i18n-skip={form.name.trim() ? true : undefined}>
+          <span data-admin-i18n-skip={!isNew && form.name.trim() ? true : undefined}>
             {isNew ? "新增规则" : form.name.trim() || "编辑规则"}
           </span>
         )
@@ -413,28 +422,38 @@ export function AlertRuleDrawer({
       description={
         isOfflineRule ? (
           <span>内置规则：条件由「离线判定时间」决定，不可删除。</span>
+        ) : isNew ? (
+          <span>配置指标阈值、适用范围与通知方式。</span>
         ) : (
-          <span className="data-text">{form.id}</span>
+          <span className="data-text" data-admin-i18n-skip="">{form.id}</span>
         )
       }
       footer={
         <div className="flex flex-wrap items-center gap-2">
-          {onDelete ? (
-            <button
+          {!isNew && onDelete ? (
+            <Button
               type="button"
-              className={adminRuleDangerTextButtonClass}
+              variant="secondary-destructive"
+              icon={TrashIcon}
               disabled={busy}
               onClick={handleDelete}
             >
-              <Trash2 className="h-4 w-4" />
               删除
-            </button>
+            </Button>
           ) : null}
-          <div className="ml-auto flex gap-2">
+          <div className="ml-auto flex flex-wrap justify-end gap-2">
             <Button
               type="button"
-              variant="outline"
-              className={cn(adminOutlineButtonClass, "min-w-[92px] px-4")}
+              variant="secondary"
+              disabled={busy}
+              onClick={onClose}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              loading={previewing}
               disabled={busy}
               onClick={handlePreview}
             >
@@ -442,7 +461,7 @@ export function AlertRuleDrawer({
             </Button>
             <Button
               type="button"
-              className={cn(adminPrimaryButtonClass, "min-w-[84px] px-4")}
+              variant="primary"
               disabled={busy}
               onClick={handleDone}
             >
@@ -454,13 +473,15 @@ export function AlertRuleDrawer({
     >
       <section>
         <h3 className={adminDrawerSectionTitleClass}>基础</h3>
-        <AdminGroupedFieldRow label="名称" htmlFor="alert-rule-name">
+        <AdminGroupedFieldRow label="名称" htmlFor="alert-rule-name" className={drawerGroupedRowClass}>
           <div className="w-full space-y-1.5">
             <Input
               id="alert-rule-name"
               name="alert-rule-name"
+              aria-label="名称"
               autoComplete="off"
-              className={`${adminInputClass} w-full`}
+              variant={ruleErrors.name ? "error" : "default"}
+              className="w-full text-sm max-sm:text-base"
               value={form.name}
               placeholder="例如：CPU 使用率过高"
               disabled={busy || isOfflineRule}
@@ -477,85 +498,84 @@ export function AlertRuleDrawer({
             ) : null}
           </div>
         </AdminGroupedFieldRow>
-        <AdminGroupedFieldRow label="指标" htmlFor="alert-rule-metric">
-          <Select
-            value={form.metric}
-            onValueChange={(next) => {
-              if (!next) {
-                return;
-              }
-              const nextSpec = alertMetricSpec(next);
-              patchForm({
-                metric: next,
-                threshold: nextSpec?.defaultThreshold ?? "0",
-                probeName: nextSpec?.needsProbe ? form.probeName : "",
-              });
-              clearErrorField("threshold");
-              clearErrorField("probe");
-            }}
-          >
-            <SelectTrigger
+        <AdminGroupedFieldRow label="指标" htmlFor="alert-rule-metric" className={drawerGroupedRowClass}>
+          <div className="w-full">
+            <Select
               id="alert-rule-metric"
-              size="sm"
+              aria-label="指标"
+              value={form.metric}
               disabled={busy || isOfflineRule}
-              className={`${adminSelectTriggerClass} w-full`}
+              className="w-full text-sm"
+              renderValue={(value) => alertMetricLabel(value)}
+              onValueChange={(next) => {
+                if (next === null || !next) {
+                  return;
+                }
+                const nextSpec = alertMetricSpec(next);
+                patchForm({
+                  metric: next,
+                  threshold: nextSpec?.defaultThreshold ?? "0",
+                  probeName: nextSpec?.needsProbe ? form.probeName : "",
+                });
+                clearErrorField("threshold");
+                clearErrorField("probe");
+              }}
             >
-              <SelectValue>{alertMetricLabel(form.metric)}</SelectValue>
-            </SelectTrigger>
-            <SelectContent className={adminSelectContentClass}>
               {isOfflineRule ? (
-                <SelectItem value={OFFLINE_ALERT_RULE_ID}>节点离线</SelectItem>
+                <Select.Option value={OFFLINE_ALERT_RULE_ID} className="text-sm">
+                  节点离线
+                </Select.Option>
               ) : (
                 (["resource", "network", "probe", "lifecycle"] as const).map(
                   (groupID) => (
-                    <SelectGroup key={groupID}>
-                      <SelectLabel className="px-2 text-xs text-[var(--label-3)]">
+                    <Select.Group key={groupID}>
+                      <Select.GroupLabel className="text-xs">
                         {ALERT_METRIC_GROUP_LABELS[groupID]}
-                      </SelectLabel>
+                      </Select.GroupLabel>
                       {ALERT_METRIC_SPECS.filter((item) => item.group === groupID).map(
                         (item) => (
-                          <SelectItem key={item.value} value={item.value}>
+                          <Select.Option key={item.value} value={item.value} className="text-sm">
                             {item.label}
-                          </SelectItem>
+                          </Select.Option>
                         ),
                       )}
-                    </SelectGroup>
+                    </Select.Group>
                   ),
                 )
               )}
-            </SelectContent>
-          </Select>
+            </Select>
+          </div>
         </AdminGroupedFieldRow>
         {spec?.needsProbe ? (
-          <AdminGroupedFieldRow label="探测目标" htmlFor="alert-rule-probe">
+          <AdminGroupedFieldRow label="探测目标" htmlFor="alert-rule-probe" className={drawerGroupedRowClass}>
             <div className="w-full space-y-1.5">
               {probeOptions.length === 0 ? (
-                <p className="text-xs leading-relaxed text-[var(--label-3)]">
+                <p className="text-xs leading-relaxed text-kumo-subtle">
                   请先在“探测设置”页配置探测目标。
                 </p>
               ) : (
                 <Select
+                  id="alert-rule-probe"
+                  aria-label="探测目标"
                   value={form.probeName}
+                  disabled={busy}
+                  placeholder="请选择探测目标…"
+                  className="w-full text-sm"
+                  renderValue={(value) => (
+                    <span data-admin-i18n-skip="">{value}</span>
+                  )}
                   onValueChange={(next) => {
-                    patchForm({ probeName: next || "" });
-                    clearErrorField("probe");
+                    if (next !== null) {
+                      patchForm({ probeName: next });
+                      clearErrorField("probe");
+                    }
                   }}
                 >
-                  <SelectTrigger
-                    id="alert-rule-probe"
-                    size="sm"
-                    disabled={busy}
-                    className={`${adminSelectTriggerClass} w-full`}
-                  >
-                    <SelectValue>{form.probeName || "请选择探测目标…"}</SelectValue>
-                  </SelectTrigger>
-                  <SelectContent className={adminSelectContentClass}>
-                    {probeOptions.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
+                  {probeOptions.map((option) => (
+                    <Select.Option key={option.value} value={option.value} className="text-sm">
+                      <span data-admin-i18n-skip="">{option.label}</span>
+                    </Select.Option>
+                  ))}
                 </Select>
               )}
               {ruleErrors.probe ? (
@@ -567,37 +587,37 @@ export function AlertRuleDrawer({
           </AdminGroupedFieldRow>
         ) : null}
         {showThresholdControl ? (
-          <AdminGroupedFieldRow label="条件" htmlFor="alert-rule-threshold">
+          <AdminGroupedFieldRow label="条件" htmlFor="alert-rule-threshold" className={drawerGroupedRowClass}>
             <div className="flex w-full flex-col gap-1.5 sm:items-end">
               <div className="flex w-full items-center justify-end gap-2">
                 {showOpControl ? (
                   <Select
+                    aria-label="比较符"
                     value={form.op}
-                    onValueChange={(next) => patchForm({ op: next || "gt" })}
+                    disabled={busy}
+                    className="w-[76px] text-sm"
+                    renderValue={(value) => (value === "lt" ? "<" : ">")}
+                    onValueChange={(next) => {
+                      if (next !== null) {
+                        patchForm({ op: next || "gt" });
+                      }
+                    }}
                   >
-                    <SelectTrigger
-                      size="sm"
-                      disabled={busy}
-                      aria-label="比较符"
-                      className={`${adminSelectTriggerClass} w-[76px]`}
-                    >
-                      <SelectValue>{form.op === "lt" ? "<" : ">"}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent className={adminSelectContentClass}>
-                      <SelectItem value="gt">&gt;</SelectItem>
-                      <SelectItem value="lt">&lt;</SelectItem>
-                    </SelectContent>
+                    <Select.Option value="gt" className="text-sm">&gt;</Select.Option>
+                    <Select.Option value="lt" className="text-sm">&lt;</Select.Option>
                   </Select>
                 ) : null}
                 <Input
                   id="alert-rule-threshold"
                   name="alert-rule-threshold"
+                  aria-label="条件"
                   type="number"
                   min={0}
                   step="any"
                   inputMode="decimal"
                   autoComplete="off"
-                  className={`${adminInputClass} tabular-nums w-[96px] text-right`}
+                  variant={ruleErrors.threshold ? "error" : "default"}
+                  className="w-[96px] text-right text-sm tabular-nums max-sm:text-base"
                   value={form.threshold}
                   disabled={busy}
                   aria-invalid={Boolean(ruleErrors.threshold)}
@@ -606,7 +626,7 @@ export function AlertRuleDrawer({
                     clearErrorField("threshold");
                   }}
                 />
-                <span className="w-12 text-[13px] font-medium text-[var(--label-2)]">
+                <span className="w-12 text-[13px] font-medium text-kumo-subtle">
                   {spec?.unit}
                 </span>
               </div>
@@ -620,35 +640,32 @@ export function AlertRuleDrawer({
         ) : null}
         {showDurationControl ? (
           <>
-            <AdminGroupedFieldRow label="持续时间" htmlFor="alert-rule-duration">
-              <Select
-                value={String(form.durationSec)}
-                onValueChange={(next) =>
-                  patchForm({ durationSec: Number(next) || 0 })
-                }
-              >
-                <SelectTrigger
+            <AdminGroupedFieldRow label="持续时间" htmlFor="alert-rule-duration" className={drawerGroupedRowClass}>
+              <div className="w-full">
+                <Select
                   id="alert-rule-duration"
-                  size="sm"
+                  aria-label="持续时间"
+                  value={String(form.durationSec)}
                   disabled={busy}
-                  className={`${adminSelectTriggerClass} w-full`}
+                  className="w-full text-sm"
+                  renderValue={(value) => ruleDurationLabel(Number(value) || 0)}
+                  onValueChange={(next) => {
+                    if (next !== null) {
+                      patchForm({ durationSec: Number(next) || 0 });
+                    }
+                  }}
                 >
-                  <SelectValue>
-                    {ruleDurationLabel(form.durationSec)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className={adminSelectContentClass}>
                   {ruleDurationChoices().map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
+                    <Select.Option key={option.value} value={option.value} className="text-sm">
                       {option.label}
-                    </SelectItem>
+                    </Select.Option>
                   ))}
-                </SelectContent>
-              </Select>
+                </Select>
+              </div>
             </AdminGroupedFieldRow>
             {/* 判定口径说明（P2）：「持续时间」不是“连续越限多久”而是窗口统计，
                 告警/恢复用两个不同门槛（滞回），不写清楚会被当成误报或重复通知。 */}
-            <p className="mt-1.5 px-4 text-xs leading-relaxed text-[var(--label-3)]">
+            <p className="mt-1.5 text-xs leading-relaxed text-kumo-subtle">
               {form.durationSec > 0
                 ? `窗口内超过 ${ruleAlertRatioPct(form)}% 的时间越限才告警，越限时间降到 ${ruleRecoverRatioPct(form)}% 以下才恢复，避免偶发波动反复通知。`
                 : "每次采样即判定"}
@@ -656,14 +673,14 @@ export function AlertRuleDrawer({
           </>
         ) : null}
         {form.metric === "expiry" ? (
-          <AdminGroupedFieldRow label="条件">
-            <span className="text-[13px] text-[var(--label-2)]">
+          <AdminGroupedFieldRow label="条件" className={drawerGroupedRowClass}>
+            <span className="text-[13px] text-kumo-subtle">
               {ruleConditionText(form)}
             </span>
           </AdminGroupedFieldRow>
         ) : null}
         {isOfflineRule ? (
-          <p className="text-xs leading-relaxed text-[var(--label-3)]">
+          <p className="text-xs leading-relaxed text-kumo-subtle">
             条件与持续时间由「离线判定时间」决定，仅可停用或调整范围与渠道。
           </p>
         ) : null}
@@ -672,29 +689,24 @@ export function AlertRuleDrawer({
       {lockedNodeId ? null : (
         <section>
           <h3 className={adminDrawerSectionTitleClass}>范围</h3>
-          <AdminGroupedFieldRow label="范围" htmlFor="alert-rule-scope">
+          <AdminGroupedFieldRow label="范围" htmlFor="alert-rule-scope" className={drawerGroupedRowClass}>
             <div className="w-full space-y-1.5">
               <Select
+                id="alert-rule-scope"
+                aria-label="范围"
                 value={form.scopeMode}
+                disabled={busy}
+                className="w-full text-sm"
+                renderValue={(value) => (value === "include" ? "指定范围" : "全部节点")}
                 onValueChange={(next) => {
-                  patchForm({ scopeMode: next === "include" ? "include" : "all" });
-                  clearErrorField("scope");
+                  if (next !== null) {
+                    patchForm({ scopeMode: next === "include" ? "include" : "all" });
+                    clearErrorField("scope");
+                  }
                 }}
               >
-                <SelectTrigger
-                  id="alert-rule-scope"
-                  size="sm"
-                  disabled={busy}
-                  className={`${adminSelectTriggerClass} w-full`}
-                >
-                  <SelectValue>
-                    {form.scopeMode === "include" ? "指定范围" : "全部节点"}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className={adminSelectContentClass}>
-                  <SelectItem value="all">全部节点</SelectItem>
-                  <SelectItem value="include">指定范围</SelectItem>
-                </SelectContent>
+                <Select.Option value="all" className="text-sm">全部节点</Select.Option>
+                <Select.Option value="include" className="text-sm">指定范围</Select.Option>
               </Select>
               {ruleErrors.scope ? (
                 <p className={adminFieldErrorClass} aria-live="polite">
@@ -705,7 +717,7 @@ export function AlertRuleDrawer({
           </AdminGroupedFieldRow>
           {form.scopeMode === "include" ? (
             <>
-              <AdminGroupedFieldRow label="指定节点" htmlFor="alert-rule-scope-nodes">
+              <AdminGroupedFieldRow label="指定节点" htmlFor="alert-rule-scope-nodes" className={drawerGroupedRowClass}>
                 <RuleMultiSelect
                   id="alert-rule-scope-nodes"
                   summary={`已选 ${form.scopeNodes.length} 个节点`}
@@ -721,7 +733,7 @@ export function AlertRuleDrawer({
                   }}
                 />
               </AdminGroupedFieldRow>
-              <AdminGroupedFieldRow label="指定分组" htmlFor="alert-rule-scope-groups">
+              <AdminGroupedFieldRow label="指定分组" htmlFor="alert-rule-scope-groups" className={drawerGroupedRowClass}>
                 <RuleMultiSelect
                   id="alert-rule-scope-groups"
                   summary={`已选 ${form.scopeGroups.length} 项`}
@@ -739,7 +751,7 @@ export function AlertRuleDrawer({
               </AdminGroupedFieldRow>
             </>
           ) : null}
-          <AdminGroupedFieldRow label="排除节点" htmlFor="alert-rule-scope-exclude">
+          <AdminGroupedFieldRow label="排除节点" htmlFor="alert-rule-scope-exclude" className={drawerGroupedRowClass}>
             <RuleMultiSelect
               id="alert-rule-scope-exclude"
               summary={`已选 ${form.scopeExclude.length} 个节点`}
@@ -763,6 +775,7 @@ export function AlertRuleDrawer({
           label="渠道"
           htmlFor="alert-rule-channels"
           hint="留空 = 全部已启用渠道。"
+          className={drawerGroupedRowClass}
         >
           <RuleMultiSelect
             id="alert-rule-channels"
@@ -784,7 +797,7 @@ export function AlertRuleDrawer({
             </p>
           ) : null}
           {selectedDisabledChannels.length > 0 ? (
-            <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--label-3)]" role="status">
+            <p className="mt-1.5 text-[12px] leading-relaxed text-kumo-subtle" role="status">
               已停用的渠道不会收到通知。
             </p>
           ) : null}
@@ -793,9 +806,12 @@ export function AlertRuleDrawer({
           label="恢复时通知"
           htmlFor="alert-rule-notify-recover"
           hint="指标恢复正常时发送恢复通知。"
+          className={drawerGroupedRowClass}
         >
           <Switch
             id="alert-rule-notify-recover"
+            aria-label="恢复时通知"
+            size="base"
             checked={form.notifyRecover}
             disabled={busy || isOfflineRule}
             onCheckedChange={(checked) =>
@@ -803,71 +819,85 @@ export function AlertRuleDrawer({
             }
           />
         </AdminGroupedSwitchRow>
-        <AdminGroupedFieldRow label="重复提醒" htmlFor="alert-rule-repeat">
-          <Select
-            value={form.repeat}
-            onValueChange={(next) =>
-              patchForm({ repeat: next === "backoff" ? "backoff" : "once" })
-            }
-          >
-            <SelectTrigger
+        <AdminGroupedFieldRow label="重复提醒" htmlFor="alert-rule-repeat" className={drawerGroupedRowClass}>
+          <div className="w-full">
+            <Select
               id="alert-rule-repeat"
-              size="sm"
+              aria-label="重复提醒"
+              value={form.repeat}
               disabled={busy || isOfflineRule}
-              className={`${adminSelectTriggerClass} w-full`}
+              className="w-full text-sm"
+              renderValue={(value) => (value === "backoff" ? "递增间隔重复" : "仅一次")}
+              onValueChange={(next) => {
+                if (next !== null) {
+                  patchForm({ repeat: next === "backoff" ? "backoff" : "once" });
+                }
+              }}
             >
-              <SelectValue>
-                {form.repeat === "backoff" ? "递增间隔重复" : "仅一次"}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent className={adminSelectContentClass}>
-              <SelectItem value="once">仅一次</SelectItem>
-              <SelectItem value="backoff">递增间隔重复</SelectItem>
-            </SelectContent>
-          </Select>
+              <Select.Option value="once" className="text-sm">仅一次</Select.Option>
+              <Select.Option value="backoff" className="text-sm">递增间隔重复</Select.Option>
+            </Select>
+          </div>
         </AdminGroupedFieldRow>
       </section>
 
       {preview !== null ? (
-        // 「模拟评估」结果：内联表格（节点 | 当前值 | 状态）。
-        <section>
-          <h3 className={adminDrawerSectionTitleClass}>模拟评估</h3>
+        // 「模拟评估」结果：内联表格（节点 | 当前值 | 状态），自动滚入视野并汇总告警数。
+        <section ref={previewSectionRef}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={adminDrawerSectionTitleClass}>模拟评估</h3>
+            {preview.length > 0 ? (
+              <span className="flex items-center gap-2 text-xs tabular-nums">
+                <span className="font-medium text-kumo-danger">
+                  {`告警 ${preview.filter((item) => item.state === "fail").length}`}
+                </span>
+                <span aria-hidden="true" className="text-kumo-subtle">·</span>
+                <span className="font-medium text-kumo-success">
+                  {`正常 ${preview.filter((item) => item.state === "pass").length}`}
+                </span>
+              </span>
+            ) : null}
+          </div>
           {preview.length === 0 ? (
-            <p className="text-[13px] text-[var(--label-3)]">没有适用节点。</p>
+            <Banner variant="secondary" size="sm">
+              没有适用节点。
+            </Banner>
           ) : (
-            <table className="w-full text-[13px]">
-              <thead>
-                <tr className="text-left text-[var(--label-3)] [font:var(--t-caption)]">
-                  <th className="pb-2 pr-3 font-medium">节点</th>
-                  <th className="pb-2 pr-3 font-medium">当前值</th>
-                  <th className="pb-2 font-medium">状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.map((item) => (
-                  <tr key={item.node_id} className="border-t border-[var(--hairline)]">
-                    <td
-                      className="py-2 pr-3 text-[var(--label-1)]"
-                      data-admin-i18n-skip={true}
-                    >
-                      {item.name || item.node_id}
-                    </td>
-                    <td className="py-2 pr-3 data-text text-[var(--label-2)]">
-                      {formatRulePreviewValue(form.metric, item.value)}
-                    </td>
-                    <td className="py-2">
-                      {item.state === "fail" ? (
-                        <span className={adminStatusBadgeClass("danger")}>告警</span>
-                      ) : item.state === "pass" ? (
-                        <span className={adminStatusBadgeClass("ok")}>正常</span>
-                      ) : (
-                        <span className="text-[var(--label-3)]">未知</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <LayerCard className="overflow-hidden p-0">
+              <Table className="w-full text-[13px]">
+                <Table.Header>
+                  <Table.Row className="even:bg-transparent">
+                    <Table.Head className="px-3 py-2 text-xs font-medium text-kumo-subtle">节点</Table.Head>
+                    <Table.Head className="px-3 py-2 text-xs font-medium text-kumo-subtle">当前值</Table.Head>
+                    <Table.Head className="px-3 py-2 text-xs font-medium text-kumo-subtle">状态</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {preview.map((item) => (
+                    <Table.Row key={item.node_id} className="border-t border-kumo-hairline">
+                      <Table.Cell
+                        className="px-3 py-2 text-kumo-default"
+                        data-admin-i18n-skip={true}
+                      >
+                        {item.name || item.node_id}
+                      </Table.Cell>
+                      <Table.Cell className="data-text px-3 py-2 text-kumo-subtle">
+                        {formatRulePreviewValue(form.metric, item.value)}
+                      </Table.Cell>
+                      <Table.Cell className="px-3 py-2">
+                        {item.state === "fail" ? (
+                          <span className={adminStatusBadgeClass("danger")}>告警</span>
+                        ) : item.state === "pass" ? (
+                          <span className={adminStatusBadgeClass("ok")}>正常</span>
+                        ) : (
+                          <span className="text-kumo-subtle">未知</span>
+                        )}
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            </LayerCard>
           )}
         </section>
       ) : null}

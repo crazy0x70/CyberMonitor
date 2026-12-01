@@ -165,7 +165,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token error"})
 			return
 		}
-		log.Printf("管理员登录: %s (%s)", req.Username, r.RemoteAddr)
+		log.Printf("管理员登录: %s (%s)", req.Username, clientIP)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"expires_at": exp,
 		})
@@ -277,6 +277,9 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		case publicHistorySem <- struct{}{}:
 		case <-queryCtx.Done():
 			cancelQuery()
+			if r.Context().Err() == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history query busy, please retry"})
+			}
 			return
 		}
 		tests, err := store.QueryPublicNodeHistory(queryCtx, nodeID, from, to)
@@ -722,10 +725,9 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-		agentToken, err := agentAPI.register(nodeID, r.Header.Get("X-AGENT-TOKEN"))
-		if err != nil {
-			writeJSON(w, err.statusCode, map[string]string{"error": err.message})
+		nodeID, agentToken, apiErr := agentAPI.registerNormalized(r.URL.Query().Get("node_id"), r.Header.Get("X-AGENT-TOKEN"))
+		if apiErr != nil {
+			writeJSON(w, apiErr.statusCode, map[string]string{"error": apiErr.message})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{
@@ -832,20 +834,12 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				_ = conn.Close()
 				return
 			}
-			client, err := hub.Add(conn, variant, adminTokenSalt, adminExpiresAt, payload)
+			client, err := hub.AddWithOnClose(conn, variant, adminTokenSalt, adminExpiresAt, payload, releaseQuota)
 			if err != nil {
 				log.Printf("WebSocket 初始入队失败: %v", err)
 				releaseQuota()
 				_ = conn.Close()
 				return
-			}
-			if isPublic {
-				// 额度在连接结束时释放（client.done 由 hubClient.close() 关闭），
-				// 释放函数幂等，保证每条连接只释放一次。
-				go func() {
-					<-client.done
-					releaseQuota()
-				}()
 			}
 
 			go heartbeatLoop(client, hub)
@@ -883,7 +877,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				http.NotFound(w, r)
 				return
 			}
-			http.Redirect(w, r, "/", http.StatusFound)
+			http.Redirect(w, r, forwardedPrefixedPath(r, "/", trustedProxyHeaders), http.StatusFound)
 		})
 	}
 

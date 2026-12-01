@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	ioctlStorageGetDeviceNumber = 0x002D1080
-	ioctlDiskPerformance        = 0x00070020
-	winFileDeviceDisk           = 7
+	ioctlStorageGetDeviceNumber     = 0x002D1080
+	ioctlVolumeGetVolumeDiskExtents = 0x00560000
+	ioctlDiskPerformance            = 0x00070020
+	winFileDeviceDisk               = 7
 
 	ntDirectoryQuery       = 0x0001
 	ntDirectoryTraverse    = 0x0002
@@ -86,6 +87,7 @@ type windowsDriveProbeResult struct {
 	free               uint64
 	hasPhysicalDiskNum bool
 	physicalDiskNum    uint32
+	physicalDiskNums   []uint32
 	ok                 bool
 }
 
@@ -188,6 +190,77 @@ func queryWindowsStorageDeviceNumber(volumeDevicePath string) (uint32, bool) {
 		return 0, false
 	}
 	return sdn.DeviceNumber, true
+}
+
+func queryWindowsVolumeDiskExtents(volumeDevicePath string) ([]uint32, bool) {
+	pathPtr, err := windows.UTF16PtrFromString(volumeDevicePath)
+	if err != nil {
+		return nil, false
+	}
+	handle, err := windows.CreateFile(
+		pathPtr,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		0,
+		0,
+	)
+	if err != nil {
+		return nil, false
+	}
+	defer windows.CloseHandle(handle)
+
+	const (
+		initialExtents = 16
+		maxExtents     = 256
+		headerSize     = 8
+		extentSize     = 24
+	)
+	buf := make([]byte, headerSize+initialExtents*extentSize)
+	for attempt := 0; attempt < 2; attempt++ {
+		var bytesReturned uint32
+		ioErr := windows.DeviceIoControl(
+			handle,
+			ioctlVolumeGetVolumeDiskExtents,
+			nil,
+			0,
+			&buf[0],
+			uint32(len(buf)),
+			&bytesReturned,
+			nil,
+		)
+		if ioErr == nil {
+			nums, _, ok := parseWindowsVolumeDiskExtents(buf, bytesReturned)
+			return nums, ok
+		}
+		if attempt == 0 && (errors.Is(ioErr, windows.ERROR_MORE_DATA) || errors.Is(ioErr, windows.ERROR_INSUFFICIENT_BUFFER)) {
+			_, neededCount, _ := parseWindowsVolumeDiskExtents(buf, bytesReturned)
+			if neededCount > initialExtents && neededCount <= maxExtents {
+				buf = make([]byte, headerSize+int(neededCount)*extentSize)
+				continue
+			}
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func queryWindowsVolumeDiskNumbers(volumeDevicePath, dosDev string) []uint32 {
+	allowSingleDisk := strings.TrimSpace(dosDev) == "" || isWindowsPhysicalHarddiskDosDevice(dosDev)
+	if extents, ok := queryWindowsVolumeDiskExtents(volumeDevicePath); ok {
+		// 跨越 2 块及以上物理盘的跨区卷/带区卷/镜像卷/RAID-5 无论 DosDevice 形式如何一律识别为物理多盘卷；
+		// 单盘结果仅对 \Device\Harddisk* 或空 DosDevice 生效，防止 Dokan 等虚拟盘驱动伪造的单盘 extent 冲突。
+		if len(extents) >= 2 || (len(extents) == 1 && allowSingleDisk) {
+			return extents
+		}
+	}
+	if allowSingleDisk {
+		if diskNum, ok := queryWindowsStorageDeviceNumber(volumeDevicePath); ok {
+			return []uint32{diskNum}
+		}
+	}
+	return nil
 }
 
 func queryWindowsNetConnection(localName string) string {
@@ -800,15 +873,14 @@ func discoverWindowsUserSessionDriveTargets(
 
 			ntPrefix := `\\?\GLOBALROOT\Sessions\0\DosDevices\` + luid + `\` + driveName
 			targets = append(targets, windowsDriveScanTarget{
-				key:                "session:" + luid + ":" + driveName,
-				name:               driveName,
-				statRoot:           ntPrefix + `\`,
-				ioctlPath:          ntPrefix,
-				localName:          "",
-				dosDev:             dosDev,
-				driveType:          -1,
-				isGlobalRoot:       true,
-				allowPhysDiskIOCTL: strings.TrimSpace(dosDev) == "" || isWindowsPhysicalHarddiskDosDevice(dosDev),
+				key:          "session:" + luid + ":" + driveName,
+				name:         driveName,
+				statRoot:     ntPrefix + `\`,
+				ioctlPath:    ntPrefix,
+				localName:    "",
+				dosDev:       dosDev,
+				driveType:    -1,
+				isGlobalRoot: true,
 			})
 		}
 		ntCloseHandle(luidDir)
@@ -816,7 +888,7 @@ func discoverWindowsUserSessionDriveTargets(
 	return targets
 }
 
-func probeWindowsDriveStatsDirect(statRoot, ioctlPath, localName, dosDev string, presetDriveType int, isGlobalRoot, allowPhysDiskIOCTL bool) windowsDriveProbeResult {
+func probeWindowsDriveStatsDirect(statRoot, ioctlPath, localName, dosDev string, presetDriveType int, isGlobalRoot bool) windowsDriveProbeResult {
 	rootPtr, err := windows.UTF16PtrFromString(statRoot)
 	if err != nil {
 		return windowsDriveProbeResult{}
@@ -893,16 +965,17 @@ func probeWindowsDriveStatsDirect(statRoot, ioctlPath, localName, dosDev string,
 	if res.providerName == "" {
 		res.providerName = extractWindowsUNCFromDosDevice(dosDev)
 	}
-	if allowPhysDiskIOCTL && (dt == windows.DRIVE_FIXED || dt == windows.DRIVE_REMOVABLE) && ioctlPath != "" {
-		if diskNum, ok := queryWindowsStorageDeviceNumber(ioctlPath); ok {
+	if (dt == windows.DRIVE_FIXED || dt == windows.DRIVE_REMOVABLE) && ioctlPath != "" {
+		if nums := queryWindowsVolumeDiskNumbers(ioctlPath, dosDev); len(nums) > 0 {
 			res.hasPhysicalDiskNum = true
-			res.physicalDiskNum = diskNum
+			res.physicalDiskNum = nums[0]
+			res.physicalDiskNums = nums
 		}
 	}
 	return res
 }
 
-func probeWindowsDriveStatsWithTimeout(ctx context.Context, key, statRoot, ioctlPath, localName, dosDev string, presetDriveType int, isGlobalRoot, allowPhysDiskIOCTL bool, timeout time.Duration) (windowsDriveProbeResult, bool) {
+func probeWindowsDriveStatsWithTimeout(ctx context.Context, key, statRoot, ioctlPath, localName, dosDev string, presetDriveType int, isGlobalRoot bool, timeout time.Duration) (windowsDriveProbeResult, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -932,7 +1005,7 @@ func probeWindowsDriveStatsWithTimeout(ctx context.Context, key, statRoot, ioctl
 				inFlightWinDriveMu.Unlock()
 				close(entry.done)
 			}()
-			entry.result = probeWindowsDriveStatsDirect(statRoot, ioctlPath, localName, dosDev, presetDriveType, isGlobalRoot, allowPhysDiskIOCTL)
+			entry.result = probeWindowsDriveStatsDirect(statRoot, ioctlPath, localName, dosDev, presetDriveType, isGlobalRoot)
 		}()
 	}
 
@@ -952,15 +1025,14 @@ func probeWindowsDriveStatsWithTimeout(ctx context.Context, key, statRoot, ioctl
 }
 
 type windowsDriveScanTarget struct {
-	key                string
-	name               string
-	statRoot           string
-	ioctlPath          string
-	localName          string
-	dosDev             string
-	driveType          int
-	isGlobalRoot       bool
-	allowPhysDiskIOCTL bool
+	key          string
+	name         string
+	statRoot     string
+	ioctlPath    string
+	localName    string
+	dosDev       string
+	driveType    int
+	isGlobalRoot bool
 }
 
 func scanWindowsLogicalDrives(ctx context.Context) []windowsLogicalDriveInfo {
@@ -997,15 +1069,14 @@ func scanWindowsLogicalDrives(ctx context.Context) []windowsLogicalDriveInfo {
 			continue
 		}
 		targets = append(targets, windowsDriveScanTarget{
-			key:                driveName,
-			name:               driveName,
-			statRoot:           driveName + `\`,
-			ioctlPath:          `\\.\` + driveName,
-			localName:          driveName,
-			dosDev:             dosDev,
-			driveType:          -1,
-			isGlobalRoot:       false,
-			allowPhysDiskIOCTL: strings.TrimSpace(dosDev) == "" || isWindowsPhysicalHarddiskDosDevice(dosDev),
+			key:          driveName,
+			name:         driveName,
+			statRoot:     driveName + `\`,
+			ioctlPath:    `\\.\` + driveName,
+			localName:    driveName,
+			dosDev:       dosDev,
+			driveType:    -1,
+			isGlobalRoot: false,
 		})
 	}
 
@@ -1065,15 +1136,14 @@ func scanWindowsLogicalDrives(ctx context.Context) []windowsLogicalDriveInfo {
 								seenDosDevices[dosNorm] = struct{}{}
 							}
 							targets = append(targets, windowsDriveScanTarget{
-								key:                key,
-								name:               cleaned,
-								statRoot:           cleaned + `\`,
-								ioctlPath:          ioctlPath,
-								localName:          "",
-								dosDev:             dosDev,
-								driveType:          windows.DRIVE_FIXED,
-								isGlobalRoot:       false,
-								allowPhysDiskIOCTL: strings.TrimSpace(dosDev) == "" || isWindowsPhysicalHarddiskDosDevice(dosDev),
+								key:          key,
+								name:         cleaned,
+								statRoot:     cleaned + `\`,
+								ioctlPath:    ioctlPath,
+								localName:    "",
+								dosDev:       dosDev,
+								driveType:    windows.DRIVE_FIXED,
+								isGlobalRoot: false,
 							})
 							break
 						}
@@ -1125,7 +1195,6 @@ func scanWindowsLogicalDrives(ctx context.Context) []windowsLogicalDriveInfo {
 				t.dosDev,
 				t.driveType,
 				t.isGlobalRoot,
-				t.allowPhysDiskIOCTL,
 				remoteMountStatTimeout,
 			)
 			if !ok {
@@ -1142,6 +1211,7 @@ func scanWindowsLogicalDrives(ctx context.Context) []windowsLogicalDriveInfo {
 				Free:               res.free,
 				HasPhysicalDiskNum: res.hasPhysicalDiskNum,
 				PhysicalDiskNum:    res.physicalDiskNum,
+				PhysicalDiskNums:   res.physicalDiskNums,
 			}
 			valid[idx] = true
 		}(i, target)

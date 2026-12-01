@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +24,12 @@ const (
 	telegramAIWindow        = time.Minute
 	telegramAILimit         = 3
 )
+
+var telegramConfigWatchInterval = 250 * time.Millisecond
+
+var defaultTelegramBotClient = sync.OnceValue(func() *http.Client {
+	return telegramBotHTTPClient(12*time.Second, false)
+})
 
 const telegramBackoffCap = time.Minute
 
@@ -83,6 +90,7 @@ type telegramMessage struct {
 
 type telegramUser struct {
 	ID       int64  `json:"id"`
+	IsBot    bool   `json:"is_bot,omitempty"`
 	Username string `json:"username,omitempty"`
 }
 
@@ -99,6 +107,7 @@ func telegramBotHTTPClient(timeout time.Duration, allowPrivate bool) *http.Clien
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           dialContext,
 			TLSHandshakeTimeout:   5 * time.Second,
 			ExpectContinueTimeout: time.Second,
@@ -118,12 +127,34 @@ func normalizeTelegramBotAPIEndpoint(raw string) string {
 	return endpoint
 }
 
+func telegramBotTargetKey(cfg telegramBotConfig) (targetKey, apiEndpoint string, userIDs []int64, active bool) {
+	token := strings.TrimSpace(cfg.Token)
+	userIDs = normalizeTelegramUserIDs(cfg.UserIDs)
+	if token == "" || len(userIDs) == 0 {
+		return "", "", nil, false
+	}
+	apiEndpoint = normalizeTelegramBotAPIEndpoint(cfg.APIEndpoint)
+	return fmt.Sprintf("%s|%s|%t", apiEndpoint, token, cfg.AllowPrivate), apiEndpoint, userIDs, true
+}
+
+func telegramAllowedUserSet(userIDs []int64) map[int64]struct{} {
+	allowed := make(map[int64]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		if id > 0 {
+			allowed[id] = struct{}{}
+		}
+	}
+	return allowed
+}
+
 func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		restrictedClient := telegramBotHTTPClient(15*time.Second, false)
 		allowPrivateClient := telegramBotHTTPClient(15*time.Second, true)
+		defer restrictedClient.CloseIdleConnections()
+		defer allowPrivateClient.CloseIdleConnections()
 		var offset int64
 		var lastTarget string
 		menuSetupPending := false
@@ -135,15 +166,21 @@ func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 			}
 
 			botCfg := store.TelegramBotConfig()
-			token := botCfg.Token
-			userIDs := normalizeTelegramUserIDs(botCfg.UserIDs)
-			if token == "" || len(userIDs) == 0 {
-				if !waitTelegramPoll(ctx, 2*time.Second) {
+			targetKey, apiEndpoint, _, active := telegramBotTargetKey(botCfg)
+			if !active {
+				if lastTarget != "" {
+					lastTarget = ""
+					offset = 0
+					menuSetupPending = false
+					restrictedClient.CloseIdleConnections()
+					allowPrivateClient.CloseIdleConnections()
+				}
+				if !waitTelegramPollOrConfigChange(ctx, store, "", false, telegramPollIdleDelay) {
 					return
 				}
 				continue
 			}
-			apiEndpoint := normalizeTelegramBotAPIEndpoint(botCfg.APIEndpoint)
+			token := strings.TrimSpace(botCfg.Token)
 			client := restrictedClient
 			if botCfg.AllowPrivate {
 				client = allowPrivateClient
@@ -151,13 +188,12 @@ func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 			if apiEndpoint != defaultTelegramAPIEndpoint {
 				if err := validateNotifyBaseURL(apiEndpoint, botCfg.AllowPrivate); err != nil {
 					log.Printf("Telegram API 地址无效，跳过轮询: %v", err)
-					if !waitTelegramPoll(ctx, 30*time.Second) {
+					if !waitTelegramPollOrConfigChange(ctx, store, targetKey, true, 30*time.Second) {
 						return
 					}
 					continue
 				}
 			}
-			targetKey := fmt.Sprintf("%s|%s|%t", apiEndpoint, token, botCfg.AllowPrivate)
 			if targetKey != lastTarget {
 				offset = 0
 				lastTarget = targetKey
@@ -171,31 +207,66 @@ func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 				}
 			}
 
-			updates, err := fetchTelegramUpdatesWithEndpoint(ctx, client, apiEndpoint, token, offset)
+			// 轮询期间监听配置变化：一旦 Bot 被停用、切换 Token 或切换端点，立即取消在途长轮询。
+			pollCtx, pollCancel := context.WithCancel(ctx)
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				watchInterval := telegramConfigWatchInterval
+				if watchInterval <= 0 {
+					watchInterval = 250 * time.Millisecond
+				}
+				ticker := time.NewTicker(watchInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-pollCtx.Done():
+						return
+					case <-ticker.C:
+						nextKey, _, _, nextActive := telegramBotTargetKey(store.TelegramBotConfig())
+						if !nextActive || nextKey != targetKey {
+							pollCancel()
+							return
+						}
+					}
+				}
+			}()
+			updates, err := fetchTelegramUpdatesWithEndpoint(pollCtx, client, apiEndpoint, token, offset)
+			configChanged := pollCtx.Err() != nil && ctx.Err() == nil
+			pollCancel()
+			<-watchDone
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
+				if configChanged {
+					continue
+				}
 				log.Printf("Telegram 轮询失败: %v", err)
-				if !waitTelegramPoll(ctx, telegramBackoffDelay(err)) {
+				if !waitTelegramPollOrConfigChange(ctx, store, targetKey, true, telegramBackoffDelay(err)) {
 					return
 				}
 				continue
-			}
-			allowed := make(map[int64]struct{}, len(userIDs))
-			for _, id := range userIDs {
-				allowed[id] = struct{}{}
 			}
 			for _, update := range updates {
 				if update.UpdateID >= offset {
 					offset = update.UpdateID + 1
 				}
+				// 每条消息执行前复核最新配置，防止 10s 长轮询返回期间 Bot 停用、轮换 Token 或移除用户。
+				freshKey, _, freshUserIDs, freshActive := telegramBotTargetKey(store.TelegramBotConfig())
+				if !freshActive || freshKey != targetKey {
+					break
+				}
 				if update.Message == nil || update.Message.From == nil || update.Message.Chat == nil {
 					continue
 				}
-				if update.Message.Chat.Type != "" && update.Message.Chat.Type != "private" {
+				if update.Message.From.IsBot {
 					continue
 				}
+				if update.Message.Chat.Type != "private" {
+					continue
+				}
+				allowed := telegramAllowedUserSet(freshUserIDs)
 				if !isAllowedTelegramUser(allowed, update.Message.From.ID, update.Message.Chat.ID) {
 					continue
 				}
@@ -206,6 +277,11 @@ func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 				reply := handleTelegramCommand(ctx, command, store, update.Message.From.ID, update.Message.Chat.ID)
 				if reply == "" {
 					continue
+				}
+				// 回复前再次复核，避免长耗时 /ai 结束后向已停用/已吊销权限的会话回发。
+				replyKey, _, replyUserIDs, replyActive := telegramBotTargetKey(store.TelegramBotConfig())
+				if !replyActive || replyKey != targetKey || !isAllowedTelegramUser(telegramAllowedUserSet(replyUserIDs), update.Message.From.ID, update.Message.Chat.ID) {
+					break
 				}
 				if err := sendTelegramMessageWithEndpoint(ctx, client, apiEndpoint, token, update.Message.Chat.ID, reply); err != nil {
 					log.Printf("Telegram 回复失败: %v", err)
@@ -230,13 +306,43 @@ func waitTelegramPoll(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
+func waitTelegramPollOrConfigChange(ctx context.Context, store *Store, currentKey string, currentActive bool, delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
+	watchInterval := telegramConfigWatchInterval
+	if watchInterval <= 0 {
+		watchInterval = 250 * time.Millisecond
+	}
+	if store == nil || watchInterval >= delay {
+		return waitTelegramPoll(ctx, delay)
+	}
+	deadline := time.NewTimer(delay)
+	defer deadline.Stop()
+	ticker := time.NewTicker(watchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return true
+		case <-ticker.C:
+			nextKey, _, _, nextActive := telegramBotTargetKey(store.TelegramBotConfig())
+			if nextActive != currentActive || nextKey != currentKey {
+				return true
+			}
+		}
+	}
+}
+
 func fetchTelegramUpdates(ctx context.Context, client *http.Client, token string, offset int64) ([]telegramUpdate, error) {
 	return fetchTelegramUpdatesWithEndpoint(ctx, client, defaultTelegramAPIEndpoint, token, offset)
 }
 
 func fetchTelegramUpdatesWithEndpoint(ctx context.Context, client *http.Client, apiEndpoint, token string, offset int64) ([]telegramUpdate, error) {
 	if client == nil {
-		client = noRedirectHTTPClient(12 * time.Second)
+		client = defaultTelegramBotClient()
 	}
 	if err := validateTelegramToken(token); err != nil {
 		return nil, err
@@ -258,11 +364,17 @@ func fetchTelegramUpdatesWithEndpoint(ctx context.Context, client *http.Client, 
 		return nil, fmt.Errorf("请求更新失败: %s", telegramRequestErrorMessage(err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &telegramAPIError{
+			statusCode: resp.StatusCode,
+			err:        fmt.Errorf("更新返回重定向(%d)，已拒绝跟随重定向", resp.StatusCode),
+		}
+	}
 	if resp.StatusCode >= 300 {
 		body, _ := readResponseBodyLimited(resp.Body)
 		apiErr := &telegramAPIError{
 			statusCode: resp.StatusCode,
-			err:        fmt.Errorf("更新响应错误: %d %s", resp.StatusCode, strings.TrimSpace(string(body))),
+			err:        fmt.Errorf("更新响应错误: %d %s", resp.StatusCode, sampleNotifyBody(body)),
 		}
 		if seconds, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); parseErr == nil && seconds > 0 {
 			apiErr.retryAfter = time.Duration(seconds) * time.Second
@@ -336,18 +448,24 @@ func telegramBotAPICallWithEndpoint(ctx context.Context, client *http.Client, ap
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if client == nil {
-		client = noRedirectHTTPClient(8 * time.Second)
+		client = defaultTelegramBotClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return telegramSendResponse{}, fmt.Errorf("telegram %s发送失败: %s", label, telegramRequestErrorMessage(err))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return telegramSendResponse{}, &telegramAPIError{
+			statusCode: resp.StatusCode,
+			err:        fmt.Errorf("telegram %s返回重定向(%d)，已拒绝跟随重定向", label, resp.StatusCode),
+		}
+	}
 	if resp.StatusCode >= 300 {
 		body, _ := readResponseBodyLimited(resp.Body)
 		return telegramSendResponse{}, &telegramAPIError{
 			statusCode: resp.StatusCode,
-			err:        fmt.Errorf("telegram %s响应错误: %d %s", label, resp.StatusCode, strings.TrimSpace(string(body))),
+			err:        fmt.Errorf("telegram %s响应错误: %d %s", label, resp.StatusCode, sampleNotifyBody(body)),
 		}
 	}
 	var result telegramSendResponse
@@ -496,27 +614,25 @@ func parseAIAlertToggle(query string, store *Store) (bool, string, bool) {
 	}
 	enableKeywords := []string{"开启告警", "打开告警", "启用告警", "恢复告警", "开告警"}
 	disableKeywords := []string{"关闭告警", "禁用告警", "停用告警", "关掉告警", "关告警", "关停告警"}
-	enabled := false
-	recognized := false
+	enableMatched := false
 	for _, word := range enableKeywords {
 		if strings.Contains(query, word) {
-			enabled = true
-			recognized = true
+			enableMatched = true
 			break
 		}
 	}
-	if !recognized {
-		for _, word := range disableKeywords {
-			if strings.Contains(query, word) {
-				enabled = false
-				recognized = true
-				break
-			}
+	disableMatched := false
+	for _, word := range disableKeywords {
+		if strings.Contains(query, word) {
+			disableMatched = true
+			break
 		}
 	}
-	if !recognized {
+	if enableMatched == disableMatched {
+		// 未命中关键词，或同时出现开启与关闭关键词（存在歧义），交由 AI 正常问答而非误切换告警。
 		return false, "", false
 	}
+	enabled := enableMatched
 	nodes := store.AdminSnapshot()
 	matched := 0
 	serverID := ""
@@ -617,6 +733,9 @@ func buildTelegramServerList(store *Store) string {
 	sort.Slice(offline, func(i, j int) bool {
 		return resolveNodeDisplayName(offline[i]) < resolveNodeDisplayName(offline[j])
 	})
+	sort.Slice(waiting, func(i, j int) bool {
+		return resolveNodeDisplayName(waiting[i]) < resolveNodeDisplayName(waiting[j])
+	})
 	lines := []string{"服务器列表：", "在线服务器："}
 	if len(online) == 0 {
 		lines = append(lines, "• 无")
@@ -695,7 +814,7 @@ func buildTelegramServerStatus(store *Store, serverID string) string {
 			fmt.Sprintf("首次上线: %s", firstSeen),
 			fmt.Sprintf("主机名: %s", hostName),
 		}
-		if node.Status == "offline" {
+		if node.Status == "offline" && node.LastSeen > 0 {
 			offlineFor := formatAlertDuration(int64(time.Since(time.Unix(node.LastSeen, 0)).Seconds()))
 			detail = append(detail, fmt.Sprintf("离线时长: %s", offlineFor))
 		}
@@ -724,10 +843,10 @@ func setTelegramCommandsWithEndpoint(ctx context.Context, client *http.Client, a
 }
 
 func isAllowedTelegramUser(allowed map[int64]struct{}, fromID, chatID int64) bool {
-	if _, ok := allowed[fromID]; !ok {
+	if fromID <= 0 || chatID <= 0 || fromID != chatID {
 		return false
 	}
-	if _, ok := allowed[chatID]; !ok {
+	if _, ok := allowed[fromID]; !ok {
 		return false
 	}
 	return true
@@ -788,7 +907,9 @@ func validateTelegramToken(token string) error {
 	if value == "" {
 		return errors.New("telegram token 不能为空")
 	}
-	if strings.ContainsAny(value, " \t\r\n/") {
+	if strings.ContainsAny(value, " \t\r\n/?#@\\") || strings.ContainsFunc(value, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}) {
 		return errors.New("telegram token 格式不正确")
 	}
 	if len(value) < 10 || len(value) > 128 {

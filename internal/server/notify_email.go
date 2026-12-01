@@ -64,9 +64,14 @@ func validateNotifyEmailAddress(raw string) (string, error) {
 }
 
 func newEmailNotifier(ch NotifyChannel) (Notifier, error) {
-	host := strings.TrimSpace(ch.Config["host"])
-	if host == "" {
+	allowPrivate := notifyChannelAllowsPrivate(ch)
+	rawHost := strings.TrimSpace(ch.Config["host"])
+	if rawHost == "" {
 		return nil, errors.New("邮件服务器 host 未配置")
+	}
+	host, err := validateNotifyHost(rawHost, allowPrivate)
+	if err != nil {
+		return nil, fmt.Errorf("邮件服务器 host 无效: %w", err)
 	}
 	port := defaultEmailPort
 	if raw := strings.TrimSpace(ch.Config["port"]); raw != "" {
@@ -110,7 +115,7 @@ func newEmailNotifier(ch NotifyChannel) (Notifier, error) {
 		from:         from,
 		fromName:     strings.TrimSpace(ch.Config["from_name"]),
 		to:           recipients,
-		allowPrivate: notifyChannelAllowsPrivate(ch),
+		allowPrivate: allowPrivate,
 	}, nil
 }
 
@@ -138,8 +143,13 @@ func (n *emailNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(notifySendTimeout))
 	}
+	// 上下文提前取消时立刻把连接截止时间置为当前，打断阻塞中的 SMTP 读写。
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 	if n.security == emailSecurityTLS {
-		tlsConn := tls.Client(conn, &tls.Config{ServerName: n.host})
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: n.host, MinVersion: tls.VersionTLS12})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return fmt.Errorf("邮件 TLS 握手失败: %s", telegramRequestErrorMessage(err))
@@ -156,7 +166,7 @@ func (n *emailNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 		if ok, _ := client.Extension("STARTTLS"); !ok {
 			return errors.New("邮件服务器不支持 STARTTLS")
 		}
-		if err := client.StartTLS(&tls.Config{ServerName: n.host}); err != nil {
+		if err := client.StartTLS(&tls.Config{ServerName: n.host, MinVersion: tls.VersionTLS12}); err != nil {
 			return fmt.Errorf("邮件 STARTTLS 失败: %s", telegramRequestErrorMessage(err))
 		}
 	}

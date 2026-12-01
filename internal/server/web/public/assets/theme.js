@@ -83,7 +83,7 @@ function applyTheme(mode) {
   return resolved;
 }
 
-function updateThemeToggle(mode, resolvedTheme) {
+function updateThemeToggle(mode, resolvedTheme, animate = false) {
   const icon = document.getElementById("theme-icon");
   const btn = document.getElementById("theme-toggle");
   if (!icon || !btn) return;
@@ -96,9 +96,25 @@ function updateThemeToggle(mode, resolvedTheme) {
 
   const resolved = mode === "auto" ? resolvedTheme : mode;
   const iconKind = resolved === "dark" ? "moon" : "sun";
+  if (!icon.dataset.iconKind && iconKind === "sun" && icon.querySelector("svg")) {
+    icon.dataset.iconKind = "sun";
+  }
   if (icon.dataset.iconKind !== iconKind) {
     icon.dataset.iconKind = iconKind;
+    icon.classList.toggle("is-animating", Boolean(animate));
     icon.replaceChildren(THEME_ICONS[iconKind].cloneNode(true));
+    if (animate) {
+      const svg = icon.querySelector("svg");
+      if (svg) {
+        svg.addEventListener(
+          "animationend",
+          () => {
+            icon.classList.remove("is-animating");
+          },
+          { once: true }
+        );
+      }
+    }
   }
   btn.setAttribute("data-theme-mode", mode);
   btn.setAttribute("data-resolved-theme", resolvedTheme);
@@ -125,20 +141,22 @@ function updateThemeMenuLabels() {
 }
 
 function loadThemeMode() {
+  const storage = safeLocalStorage();
+  if (!storage) return "auto";
   try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
-    return normalizeThemeMode(raw);
+    return normalizeThemeMode(storage.getItem(THEME_STORAGE_KEY));
   } catch {
-
+    return "auto";
   }
-  return "auto";
 }
 
 function saveThemeMode(mode) {
+  const storage = safeLocalStorage();
+  if (!storage) return;
   try {
-    localStorage.setItem(THEME_STORAGE_KEY, normalizeThemeMode(mode));
+    storage.setItem(THEME_STORAGE_KEY, normalizeThemeMode(mode));
   } catch {
-
+    // ignore storage quota/privacy errors
   }
 }
 
@@ -196,18 +214,16 @@ function setupThemeControls() {
     ? window.matchMedia("(prefers-color-scheme: dark)")
     : null;
 
+  const onSystemThemeChange = () => {
+    if (mode !== "auto") return;
+    resolved = applyTheme(mode);
+    updateThemeToggle(mode, resolved, true);
+  };
+
   if (media && typeof media.addEventListener === "function") {
-    media.addEventListener("change", () => {
-      if (mode !== "auto") return;
-      resolved = applyTheme(mode);
-      updateThemeToggle(mode, resolved);
-    });
+    media.addEventListener("change", onSystemThemeChange);
   } else if (media && typeof media.addListener === "function") {
-    media.addListener(() => {
-      if (mode !== "auto") return;
-      resolved = applyTheme(mode);
-      updateThemeToggle(mode, resolved);
-    });
+    media.addListener(onSystemThemeChange);
   }
 
   document.querySelectorAll("[data-theme-option]").forEach((item) => {
@@ -215,13 +231,20 @@ function setupThemeControls() {
       mode = normalizeThemeMode(item.getAttribute("data-theme-option"));
       saveThemeMode(mode);
       resolved = applyTheme(mode);
-      updateThemeToggle(mode, resolved);
+      updateThemeToggle(mode, resolved, true);
       closeChoiceMenus(null, true);
     });
   });
 
+  window.addEventListener("storage", (event) => {
+    if (event.key !== THEME_STORAGE_KEY) return;
+    mode = normalizeThemeMode(event.newValue);
+    resolved = applyTheme(mode);
+    updateThemeToggle(mode, resolved, true);
+  });
+
   window.addEventListener("cm:localechange", () => {
-    updateThemeToggle(mode, resolved);
+    updateThemeToggle(mode, resolved, false);
   });
 }
 
@@ -283,7 +306,6 @@ function requestLocale(locale) {
     document.documentElement.lang = next;
     window.dispatchEvent(new CustomEvent("cm:localechange", { detail: { locale: next } }));
   }
-  updateLanguageToggle(next);
 }
 
 function setupLanguageControls() {
@@ -301,10 +323,20 @@ function setupLanguageControls() {
     });
   });
 
+  window.addEventListener("storage", (event) => {
+    if (event.key !== LOCALE_STORAGE_KEY || !event.newValue) return;
+    const next = normalizeThemeLocale(event.newValue);
+    if (window.CyberMonitorPublic && typeof window.CyberMonitorPublic.setLocale === "function") {
+      window.CyberMonitorPublic.setLocale(next);
+    } else {
+      document.documentElement.lang = next;
+      window.dispatchEvent(new CustomEvent("cm:localechange", { detail: { locale: next } }));
+    }
+  });
+
   window.addEventListener("cm:localechange", (event) => {
     const next = normalizeThemeLocale(event.detail && event.detail.locale);
     updateLanguageToggle(next);
-    updateThemeMenuLabels();
   });
 }
 
@@ -347,12 +379,27 @@ function setupGlobalMenuDismiss() {
       }
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
     const active = menuControllers.find((controller) => !controller.panel.hidden);
     if (!active) return;
     const items = Array.from(active.panel.querySelectorAll("button:not([disabled])"));
     if (!items.length) return;
     event.preventDefault();
+    if (event.key === "Home") {
+      items[0].focus();
+      return;
+    }
+    if (event.key === "End") {
+      items[items.length - 1].focus();
+      return;
+    }
     const currentIndex = items.indexOf(document.activeElement);
     const offset = event.key === "ArrowDown" ? 1 : -1;
     const nextIndex = currentIndex < 0 ? 0 : (currentIndex + offset + items.length) % items.length;

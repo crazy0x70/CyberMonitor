@@ -1,50 +1,43 @@
-import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import {
-  Activity,
-  AlertTriangle,
-  Bell,
-  Bot,
-  ChevronRight,
-  FolderTree,
-  LayoutDashboard,
-  Languages,
-  LogOut,
-  Menu,
-  Moon,
-  ScrollText,
-  Sun,
-  Server,
-  Settings,
-  WifiOff,
-  type LucideIcon,
-} from "lucide-react";
-import { toast } from "sonner";
-import { Toaster } from "@/components/ui/sonner";
-import { Button } from "@/components/ui/button";
-import {
+  Badge,
+  Banner,
+  Button,
+  Dialog,
   DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+  KumoLocaleProvider,
+  LayerCard,
+  Sidebar,
+  Toasty,
+  TooltipProvider,
+  useSidebar,
+  type KumoTranslationsPartial,
+} from "@cloudflare/kumo";
+import {
+  BellIcon,
+  GaugeIcon,
+  GearIcon,
+  HardDrivesIcon,
+  ListIcon,
+  MoonIcon,
+  PulseIcon,
+  RobotIcon,
+  ScrollIcon,
+  SignOutIcon,
+  SunIcon,
+  TranslateIcon,
+  TreeStructureIcon,
+  WarningIcon,
+  WifiSlashIcon,
+  type Icon as PhosphorIcon,
+} from "@phosphor-icons/react";
 import {
   AdminSkeletonDashboard,
   AdminSkeletonList,
   AdminSkeletonSettings,
 } from "@/components/admin-skeleton";
-import { Card, CardContent } from "@/components/ui/card";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { adminToastManager, toast } from "@/lib/kumo-toast";
+import { cn } from "@/lib/utils";
 import {
   AdminApiError,
   addAdminUnauthorizedListener,
@@ -94,9 +87,11 @@ import type {
 import {
   ADMIN_PAGE_QUERY_KEY,
   ADMIN_SECTION_QUERY_KEY,
+  DEFAULT_SITE_ICON,
   adminPageHref,
   formatVersionLabel,
   getErrorMessage,
+  normalizePublicIconURL,
   shouldHandleAdminNavigation,
   type AdminPage,
 } from "@/lib/admin-format";
@@ -112,26 +107,11 @@ import {
   normalizeAdminLocale,
   readStoredAdminLocale,
   translateAdminDOM,
+  translateAdminMutations,
   writeStoredAdminLocale,
   type AdminLocale,
 } from "@/lib/admin-i18n";
 import { missingSecretChannelsNotice } from "@/lib/notify-channels";
-import {
-  adminDialogCancelClass,
-  adminDialogContentClass,
-  adminDialogDangerActionClass,
-  adminDialogFooterClass,
-  adminDialogHeaderClass,
-  adminLoadingCardClass,
-  adminLoadingCardContentClass,
-  adminOutlineButtonClass,
-  adminPrimaryButtonClass,
-  adminSidebarIconButtonClass,
-  adminSidebarNavItemClass,
-  adminSidebarNavLabelClass,
-  adminSidebarSecondaryButtonClass,
-  adminThemeToggleButtonClass,
-} from "@/lib/admin-ui";
 
 type Page = AdminPage;
 type LoginErrorType = "none" | "invalid" | "expired" | "locked";
@@ -295,19 +275,6 @@ function resolveInitialAdminLocale(settings: PublicSettings | null): AdminLocale
   return readStoredAdminLocale() || normalizeAdminLocale(settings?.locale);
 }
 
-function normalizePublicIconURL(value: string | undefined | null) {
-  const raw = String(value || "").trim();
-  if (!raw || raw.startsWith("//") || raw.includes("\\") || /[\u0000-\u001F\u007F]/.test(raw)) {
-    return "";
-  }
-  try {
-    const parsed = new URL(raw, window.location.href);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
-  } catch {
-    return "";
-  }
-}
-
 function publicSettingsFromSettings(settings: SettingsView | null): BootPublicSettings | null {
   if (!settings) {
     return null;
@@ -381,53 +348,53 @@ function AdminDropdownSwitcher<T extends string>({
 }: {
   align?: "start" | "end";
   className?: string;
-  icon: LucideIcon;
+  icon: PhosphorIcon;
   ariaLabel: string;
   side?: "top" | "bottom";
   triggerTitle: string;
   options: ReadonlyArray<{ value: T; label: string }>;
   activeValue: T;
-  optionLabel: (label: string) => string;
+  optionLabel: (label: string) => ReactNode;
   onSelect: (value: T) => void;
 }) {
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger
+      <DropdownMenu.Trigger
         render={
           <Button
             aria-label={ariaLabel}
-            className={`${adminThemeToggleButtonClass} ${className}`}
-            size="icon"
+            className={className || undefined}
+            icon={<Icon aria-hidden="true" className="size-4" />}
+            shape="circle"
             title={triggerTitle}
-            variant="outline"
-          >
-            <Icon className="h-4 w-4" />
-          </Button>
+            variant="secondary"
+          />
         }
       />
-      <DropdownMenuContent
+      <DropdownMenu.Content
         align={align}
         className="w-auto min-w-[9rem]"
         side={side}
         sideOffset={8}
       >
-        <DropdownMenuRadioGroup
+        <DropdownMenu.RadioGroup
           value={activeValue}
           onValueChange={(value) => {
             onSelect(value as T);
           }}
         >
           {options.map((item) => (
-            <DropdownMenuRadioItem
+            <DropdownMenu.RadioItem
               key={item.value}
-              className="min-h-9 cursor-pointer px-2 py-2 pr-8 font-semibold"
+              className="min-h-9 cursor-pointer px-2 py-2 text-sm font-medium"
               value={item.value}
             >
               {optionLabel(item.label)}
-            </DropdownMenuRadioItem>
+              <DropdownMenu.RadioItemIndicator />
+            </DropdownMenu.RadioItem>
           ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
+        </DropdownMenu.RadioGroup>
+      </DropdownMenu.Content>
     </DropdownMenu>
   );
 }
@@ -453,9 +420,9 @@ function AdminLocaleSwitcher({
       align={align}
       ariaLabel={t("界面语言")}
       className={className}
-      icon={Languages}
+      icon={TranslateIcon}
       onSelect={onLocaleChange}
-      optionLabel={(label) => label}
+      optionLabel={(label) => <span data-admin-i18n-skip="">{label}</span>}
       options={ADMIN_LOCALE_OPTIONS}
       side={side}
       triggerTitle={t("界面语言")}
@@ -484,7 +451,7 @@ function AdminThemeSwitcher({
 }) {
   // 按实际生效主题显示图标（isDark 已解析跟随系统），与公开页 theme.js 行为一致；
   // aria-label/title 仍由 triggerTitle 显示当前模式名（含"跟随系统"）。
-  const ThemeIcon = isDark ? Moon : Sun;
+  const ThemeIcon = isDark ? MoonIcon : SunIcon;
   return (
     <AdminDropdownSwitcher
       activeValue={themeMode}
@@ -501,117 +468,20 @@ function AdminThemeSwitcher({
   );
 }
 
-const ADMIN_TOAST_BASE_STYLE = `
-.cn-toast[data-sonner-toast] {
-  width: fit-content;
-  max-width: 100%;
-  font-family: var(--font-ui);
-  /* A-01：fit-content 收窄后居中——绝对定位时 left/right 同时置 0 + margin-inline auto */
-  left: 0;
-  right: 0;
-  margin-inline: auto;
-  transition:
-    transform var(--dur-3) var(--ease-bounce),
-    opacity var(--dur-2) var(--ease-out);
-}
-/* 入场：从上方 translateY(-12px) 落下（未挂载态改写 sonner 的 --y） */
-.cn-toast[data-sonner-toast][data-y-position='top']:not([data-mounted='true']) {
-  --y: translateY(-12px);
-}
-.cn-toast[data-sonner-toast][data-styled='true'] {
-  padding: 10px 18px;
-  background: var(--mat-popover-bg);
-  -webkit-backdrop-filter: var(--blur-thick);
-  backdrop-filter: var(--blur-thick);
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-full);
-  color: var(--label-1);
-  box-shadow: inset 0 1px 0 var(--glass-edge), var(--shadow-3);
-}
-.cn-toast[data-sonner-toast][data-styled='true'] [data-description] {
-  color: var(--label-2);
-}
-/* 左侧状态图标圆（成功 / 失败 / 信息 / 警告） */
-.cn-toast[data-sonner-toast][data-styled='true'] [data-icon] {
-  height: 24px;
-  width: 24px;
-  justify-content: center;
-  border-radius: var(--r-full);
-}
-.cn-toast[data-sonner-toast][data-type='success'] [data-icon] {
-  background: var(--ok-tint);
-  color: var(--ok);
-}
-.cn-toast[data-sonner-toast][data-type='error'] [data-icon] {
-  background: var(--danger-tint);
-  color: var(--danger);
-}
-.cn-toast[data-sonner-toast][data-type='info'] [data-icon] {
-  background: var(--accent-tint);
-  color: var(--accent-text);
-}
-.cn-toast[data-sonner-toast][data-type='warning'] [data-icon] {
-  background: var(--warn-tint);
-  color: var(--warn);
-}
-/* A-01：手机端 sonner 2.x 运行时会注入 left:16px / width:390px，窄屏下容器
-   右溢 16px，toast 随之偏右；铺满视口宽，让 .cn-toast 的 margin-inline:auto 真正居中。 */
-@media (max-width: 767.98px) {
-  [data-sonner-toaster][data-x-position='center'] {
-    left: 0 !important;
-    width: 100vw !important;
-  }
-}
-`;
-
-const ADMIN_TOAST_SIDEBAR_OFFSET_STYLE = `
-/* A-01：桌面端视口居中会偏进侧栏留白，整体右移 134px = (260 + 8) / 2，
-   让 toast 在主内容区水平居中。 */
-@media (min-width: 768px) {
-  [data-sonner-toaster][data-x-position='center'] {
-    left: calc(50% + 134px) !important;
-  }
-}
-`;
-
-function AdminToaster({
-  theme,
-  withSidebarOffset,
-}: {
-  theme: ResolvedTheme;
-  withSidebarOffset: boolean;
-}) {
-  return (
-    <>
-      <style>
-        {withSidebarOffset
-          ? `${ADMIN_TOAST_BASE_STYLE}${ADMIN_TOAST_SIDEBAR_OFFSET_STYLE}`
-          : ADMIN_TOAST_BASE_STYLE}
-      </style>
-      <Toaster position="top-center" theme={theme} />
-    </>
-  );
-}
-
 const BOOT_PAYLOAD = readAdminBootPayload();
 
 type AdminNavChildItem = { id: string; label: string };
-type AdminNavItem = { id: Page; label: string; icon: LucideIcon; children?: AdminNavChildItem[] };
+type AdminNavItem = { id: Page; label: string; icon: PhosphorIcon; children?: AdminNavChildItem[] };
 type AdminNavGroup = { title: string; items: AdminNavItem[] };
 // 每页存在校验错误的分区（通知告警 / 基础设置页上报，F3 第 4 条扩展到 settings），
 // 用于侧栏子项红点提示。
 type AdminSectionErrors = Partial<Record<Page, readonly string[]>>;
 
-// 站点未配置 site_icon 时回退到内置图标，与前台展示页的 DEFAULT_SITE_ICON 保持一致。
-// 注意：这里是 data URI，不能经过 normalizePublicIconURL（它只放行 http/https）。
-const DEFAULT_SITE_ICON =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231f5dff'/%3E%3Cpath d='M18 40L28 24l8 10 10-14' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
-
 // 站点图标是品牌标识，旁边总跟着可见站点名文字（侧栏 / 顶栏 / 登录卡标题），
 // 因此按装饰性图片处理：alt 留空，避免屏幕阅读器把同一个名字读两遍（image-redundant-alt）。
 function BrandIcon({
   siteIcon,
-  sizeClass = "h-5 w-5",
+  sizeClass = "size-5",
 }: {
   siteIcon: string;
   // 保留在 props 里供调用方继续传值（当前不参与渲染）
@@ -621,7 +491,7 @@ function BrandIcon({
   return (
     <img
       alt=""
-      className={`h-full w-full object-cover ${sizeClass}`}
+      className={cn("h-full w-full object-cover", sizeClass)}
       src={siteIcon || DEFAULT_SITE_ICON}
       width={40}
       height={40}
@@ -630,7 +500,36 @@ function BrandIcon({
   );
 }
 
-function NavContent({
+function SidebarMobileSync({
+  currentPage,
+  currentSection,
+  unsavedDialogOpen,
+}: {
+  currentPage: Page;
+  currentSection: string | null;
+  unsavedDialogOpen: boolean;
+}) {
+  const { setOpenMobile } = useSidebar();
+  useEffect(() => {
+    setOpenMobile(false);
+  }, [currentPage, currentSection, unsavedDialogOpen, setOpenMobile]);
+  return null;
+}
+
+function MobileSidebarTrigger({ label }: { label: string }) {
+  const { openMobile } = useSidebar();
+  return (
+    <Sidebar.Trigger
+      aria-expanded={openMobile}
+      aria-label={label}
+      className="size-9 rounded-lg border border-kumo-line bg-kumo-base text-kumo-subtle shadow-xs hover:bg-kumo-tint hover:text-kumo-default"
+    >
+      <ListIcon aria-hidden="true" className="size-5" />
+    </Sidebar.Trigger>
+  );
+}
+
+function AdminSidebar({
   activeSection,
   currentPage,
   deployedVersionLabel,
@@ -650,7 +549,7 @@ function NavContent({
   navigation: AdminNavGroup[];
   onLogout: () => void;
   onNavLinkClick: (
-    event: MouseEvent<HTMLAnchorElement>,
+    event: MouseEvent<HTMLElement>,
     page: Page,
     section?: string | null,
   ) => void;
@@ -660,13 +559,12 @@ function NavContent({
   t: (text: string) => string;
 }) {
   const monitorHref = publicMonitorPath();
+  const { setOpenMobile } = useSidebar();
 
-  // A-06：可展开父项的展开集合。初始为当前页；currentPage 变化时只增不减
-  // （新页加入集合，不移除其他页）。桌面侧栏与手机抽屉各自实例化 NavContent，
-  // 两份状态互不影响。点击左侧标签区导航到新页时，由下面的 effect 自动展开。
+  // 可展开父项的展开集合。初始为当前页；currentPage 变化时只增不减
+  // （新页加入集合，不移除其他页）。
   const [expandedPages, setExpandedPages] = useState<Set<Page>>(() => new Set([currentPage]));
-  // 桌面侧栏与手机抽屉同时存在时避免 aria-controls 的 id 撞车。
-  const navPanelIdPrefix = useId();
+  const pendingToggleActionRef = useRef<{ page: Page; mode: "ignore" | "expand" } | null>(null);
 
   useEffect(() => {
     setExpandedPages((current) => {
@@ -679,188 +577,210 @@ function NavContent({
     });
   }, [currentPage]);
 
-  const toggleNavExpanded = (page: Page) => {
-    setExpandedPages((current) => {
-      const next = new Set(current);
-      if (next.has(page)) {
-        next.delete(page);
-      } else {
-        next.add(page);
-      }
-      return next;
-    });
-  };
-
   return (
-    <div className="flex min-h-0 flex-1 flex-col text-sidebar-foreground">
-      {/* A-02 品牌区：高 56px，Logo 28px 圆角 8px 带 --shadow-1；与导航间 16px 留白不画线 */}
-      <div className="flex h-14 shrink-0 items-center gap-2.5 px-4">
+    <Sidebar aria-label={t("导航菜单")}>
+      <Sidebar.Header className="h-14 gap-2 px-3.5">
         <a
           aria-label={t("打开监控页")}
-          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-[15px] font-[650] tracking-tight text-foreground outline-none transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]"
+          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-[15px] font-semibold tracking-tight text-kumo-default outline-none transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:ring-kumo-brand"
           href={monitorHref}
         >
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-[8px] shadow-[var(--shadow-1)]">
-            <BrandIcon siteIcon={siteIcon} siteTitle={siteTitle} sizeClass="h-full w-full" />
+          <span className="flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-lg shadow-xs ring ring-kumo-hairline">
+            <BrandIcon siteIcon={siteIcon} siteTitle={siteTitle} sizeClass="size-full" />
           </span>
-          <span className="min-w-0 truncate">{siteTitle}</span>
+          <span className="min-w-0 truncate" data-admin-i18n-skip="">
+            {siteTitle}
+          </span>
         </a>
-        <span className="data-text shrink-0 rounded-[var(--r-full)] bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--label-3)]">
+        <Badge
+          variant="secondary"
+          className="data-text shrink-0 px-1.5 py-0.5 text-[10px] leading-none"
+        >
           {deployedVersionLabel}
-        </span>
-      </div>
-      <ScrollArea className="min-h-0 flex-1">
-        {/* nav 顶部 16px 留白接品牌区；分组名上 20px（首组除外）、下 6px */}
-        <nav className="px-2 pt-4 pb-6">
-          {navigation.map((group) => (
-            <div key={group.title} className="mt-5 first:mt-0">
-              <h4 className="pl-1 pr-2 pb-1.5 text-[11px] font-semibold leading-[1.3] text-[var(--label-3)]">
-                {group.title}
-              </h4>
-              <div className="space-y-0.5">
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const active = currentPage === item.id;
-                  const hasChildren = Boolean(item.children?.length);
-                  // A-06：展开状态由 expandedPages 集合驱动，可展开也可收起；
-                  // 非当前页的父项同样可通过箭头按钮预览子菜单。
-                  const expanded = hasChildren && expandedPages.has(item.id);
-                  const panelId = `${navPanelIdPrefix}-${item.id}-panel`;
+        </Badge>
+        <Sidebar.Close aria-label={t("关闭")} className="md:hidden" />
+      </Sidebar.Header>
+
+      <Sidebar.Content>
+        {navigation.map((group) => (
+          <Sidebar.Group key={group.title}>
+            <Sidebar.GroupLabel>{group.title}</Sidebar.GroupLabel>
+            <Sidebar.Menu>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = currentPage === item.id;
+                const hasChildren = Boolean(item.children?.length);
+                const expanded = hasChildren && expandedPages.has(item.id);
+                const iconNode = (
+                  <Icon
+                    aria-hidden="true"
+                    className={cn(
+                      "size-4 shrink-0",
+                      active ? "text-kumo-link" : "text-kumo-subtle",
+                    )}
+                  />
+                );
+
+                if (!hasChildren) {
                   return (
-                    <div key={item.id}>
-                      {/* A-06：一行两个热区——左侧 <a> 标签区导航 + 切换，右侧独立按钮只切换 */}
-                      <div className="flex w-full items-center gap-1">
-                        <a
-                          href={adminPageHref(item.id, item.children?.[0]?.id ?? null)}
-                          aria-current={active && !hasChildren ? "page" : undefined}
-                          className={`${adminSidebarNavItemClass} ${
-                            active
-                              ? hasChildren
-                                ? // E-04：子项选中时父项仅文字 --label-1 semibold、图标 --accent，不加背景块
-                                  "font-semibold text-[var(--label-1)] hover:text-[var(--label-1)] dark:text-[var(--label-1)] dark:hover:text-[var(--label-1)]"
-                                : // 0.1.1 白色滑块：--surface-solid 底 + --shadow-1，文字 --label-1/600，图标 --accent
-                                  "bg-[var(--surface-solid)] font-semibold text-[var(--label-1)] shadow-[var(--shadow-1)] hover:bg-[var(--surface-solid)] hover:text-[var(--label-1)] dark:bg-[var(--surface-solid)] dark:text-[var(--label-1)] dark:hover:bg-[var(--surface-solid)] dark:hover:text-[var(--label-1)]"
-                              : ""
-                          }`}
-                          onClick={(event) => {
-                            if (!shouldHandleAdminNavigation(event)) {
-                              return;
-                            }
-                            if (active) {
-                              // A-06：已在该页时，左侧热区只切换展开 / 收起，不再导航。
-                              event.preventDefault();
-                              if (hasChildren) {
-                                toggleNavExpanded(item.id);
-                              }
-                              return;
-                            }
-                            onNavLinkClick(event, item.id);
-                          }}
-                        >
-                          <span className={`${adminSidebarNavLabelClass} flex-1`}>
-                            <Icon
-                              className={`h-5 w-5 shrink-0 md:h-4 md:w-4 ${
-                                active ? "text-[var(--accent)]" : ""
-                              }`}
-                              strokeWidth={1.75}
-                            />
-                            <span className="truncate tracking-tight">{item.label}</span>
-                          </span>
-                        </a>
-                        {hasChildren ? (
-                          <button
-                            type="button"
-                            aria-expanded={expanded}
-                            aria-controls={panelId}
-                            aria-label={expanded ? t("收起子菜单") : t("展开子菜单")}
-                            className="mr-0.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--label-3)] outline-none transition-colors duration-[var(--dur-2)] hover:bg-[rgba(0,0,0,0.04)] hover:text-[var(--label-1)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] dark:hover:bg-[rgba(255,255,255,0.06)] dark:hover:text-[var(--label-1)]"
-                            onClick={() => toggleNavExpanded(item.id)}
-                          >
-                            <ChevronRight
-                              aria-hidden="true"
-                              className={`h-3 w-3 shrink-0 transition-transform duration-[var(--dur-2)] ${
-                                expanded ? "rotate-90" : ""
-                              }`}
-                            />
-                          </button>
-                        ) : null}
-                      </div>
-                      {/* 展开收起高度过渡：grid-template-rows 0fr→1fr（A-02 第 7 条）。
-                          收起时 invisible，避免隐藏子项仍可被 Tab 聚焦。
-                          始终渲染（含无子项的空面板），保证首次展开也有过渡。 */}
-                      <div
-                        id={panelId}
-                        className={`grid transition-[grid-template-rows] duration-[var(--dur-3)] ease-[var(--ease-spring)] ${
-                          expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
-                        }`}
+                    <Sidebar.MenuItem key={item.id} itemId={item.id}>
+                      <Sidebar.MenuButton
+                        active={active}
+                        aria-current={active ? "page" : undefined}
+                        className={active ? "font-semibold text-kumo-strong" : undefined}
+                        href={adminPageHref(item.id, null)}
+                        icon={iconNode}
+                        tooltip={item.label}
+                        onClick={(event) => {
+                          if (!shouldHandleAdminNavigation(event)) {
+                            return;
+                          }
+                          setOpenMobile(false);
+                          onNavLinkClick(event, item.id);
+                        }}
                       >
-                        <div className={`overflow-hidden ${expanded ? "" : "invisible"}`}>
-                          {/* 子项缩进 28px（A-02 第 7 条） */}
-                          <div className="space-y-0.5 pb-1">
-                            {item.children?.map((child) => {
-                              const childActive = active && activeSection === child.id;
-                              // 该分区存在校验错误时在子项文字前显示 --status-danger 小圆点。
-                              const childHasError = sectionErrors[item.id]?.includes(child.id) ?? false;
-                              return (
-                                <a
-                                  key={child.id}
-                                  href={adminPageHref(item.id, child.id)}
+                        {item.label}
+                      </Sidebar.MenuButton>
+                    </Sidebar.MenuItem>
+                  );
+                }
+
+                return (
+                  <Sidebar.MenuItem key={item.id} itemId={item.id}>
+                    <Sidebar.Collapsible
+                      open={expanded}
+                      onOpenChange={(nextOpen) => {
+                        const pending = pendingToggleActionRef.current;
+                        if (pending && pending.page === item.id) {
+                          pendingToggleActionRef.current = null;
+                          if (pending.mode === "ignore") {
+                            return;
+                          }
+                          if (pending.mode === "expand") {
+                            setExpandedPages((current) => {
+                              if (current.has(item.id)) {
+                                return current;
+                              }
+                              const next = new Set(current);
+                              next.add(item.id);
+                              return next;
+                            });
+                            return;
+                          }
+                        }
+                        setExpandedPages((current) => {
+                          const next = new Set(current);
+                          if (nextOpen) {
+                            next.add(item.id);
+                          } else {
+                            next.delete(item.id);
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      <Sidebar.CollapsibleTrigger
+                        render={
+                          <Sidebar.MenuButton
+                            active={false}
+                            className={active ? "font-semibold text-kumo-strong" : undefined}
+                            href={adminPageHref(item.id, item.children?.[0]?.id ?? null)}
+                            icon={iconNode}
+                            tooltip={item.label}
+                            onClick={(event) => {
+                              if (!shouldHandleAdminNavigation(event)) {
+                                pendingToggleActionRef.current = {
+                                  page: item.id,
+                                  mode: "ignore",
+                                };
+                                return;
+                              }
+                              if (active) {
+                                // 已在该页时只切换展开 / 收起，不再重复导航。
+                                event.preventDefault();
+                                return;
+                              }
+                              pendingToggleActionRef.current = {
+                                page: item.id,
+                                mode: "expand",
+                              };
+                              setOpenMobile(false);
+                              onNavLinkClick(event, item.id);
+                            }}
+                          >
+                            {item.label}
+                            <Sidebar.MenuChevron />
+                          </Sidebar.MenuButton>
+                        }
+                      />
+                      <Sidebar.CollapsibleContent>
+                        <Sidebar.MenuSub>
+                          {item.children?.map((child) => {
+                            const childActive = active && activeSection === child.id;
+                            const childHasError = sectionErrors[item.id]?.includes(child.id) ?? false;
+                            return (
+                              <Sidebar.MenuSubItem key={child.id}>
+                                <Sidebar.MenuSubButton
+                                  active={childActive}
                                   aria-current={childActive ? "page" : undefined}
-                                  className={`relative flex h-11 items-center rounded-[var(--r-sm)] pl-[28px] pr-2.5 text-[16px] font-normal text-[var(--label-2)] outline-none transition-colors duration-150 hover:bg-[rgba(0,0,0,0.04)] hover:text-[var(--label-1)] focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)] md:h-7 md:text-[13px] dark:hover:bg-[rgba(255,255,255,0.06)] ${
+                                  className={
                                     childActive
-                                      ? // A-07 第 2 条：选中滑块 --surface-solid + --shadow-1 + inset 1px hairline，
-                                        // 文字 --label-1/600；左侧 3×14px --accent 圆角竖条（left 6px 垂直居中）
-                                        "bg-[var(--surface-solid)] font-semibold text-[var(--label-1)] shadow-[var(--shadow-1),inset_0_0_0_1px_var(--hairline)] hover:bg-[var(--surface-solid)] hover:text-[var(--label-1)] dark:bg-[var(--surface-solid)] dark:text-[var(--label-1)] dark:hover:bg-[var(--surface-solid)] dark:hover:text-[var(--label-1)]"
-                                      : ""
-                                  }`}
+                                      ? "font-semibold text-kumo-strong"
+                                      : "text-kumo-subtle hover:text-kumo-default"
+                                  }
+                                  href={adminPageHref(item.id, child.id)}
                                   onClick={(event) => {
+                                    if (!shouldHandleAdminNavigation(event)) {
+                                      return;
+                                    }
+                                    setOpenMobile(false);
                                     onNavLinkClick(event, item.id, child.id);
                                   }}
                                 >
-                                  {childActive ? (
-                                    <span
-                                      aria-hidden="true"
-                                      className="absolute left-1.5 top-1/2 h-3.5 w-[3px] -translate-y-1/2 rounded-full bg-[var(--accent)]"
-                                    />
-                                  ) : null}
                                   {childHasError ? (
-                                    <span
-                                      aria-hidden="true"
-                                      className="mr-1.5 h-1.5 w-1.5 flex-none rounded-full bg-[var(--status-danger)]"
-                                    />
+                                    <>
+                                      <span
+                                        aria-hidden="true"
+                                        className="size-1.5 flex-none rounded-full bg-kumo-danger"
+                                      />
+                                      <span className="sr-only">{t("存在校验错误")}</span>
+                                    </>
                                   ) : null}
-                                  <span className="truncate tracking-tight">{child.label}</span>
-                                </a>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </nav>
-      </ScrollArea>
-      {/* A-02 底部工具区：上方 12px 留白不画线；退出登录 32px 行，语言/主题圆形按钮同行右侧 */}
-      <div className="mt-auto flex shrink-0 items-center gap-2 p-3">
+                                  <span className="truncate">{child.label}</span>
+                                </Sidebar.MenuSubButton>
+                              </Sidebar.MenuSubItem>
+                            );
+                          })}
+                        </Sidebar.MenuSub>
+                      </Sidebar.CollapsibleContent>
+                    </Sidebar.Collapsible>
+                  </Sidebar.MenuItem>
+                );
+              })}
+            </Sidebar.Menu>
+          </Sidebar.Group>
+        ))}
+      </Sidebar.Content>
+
+      <Sidebar.Footer className="h-14 gap-2 px-3 group-not-data-[state=collapsed]/sidebar:px-3">
         <Button
-          className={`${adminSidebarSecondaryButtonClass} group flex-1 gap-2 py-0`}
+          className="h-9 min-w-0 flex-1 justify-start text-sm text-kumo-subtle hover:text-kumo-danger"
+          icon={<SignOutIcon aria-hidden="true" className="size-4 shrink-0" />}
           variant="ghost"
-          onClick={onLogout}
+          onClick={() => {
+            setOpenMobile(false);
+            onLogout();
+          }}
         >
-          <LogOut className="h-4 w-4 shrink-0" />
-          <span className="tracking-tight">{t("退出登录")}</span>
+          <span className="truncate tracking-tight">{t("退出登录")}</span>
         </Button>
         {footerControls ? (
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="hidden shrink-0 items-center gap-1.5 md:flex">
             {footerControls}
           </div>
         ) : null}
-      </div>
-    </div>
+      </Sidebar.Footer>
+    </Sidebar>
   );
 }
 
@@ -887,7 +807,6 @@ export default function App() {
   const [currentSection, setCurrentSection] = useState<string | null>(() =>
     resolveInitialSection(resolveInitialPage()),
   );
-  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [loading, setLoading] = useState(Boolean(token));
   // 区分「加载中 / 加载成功 / 加载失败(非 401)」：settings 加载失败时保持 settings=null，
   // 但绝不能把 null 交给依赖 settings 的配置页（否则空草稿会被整份 PATCH 覆盖服务端配置）。
@@ -927,11 +846,47 @@ export default function App() {
   const deployedVersionLabel = formatVersionLabel(deployedVersion);
   const activeThemeOption = ADMIN_THEME_OPTIONS.find((item) => item.value === themeMode) || ADMIN_THEME_OPTIONS[0];
   const t = useCallback((text: string) => adminText(locale, text), [locale]);
+  const kumoTranslations = useMemo<KumoTranslationsPartial>(
+    () =>
+      locale === "zh-CN"
+        ? {
+            breadcrumbs: {
+              label: "面包屑导航",
+              copy: "复制",
+              copyTooltip: "点击复制",
+            },
+            label: {
+              optional: "（可选）",
+              tooltip: "更多信息",
+            },
+            layerDialog: {
+              close: "关闭",
+              cancel: "取消",
+            },
+          }
+        : {
+            breadcrumbs: {
+              label: "breadcrumb",
+              copy: "Copy",
+              copyTooltip: "Click to copy",
+            },
+            label: {
+              optional: "(optional)",
+              tooltip: "More information",
+            },
+            layerDialog: {
+              close: "Close",
+              cancel: "Cancel",
+            },
+          },
+    [locale],
+  );
 
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", isDark);
-    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-mode", theme);
+    root.setAttribute("data-theme", "kumo");
     root.setAttribute("data-theme-mode", themeMode);
     root.style.colorScheme = theme;
     try {
@@ -981,14 +936,23 @@ export default function App() {
     }
 
     let rafId = 0;
-    const scheduleTranslations = () => {
+    const pendingRecords: MutationRecord[] = [];
+    const flushTranslations = () => {
+      rafId = 0;
+      const batch = pendingRecords.splice(0, pendingRecords.length);
+      if (batch.length === 0) {
+        return;
+      }
+      translateAdminMutations(batch, locale);
+      // 丢弃本次翻译回写自身触发的 DOM 变更，避免每一帧多跑一轮空转。
+      observer.takeRecords();
+    };
+    const scheduleTranslations = (records: MutationRecord[]) => {
+      pendingRecords.push(...records);
       if (rafId) {
         return;
       }
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        translateAdminDOM(root, locale);
-      });
+      rafId = window.requestAnimationFrame(flushTranslations);
     };
 
     const observer = new MutationObserver(scheduleTranslations);
@@ -1002,6 +966,7 @@ export default function App() {
 
     return () => {
       observer.disconnect();
+      pendingRecords.length = 0;
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }
@@ -1096,7 +1061,6 @@ export default function App() {
     setHasUnsavedPageChanges(false);
     setPendingPageNavigation(null);
     setUnsavedDialogOpen(false);
-    setIsMobileMenuOpen(false);
   }
 
   const navigateToPage = useCallback(
@@ -1111,13 +1075,11 @@ export default function App() {
             setCurrentSection(nextSection);
           }
         }
-        setIsMobileMenuOpen(false);
         return;
       }
       if (hasUnsavedPageChanges) {
         setPendingPageNavigation({ page, section });
         setUnsavedDialogOpen(true);
-        setIsMobileMenuOpen(false);
         return;
       }
       proceedToPage(page, section);
@@ -1134,6 +1096,14 @@ export default function App() {
     [navigateToPage],
   );
 
+  // 基础设置页校验失败时切换到出错字段所在分区（同页导航，不丢草稿）。
+  const handleBasicSectionRequest = useCallback(
+    (section: string) => {
+      navigateToPage("settings", section);
+    },
+    [navigateToPage],
+  );
+
   // 通知告警页上报存在校验错误的分区；函数式更新保证回调引用稳定。
   const handleAlertValidationErrorSections = useCallback((sections: readonly string[]) => {
     setSectionValidationErrors((current) => ({ ...current, alerts: sections }));
@@ -1145,7 +1115,7 @@ export default function App() {
   }, []);
 
   function handleNavLinkClick(
-    event: MouseEvent<HTMLAnchorElement>,
+    event: MouseEvent<HTMLElement>,
     page: Page,
     section?: string | null,
   ) {
@@ -1169,6 +1139,7 @@ export default function App() {
     setHasUnsavedPageChanges(false);
     setPendingPageNavigation(null);
     setUnsavedDialogOpen(false);
+    setSectionValidationErrors({});
     setLoading(false);
     setLoadError(null);
     setLoginState(
@@ -1275,9 +1246,19 @@ export default function App() {
           return;
         }
 
-        setLoginState(
-          createLoginState("invalid", error.message || "账号或密码错误，请检查后重试。"),
-        );
+        const rawMessage = (error.message || "").trim();
+        const normalizedMessage =
+          rawMessage === "invalid credentials"
+            ? "账号或密码错误，请检查后重试。"
+            : rawMessage === "invalid username"
+              ? "账号格式无效，请检查后重试。"
+              : rawMessage === "password login disabled"
+                ? "密码登录已关闭，请使用 OAuth / OIDC 登录。"
+                : rawMessage === "token error"
+                  ? "生成登录会话失败，请稍后重试。"
+                  : rawMessage || "账号或密码错误，请检查后重试。";
+
+        setLoginState(createLoginState("invalid", normalizedMessage));
         return;
       }
 
@@ -1453,23 +1434,23 @@ export default function App() {
   const navigation: AdminNavGroup[] = [
     {
       title: t("总览"),
-      items: [{ id: "dashboard", label: t("首页"), icon: LayoutDashboard }],
+      items: [{ id: "dashboard", label: t("首页"), icon: GaugeIcon }],
     },
     {
       title: t("节点与策略"),
       items: [
-        { id: "servers", label: t("节点管理"), icon: Server },
-        { id: "groups", label: t("分组管理"), icon: FolderTree },
-        { id: "probes", label: t("探测设置"), icon: Activity },
+        { id: "servers", label: t("节点管理"), icon: HardDrivesIcon },
+        { id: "groups", label: t("分组管理"), icon: TreeStructureIcon },
+        { id: "probes", label: t("探测设置"), icon: PulseIcon },
       ],
     },
     {
       title: t("系统配置"),
       items: [
-        { id: "settings", label: t("基础设置"), icon: Settings, children: navChildren("settings") },
-        { id: "alerts", label: t("通知告警"), icon: Bell, children: navChildren("alerts") },
-        { id: "ai", label: t("运维助手"), icon: Bot },
-        { id: "logs", label: t("日志查看"), icon: ScrollText },
+        { id: "settings", label: t("基础设置"), icon: GearIcon, children: navChildren("settings") },
+        { id: "alerts", label: t("通知告警"), icon: BellIcon, children: navChildren("alerts") },
+        { id: "ai", label: t("运维助手"), icon: RobotIcon },
+        { id: "logs", label: t("日志查看"), icon: ScrollIcon },
       ],
     },
   ];
@@ -1549,7 +1530,8 @@ export default function App() {
         );
         if (data.settings?.admin_path) {
           const nextAdminPath = adminAppLocation(data.settings.admin_path);
-          if (nextAdminPath) {
+          const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+          if (nextAdminPath && nextAdminPath !== currentLocation) {
             window.history.replaceState({}, "", nextAdminPath);
           }
         }
@@ -1821,7 +1803,9 @@ export default function App() {
               onDirtyChange={setHasUnsavedPageChanges}
               onExport={handleExport}
               onImport={handleImport}
+              onNavigate={navigateToPage}
               onRefreshSystemUpdate={() => refreshSystemUpdate(true)}
+              onRequestSectionChange={handleBasicSectionRequest}
               onSave={(payload) => updateSettings("settings", payload)}
               onTriggerSystemUpdate={handleSystemUpdate}
               onValidationErrorSectionsChange={handleBasicValidationErrorSections}
@@ -1862,10 +1846,12 @@ export default function App() {
   }, [
     currentPage,
     currentSection,
+    handleBasicSectionRequest,
     handleBasicValidationErrorSections,
     handleExport,
     handleImport,
     handleSystemUpdate,
+    navigateToPage,
     nodes,
     refreshingSystemUpdate,
     savingPage,
@@ -1878,252 +1864,229 @@ export default function App() {
 
   const pageContent = nodePageContent ?? staticPageContent;
 
-  if (!token) {
-    return (
-      <>
-        <Suspense fallback={<SectionLoader label={t("正在加载登录页…")} />}>
-          <LoginPage
-            errorMessage={loginState.errorMessage}
-            errorType={loginState.errorType}
-            homeSubtitle={publicSettings?.home_subtitle || "主机监控"}
-            homeTitle={publicSettings?.home_title || "CyberMonitor"}
-            siteIcon={siteIcon}
-            onLogin={handleLogin}
-            onOAuthLogin={handleOAuthLogin}
-            oauthProviders={loginConfig?.oauth_providers || []}
-            passwordLoginEnabled={loginConfigLoaded ? loginConfig?.password_login_enabled !== false : false}
-            loginConfigLoaded={loginConfigLoaded}
-            retryAfterSec={loginState.retryAfterSec}
-            theme={theme}
-            topControls={
-              <>
-                <AdminLocaleSwitcher
-                  locale={locale}
-                  t={t}
-                  onLocaleChange={(nextLocale) => {
-                    void handleAdminLocaleChange(nextLocale);
-                  }}
-                />
-                <AdminThemeSwitcher
-                  activeThemeOption={activeThemeOption}
-                  isDark={isDark}
-                  t={t}
-                  themeMode={themeMode}
-                  onThemeModeChange={handleThemeModeChange}
-                />
-              </>
-            }
-            turnstileSiteKey={loginConfig?.turnstile_enabled ? loginConfig.turnstile_site_key : ""}
-          />
-        </Suspense>
-        <AdminToaster theme={theme} withSidebarOffset={false} />
-      </>
-    );
-  }
-
   return (
-    <div className="flex min-h-screen font-sans text-foreground">
-      <a
-        href="#admin-main-content"
-        className="sr-only fixed left-4 top-4 z-[70] rounded-full bg-slate-950 px-4 py-2 text-sm font-medium text-white shadow-[var(--cm-elev-2)] focus:not-sr-only focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--label-1)] dark:bg-[var(--surface-3)] dark:text-[var(--label-1)]"
-      >
-        {t("跳转到主要内容")}
-      </a>
-      {/* A-02 侧栏：.glass + --mat-sidebar-bg + --blur-thin，宽 260px。
-          0.1.1 浮动形态（仅 md 及以上）：top/bottom/left 8px、--r-xl、--shadow-3；
-          右缘分隔并入投影组合（1px 0 0 hairline）；主区相应 padding-left 276px。
-          手机端沿用抽屉（header 内 Sheet） */}
-      <aside className="glass fixed bottom-2 left-2 top-2 z-50 hidden w-[260px] flex-col rounded-[var(--r-xl)] md:flex [--mat-bg:var(--mat-sidebar-bg)] [--mat-blur:var(--blur-thin)] [--mat-shadow:1px_0_0_var(--hairline),var(--shadow-3)]">
-        <NavContent
-          activeSection={currentSection}
-          currentPage={currentPage}
-          deployedVersionLabel={deployedVersionLabel}
-          footerControls={
-            <>
-              <AdminLocaleSwitcher
-                align="start"
-                locale={locale}
-                side="top"
-                t={t}
-                onLocaleChange={(nextLocale) => {
-                  void handleAdminLocaleChange(nextLocale);
-                }}
-              />
-              <AdminThemeSwitcher
-                activeThemeOption={activeThemeOption}
-                align="start"
-                isDark={isDark}
-                side="top"
-                t={t}
-                themeMode={themeMode}
-                onThemeModeChange={handleThemeModeChange}
-              />
-            </>
-          }
-          navigation={navigation}
-          onLogout={() => {
-            void handleUserLogout();
-          }}
-          onNavLinkClick={handleNavLinkClick}
-          sectionErrors={sectionValidationErrors}
-          siteIcon={siteIcon}
-          siteTitle={siteTitle}
-          t={t}
-        />
-      </aside>
-
-      {/* A-03 手机端顶栏：52px .glass + --mat-bar-bg + --blur-regular，底部 hairline 分隔线（.glass 边框） */}
-      <header className="glass fixed left-0 right-0 top-0 z-50 flex h-[52px] items-center px-4 md:hidden [--mat-bg:var(--mat-bar-bg)] [--mat-blur:var(--blur-regular)]">
-        <Sheet open={isMobileMenuOpen} onOpenChange={setIsMobileMenuOpen}>
-          <SheetTrigger
-            render={(
-              <Button
-                aria-label={t("打开导航菜单")}
-                className={adminSidebarIconButtonClass}
-                size="icon"
-                variant="outline"
-              >
-                <Menu className="h-5 w-5" />
-              </Button>
-            )}
-          />
-          {/* A-03 抽屉：宽 min(320px, 86vw)，.glass + --mat-sheet-bg + --blur-thick + --shadow-4，
-              四周 8px 浮动卡片、圆角 --r-2xl；遮罩见 index.css 的 [data-nav-drawer] 规则 */}
-          <SheetContent
-            className="glass w-[min(320px,86vw)] gap-0 rounded-[var(--r-2xl)] border-[var(--hairline)] p-0 [--mat-bg:var(--mat-sheet-bg)] [--mat-blur:var(--blur-thick)] [--mat-shadow:var(--shadow-4)] data-[side=left]:h-auto data-[side=left]:inset-y-2 data-[side=left]:left-2 data-[side=left]:w-[min(320px,86vw)] [&>[data-slot=sheet-close]]:top-3.5 [&>div:first-of-type>div:first-child]:pr-12"
-            data-nav-drawer=""
-            side="left"
-          >
-            <SheetTitle className="sr-only">{t("导航菜单")}</SheetTitle>
-            <NavContent
-              activeSection={currentSection}
-              currentPage={currentPage}
-              deployedVersionLabel={deployedVersionLabel}
-              navigation={navigation}
-              onLogout={() => {
-                void handleUserLogout();
-              }}
-              onNavLinkClick={handleNavLinkClick}
-              sectionErrors={sectionValidationErrors}
-              siteIcon={siteIcon}
-              siteTitle={siteTitle}
-              t={t}
-            />
-          </SheetContent>
-        </Sheet>
-        <a
-          aria-label={t("打开监控页")}
-          className="ml-3 flex min-w-0 items-center gap-2.5 rounded-md font-semibold tracking-tight text-foreground transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary-ring)]"
-          href={publicMonitorPath()}
-        >
-          <span className="h-5 w-5 shrink-0 overflow-hidden rounded-md">
-            <BrandIcon siteIcon={siteIcon} siteTitle={siteTitle} sizeClass="h-5 w-5" />
-          </span>
-          <span className="min-w-0 truncate text-[15px]">{siteTitle}</span>
-        </a>
-        <span className="data-text ml-2 hidden text-[11px] text-[var(--label-3)] min-[400px]:inline">
-          {deployedVersionLabel}
-        </span>
-        <div className="ml-auto flex items-center gap-2">
-          <AdminLocaleSwitcher
-
-            locale={locale}
-            t={t}
-            onLocaleChange={(nextLocale) => {
-              void handleAdminLocaleChange(nextLocale);
-            }}
-          />
-          <AdminThemeSwitcher
-            activeThemeOption={activeThemeOption}
-            isDark={isDark}
-            t={t}
-            themeMode={themeMode}
-            onThemeModeChange={handleThemeModeChange}
-          />
-        </div>
-      </header>
-
-      <main
-        id="admin-main-content"
-        className="relative flex h-screen supports-[height:100dvh]:h-dvh min-w-0 flex-1 flex-col overflow-hidden pt-[53px] md:pl-[276px] md:pt-0"
-      >
-        {/* 实时连接断开横幅：只在已登录且 socket 非主动关闭时出现；重连成功后自动消失。
-            静态、无渐变/发光/动效，--warn-tint 底 + 底部 hairline。 */}
-        {token && socketStatus === "closed" ? (
-          <div
-            role="status"
-            className="flex shrink-0 items-center gap-2 border-b border-[var(--hairline)] bg-[var(--warn-tint)] px-4 py-2 text-[13px] md:px-10"
-          >
-            <WifiOff aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
-            <span className="min-w-0">
-              <span className="font-semibold text-[var(--label-1)]">{t("实时连接已断开：")}</span>{" "}
-              <span className="text-[var(--label-2)]">{t("数据可能已过期，正在自动重连。")}</span>
-            </span>
-          </div>
-        ) : null}
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="w-full px-4 pb-12 pt-6 md:px-10 md:pb-16 md:pt-8">
-            {loading ? (
-              <SectionLoader label={t("正在加载数据…")} minHeightClass="min-h-[50vh]" />
-            ) : loadError && settings === null ? (
-              <div className="flex min-h-[50vh] items-center justify-center">
-                <Card className={adminLoadingCardClass}>
-                  <CardContent
-                    className={`${adminLoadingCardContentClass} flex-col gap-3 py-10 text-center`}
-                  >
-                    <AlertTriangle className="h-6 w-6 text-amber-500 dark:text-amber-400" />
-                    <p className="max-w-xs text-sm font-medium leading-relaxed text-slate-700 dark:text-neutral-200">
-                      {loadError}
-                    </p>
-                    <Button className={adminPrimaryButtonClass} onClick={handleRetryLoad}>
-                      {t("重试")}
-                    </Button>
-                  </CardContent>
-                </Card>
-              </div>
-            ) : (
-              pageContent
-            )}
-          </div>
-        </ScrollArea>
-      </main>
-      <AlertDialog
-        open={unsavedDialogOpen}
-        onOpenChange={(open) => {
-          setUnsavedDialogOpen(open);
-          if (!open) {
-            setPendingPageNavigation(null);
-          }
-        }}
-      >
-        <AlertDialogContent className={adminDialogContentClass} variant="danger">
-          <AlertDialogHeader className={adminDialogHeaderClass}>
-            <AlertDialogTitle>{t("离开当前页面前先处理未保存内容？")}</AlertDialogTitle>
-          </AlertDialogHeader>
-          <AlertDialogFooter className={adminDialogFooterClass}>
-            <AlertDialogCancel className={`${adminDialogCancelClass} ${adminOutlineButtonClass}`}>
-              {t("继续编辑")}
-            </AlertDialogCancel>
-            <AlertDialogAction
-              className={adminDialogDangerActionClass}
-              onClick={() => {
-                if (pendingPageNavigation) {
-                  proceedToPage(
-                    pendingPageNavigation.page,
-                    pendingPageNavigation.section,
-                    pendingPageNavigation.replace ?? false,
-                  );
-                } else {
-                  setUnsavedDialogOpen(false);
+    <TooltipProvider>
+      <KumoLocaleProvider translations={kumoTranslations}>
+        <Toasty toastManager={adminToastManager}>
+          {!token ? (
+            <Suspense fallback={<SectionLoader label={t("正在加载登录页…")} />}>
+              <LoginPage
+                errorMessage={loginState.errorMessage}
+                errorType={loginState.errorType}
+                homeSubtitle={publicSettings?.home_subtitle || "主机监控"}
+                homeTitle={publicSettings?.home_title || "CyberMonitor"}
+                siteIcon={siteIcon}
+                onLogin={handleLogin}
+                onOAuthLogin={handleOAuthLogin}
+                oauthProviders={loginConfig?.oauth_providers || []}
+                passwordLoginEnabled={loginConfigLoaded ? loginConfig?.password_login_enabled !== false : false}
+                loginConfigLoaded={loginConfigLoaded}
+                retryAfterSec={loginState.retryAfterSec}
+                theme={theme}
+                topControls={
+                  <>
+                    <AdminLocaleSwitcher
+                      locale={locale}
+                      t={t}
+                      onLocaleChange={(nextLocale) => {
+                        void handleAdminLocaleChange(nextLocale);
+                      }}
+                    />
+                    <AdminThemeSwitcher
+                      activeThemeOption={activeThemeOption}
+                      isDark={isDark}
+                      t={t}
+                      themeMode={themeMode}
+                      onThemeModeChange={handleThemeModeChange}
+                    />
+                  </>
                 }
-              }}
-            >
-              {t("放弃未保存修改")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AdminToaster theme={theme} withSidebarOffset={true} />
-    </div>
+                turnstileSiteKey={loginConfig?.turnstile_enabled ? loginConfig.turnstile_site_key : ""}
+              />
+            </Suspense>
+          ) : (
+            <>
+              <Sidebar.Provider
+                defaultOpen={true}
+                variant="sidebar"
+                collapsible="icon"
+                className="h-screen supports-[height:100dvh]:h-dvh overflow-hidden bg-kumo-canvas font-sans text-kumo-default"
+              >
+                <a
+                  href="#admin-main-content"
+                  className="sr-only fixed left-4 top-4 z-[70] rounded-full bg-kumo-contrast px-4 py-2 text-sm font-medium text-kumo-inverse shadow-md focus:not-sr-only focus:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+                >
+                  {t("跳转到主要内容")}
+                </a>
+                <SidebarMobileSync
+                  currentPage={currentPage}
+                  currentSection={currentSection}
+                  unsavedDialogOpen={unsavedDialogOpen}
+                />
+                <AdminSidebar
+                  activeSection={currentSection}
+                  currentPage={currentPage}
+                  deployedVersionLabel={deployedVersionLabel}
+                  footerControls={
+                    <>
+                      <AdminLocaleSwitcher
+                        align="start"
+                        locale={locale}
+                        side="top"
+                        t={t}
+                        onLocaleChange={(nextLocale) => {
+                          void handleAdminLocaleChange(nextLocale);
+                        }}
+                      />
+                      <AdminThemeSwitcher
+                        activeThemeOption={activeThemeOption}
+                        align="start"
+                        isDark={isDark}
+                        side="top"
+                        t={t}
+                        themeMode={themeMode}
+                        onThemeModeChange={handleThemeModeChange}
+                      />
+                    </>
+                  }
+                  navigation={navigation}
+                  onLogout={() => {
+                    void handleUserLogout();
+                  }}
+                  onNavLinkClick={handleNavLinkClick}
+                  sectionErrors={sectionValidationErrors}
+                  siteIcon={siteIcon}
+                  siteTitle={siteTitle}
+                  t={t}
+                />
+
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  <header className="flex h-[52px] shrink-0 items-center border-b border-kumo-line bg-kumo-base px-4 md:hidden">
+                    <MobileSidebarTrigger label={t("打开导航菜单")} />
+                    <a
+                      aria-label={t("打开监控页")}
+                      className="ml-3 flex min-w-0 items-center gap-2.5 rounded-md font-semibold tracking-tight text-kumo-default transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+                      href={publicMonitorPath()}
+                    >
+                      <span className="size-5 shrink-0 overflow-hidden rounded-md">
+                        <BrandIcon siteIcon={siteIcon} siteTitle={siteTitle} sizeClass="size-5" />
+                      </span>
+                      <span className="min-w-0 truncate text-[15px]" data-admin-i18n-skip="">
+                        {siteTitle}
+                      </span>
+                    </a>
+                    <Badge
+                      variant="secondary"
+                      className="data-text ml-2 hidden px-1.5 py-0.5 text-[10px] leading-none min-[400px]:inline-flex"
+                    >
+                      {deployedVersionLabel}
+                    </Badge>
+                    <div className="ml-auto flex items-center gap-2">
+                      <AdminLocaleSwitcher
+                        locale={locale}
+                        t={t}
+                        onLocaleChange={(nextLocale) => {
+                          void handleAdminLocaleChange(nextLocale);
+                        }}
+                      />
+                      <AdminThemeSwitcher
+                        activeThemeOption={activeThemeOption}
+                        isDark={isDark}
+                        t={t}
+                        themeMode={themeMode}
+                        onThemeModeChange={handleThemeModeChange}
+                      />
+                    </div>
+                  </header>
+
+                  <main
+                    id="admin-main-content"
+                    className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                  >
+                    {/* 实时连接断开横幅：只在已登录且 socket 非主动关闭时出现；重连成功后自动消失。 */}
+                    {token && socketStatus === "closed" ? (
+                      <Banner
+                        role="status"
+                        variant="alert"
+                        size="sm"
+                        className="shrink-0 rounded-none border-b border-kumo-hairline px-4 md:px-10"
+                        icon={<WifiSlashIcon aria-hidden="true" className="size-4" />}
+                        title={t("实时连接已断开：")}
+                        description={t("数据可能已过期，正在自动重连。")}
+                      />
+                    ) : null}
+                    <div className="cm-thin-scroll min-h-0 flex-1 overflow-y-auto">
+                      <div className="w-full px-4 pb-12 pt-6 md:px-10 md:pb-16 md:pt-8">
+                        {loading ? (
+                          <SectionLoader label={t("正在加载数据…")} minHeightClass="min-h-[50vh]" />
+                        ) : loadError && settings === null ? (
+                          <div className="flex min-h-[50vh] items-center justify-center">
+                            <LayerCard className="w-full max-w-md p-0">
+                              <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
+                                <WarningIcon aria-hidden="true" className="size-6 text-kumo-warning" />
+                                <p className="max-w-xs text-sm font-medium leading-relaxed text-kumo-default">
+                                  {loadError}
+                                </p>
+                                <Button variant="primary" onClick={handleRetryLoad}>
+                                  {t("重试")}
+                                </Button>
+                              </div>
+                            </LayerCard>
+                          </div>
+                        ) : (
+                          pageContent
+                        )}
+                      </div>
+                    </div>
+                  </main>
+                </div>
+              </Sidebar.Provider>
+
+              <Dialog.Root
+                role="alertdialog"
+                open={unsavedDialogOpen}
+                onOpenChange={(open) => {
+                  setUnsavedDialogOpen(open);
+                  if (!open) {
+                    setPendingPageNavigation(null);
+                  }
+                }}
+              >
+                <Dialog className="p-6">
+                  <Dialog.Title className="text-base font-semibold text-kumo-default">
+                    {t("离开当前页面前先处理未保存内容？")}
+                  </Dialog.Title>
+                  <div className="mt-6 flex items-center justify-end gap-2">
+                    <Dialog.Close
+                      render={(props) => (
+                        <Button variant="secondary" {...props}>
+                          {t("继续编辑")}
+                        </Button>
+                      )}
+                    />
+                    <Button
+                      variant="destructive"
+                      onClick={() => {
+                        if (pendingPageNavigation) {
+                          proceedToPage(
+                            pendingPageNavigation.page,
+                            pendingPageNavigation.section,
+                            pendingPageNavigation.replace ?? false,
+                          );
+                        } else {
+                          setUnsavedDialogOpen(false);
+                        }
+                      }}
+                    >
+                      {t("放弃未保存修改")}
+                    </Button>
+                  </div>
+                </Dialog>
+              </Dialog.Root>
+            </>
+          )}
+        </Toasty>
+      </KumoLocaleProvider>
+    </TooltipProvider>
   );
 }

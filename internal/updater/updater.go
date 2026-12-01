@@ -87,6 +87,27 @@ type githubAsset struct {
 	Size               int64  `json:"size"`
 }
 
+func defaultUpdateCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("更新下载重定向次数超过限制")
+	}
+	if req.URL.Scheme != "https" || req.URL.User != nil ||
+		(req.URL.Port() != "" && req.URL.Port() != "443") {
+		return fmt.Errorf("更新下载重定向必须使用无用户信息的标准 HTTPS 地址")
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	return fmt.Errorf("更新下载重定向到不受信主机: %s", host)
+}
+
+func newDefaultUpdaterHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: defaultUpdateCheckRedirect,
+	}
+}
+
 func NewClient(repo string, kind Kind, currentVersion string) *Client {
 	if strings.TrimSpace(repo) == "" {
 		repo = DefaultRepo
@@ -95,23 +116,8 @@ func NewClient(repo string, kind Kind, currentVersion string) *Client {
 		Repo:           repo,
 		Kind:           kind,
 		CurrentVersion: strings.TrimSpace(currentVersion),
-		HTTPClient: &http.Client{
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return fmt.Errorf("更新下载重定向次数超过限制")
-				}
-				if req.URL.Scheme != "https" || req.URL.User != nil ||
-					(req.URL.Port() != "" && req.URL.Port() != "443") {
-					return fmt.Errorf("更新下载重定向必须使用无用户信息的标准 HTTPS 地址")
-				}
-				host := strings.ToLower(req.URL.Hostname())
-				if host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com") {
-					return nil
-				}
-				return fmt.Errorf("更新下载重定向到不受信主机: %s", host)
-			},
-		},
-		UserAgent: defaultUserAgent,
+		HTTPClient:     newDefaultUpdaterHTTPClient(),
+		UserAgent:      defaultUserAgent,
 	}
 }
 
@@ -369,8 +375,11 @@ func (c *Client) downloadFile(ctx context.Context, downloadURL, dest string) err
 	if err != nil {
 		return fmt.Errorf("创建更新文件失败: %w", err)
 	}
+	closed := false
 	defer func() {
-		_ = file.Close()
+		if !closed {
+			_ = file.Close()
+		}
 	}()
 
 	limited := io.LimitReader(resp.Body, maxDownloadBytes+1)
@@ -384,6 +393,10 @@ func (c *Client) downloadFile(ctx context.Context, downloadURL, dest string) err
 	if err := file.Sync(); err != nil {
 		return fmt.Errorf("同步更新文件失败: %w", err)
 	}
+	closed = true
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("关闭更新文件失败: %w", err)
+	}
 	return nil
 }
 
@@ -395,9 +408,12 @@ func (c *Client) verifyChecksum(ctx context.Context, filePath, checksumURL, down
 		return err
 	}
 	defer resp.Body.Close()
-	checksumBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumFileBytes))
+	checksumBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumFileBytes+1))
 	if err != nil {
 		return fmt.Errorf("读取校验文件失败: %w", err)
+	}
+	if len(checksumBytes) > maxChecksumFileBytes {
+		return fmt.Errorf("校验文件超过大小限制")
 	}
 
 	file, err := os.Open(filePath)
@@ -473,19 +489,45 @@ func resolveChecksumLookupName(downloadURL, filePath string) string {
 
 func lookupChecksum(contents, filename string) (string, error) {
 	scanner := bufio.NewScanner(strings.NewReader(contents))
+	found := ""
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) != 2 {
 			continue
 		}
-		if strings.TrimPrefix(fields[1], "*") == filename {
-			return fields[0], nil
+		candidate := strings.TrimPrefix(strings.TrimPrefix(fields[1], "*"), "./")
+		if candidate != filename {
+			continue
 		}
+		digest := strings.ToLower(strings.TrimSpace(fields[0]))
+		if !isValidSHA256Hex(digest) {
+			return "", fmt.Errorf("%s 的校验和格式无效", filename)
+		}
+		if found != "" && found != digest {
+			return "", fmt.Errorf("校验文件中存在冲突的 %s 校验和", filename)
+		}
+		found = digest
 	}
 	if err := scanner.Err(); err != nil {
 		return "", fmt.Errorf("读取校验文件失败: %w", err)
 	}
-	return "", fmt.Errorf("未找到 %s 的校验和", filename)
+	if found == "" {
+		return "", fmt.Errorf("未找到 %s 的校验和", filename)
+	}
+	return found, nil
+}
+
+func isValidSHA256Hex(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func replaceExecutable(targetPath, nextPath string) error {
@@ -522,25 +564,38 @@ func copyExecutableBackup(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(dst)
-	backup, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(backup, source); err != nil {
-		backup.Close()
-		_ = os.Remove(dst)
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := backup.Sync(); err != nil {
-		backup.Close()
-		_ = os.Remove(dst)
+	if _, err := io.Copy(tmp, source); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := backup.Close(); err != nil {
-		_ = os.Remove(dst)
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	committed = true
+	syncDirForUpdate(dir)
 	return nil
 }
 
@@ -829,7 +884,10 @@ func isDecimalIdentifier(value string) bool {
 }
 
 func (c *Client) httpClient() *http.Client {
-	return c.HTTPClient
+	if c != nil && c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return newDefaultUpdaterHTTPClient()
 }
 
 func (c *Client) userAgent() string {

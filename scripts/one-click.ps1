@@ -40,8 +40,26 @@ function Get-BinaryPath([string]$Type) {
 function Resolve-Version([string]$Value) {
   $v = "$Value".Trim()
   if (-not $v -or $v -eq "latest") {
-    $v = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases/latest").tag_name
-    if (-not $v) { throw "Unable to resolve the latest release; pass -Version." }
+    # Prefer the web redirect URL first to avoid unauthenticated GitHub API rate limits (60/hr).
+    try {
+      $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+      $req.Method = "HEAD"
+      $req.AllowAutoRedirect = $false
+      $req.Timeout = 15000
+      $resp = $req.GetResponse()
+      try {
+        $loc = $resp.Headers["Location"]
+        if ($loc -and $loc -match '/tag/([^/?#]+)$') {
+          $v = $Matches[1]
+        }
+      } finally {
+        $resp.Close()
+      }
+    } catch {}
+    if (-not $v -or $v -eq "latest") {
+      $v = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases/latest").tag_name
+    }
+    if (-not $v -or $v -eq "latest") { throw "Unable to resolve the latest release; pass -Version." }
   }
   if (-not $v.StartsWith("v")) { $v = "v" + $v }
   return $v
@@ -66,8 +84,12 @@ function Install-Binary([string]$Type, [string]$Ver) {
     if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
     $expected = ""
     foreach ($line in ($sums -split "`n")) {
-      if ($line -match '^([A-Fa-f0-9]{64})\s+\*?(\S+)') {
-        if ($Matches[2] -eq $asset) { $expected = $Matches[1].ToLowerInvariant() }
+      $trimmedLine = $line.Trim()
+      if ($trimmedLine -match '^([A-Fa-f0-9]{64})\s+\*?(?:\./)?(\S+)$') {
+        if ($Matches[2] -eq $asset) {
+          $expected = $Matches[1].ToLowerInvariant()
+          break
+        }
       }
     }
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
@@ -122,6 +144,30 @@ function Remove-ServiceIfExists([string]$Name) {
   if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
     Stop-IfRunning $Name
     & sc.exe delete $Name | Out-Null
+    for ($i = 0; $i -lt 20; $i++) {
+      if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 500
+    }
+  }
+}
+
+function Write-SecretFile([string]$Path, [string]$Value) {
+  $dir = Split-Path -Parent $Path
+  if ($dir) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  $tmp = Join-Path $dir (".tmp-" + [guid]::NewGuid().ToString("N"))
+  try {
+    [IO.File]::WriteAllText($tmp, $Value)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+  } finally {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Cleanup-TempArtifacts {
+  if (Test-Path $InstallDir) {
+    Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like ".download-*" -or $_.Name -like ".cm-update-*" -or $_.Name -like ".tmp-*" } |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
   }
 }
 
@@ -175,6 +221,7 @@ function Uninstall-Server([bool]$Keep) {
   $existing = Get-ServiceCommand $ServerService
   if ($existing -match '-data-dir "([^"]*)"') { $dataDir = $Matches[1] }
   Remove-ServiceIfExists $ServerService
+  Cleanup-TempArtifacts
   Remove-Item -LiteralPath (Get-BinaryPath "server") -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath ((Get-BinaryPath "server") + ".backup") -Force -ErrorAction SilentlyContinue
   if ($Keep) {
@@ -300,8 +347,8 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   Install-Binary "agent" $Ver
   Ensure-Smartmontools
   Protect-InstallDir
-  [IO.File]::WriteAllText($NodeIdFile, $Id)
-  [IO.File]::WriteAllText($TokenFile, [string]$resp.agent_token)
+  Write-SecretFile $NodeIdFile $Id
+  Write-SecretFile $TokenFile ([string]$resp.agent_token)
 
   $cmd = "{0} --server-url {1} --node-id-file {2} --agent-token-file {3}" -f `
     (Quote (Get-BinaryPath "agent")), (Quote $Url), (Quote $NodeIdFile), (Quote $TokenFile)
@@ -315,6 +362,7 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
 
 function Uninstall-Agent {
   Remove-ServiceIfExists $AgentService
+  Cleanup-TempArtifacts
   foreach ($f in @((Get-BinaryPath "agent"), ((Get-BinaryPath "agent") + ".backup"), $NodeIdFile, $TokenFile)) {
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
   }
@@ -326,6 +374,7 @@ function Uninstall-Agent {
 
 function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   if (-not (Test-Path (Get-BinaryPath $Type))) { throw "CyberMonitor $Type is not installed." }
+  if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { throw "Windows service $Name is not registered; run install-$Type instead." }
   $Ver = Resolve-Version $Ver
   Stop-IfRunning $Name
   Install-Binary $Type $Ver

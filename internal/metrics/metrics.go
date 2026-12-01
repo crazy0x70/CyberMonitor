@@ -652,7 +652,9 @@ func (c *Collector) refreshStaticInfoAt(now time.Time, partitions []disk.Partiti
 // sampleConnectionCountsAt 每 5 秒刷新一次 TCP / UDP 连接数，其余 tick 复用上次结果。
 func (c *Collector) sampleConnectionCountsAt(now time.Time) (int, int) {
 	if c.prevConnAt.IsZero() || now.Sub(c.prevConnAt) >= 5*time.Second {
-		c.prevTCP, c.prevUDP = readConnectionCounts()
+		if tcp, udp, ok := readConnectionCounts(c.hostRoot); ok {
+			c.prevTCP, c.prevUDP = tcp, udp
+		}
 		c.prevConnAt = now
 	}
 	return c.prevTCP, c.prevUDP
@@ -692,7 +694,17 @@ func (c *Collector) resolveNetFilterAt(now time.Time, netCounters []gnet.IOCount
 		return c.resolvedNetFilter
 	}
 	if len(netCounters) > 0 {
-		c.resolvedNetFilter = buildDefaultInterfaceFilter(netCounters, c.readInterfaceMasterName, c.isAggregatingMaster, c.readInterfaceLowerName)
+		var ifindexMap map[int]string
+		var ifindexOnce sync.Once
+		readLower := func(name string) string {
+			return c.readInterfaceLowerNameWithIndex(name, func() map[int]string {
+				ifindexOnce.Do(func() {
+					ifindexMap = c.buildInterfaceIfindexMap()
+				})
+				return ifindexMap
+			})
+		}
+		c.resolvedNetFilter = buildDefaultInterfaceFilter(netCounters, c.readInterfaceMasterName, c.isAggregatingMaster, readLower)
 		c.resolvedNetFilterAt = now
 	}
 	return c.resolvedNetFilter
@@ -1089,15 +1101,25 @@ func isVirtualInterface(name string) bool {
 	if lower == "lo" || isIndexedInterfaceName(lower, "lo") {
 		return true
 	}
-	// macOS / BSD 虚拟隧道与内部 P2P 虚口（nan0 / gif0 / stf0）。
-	if isIndexedInterfaceName(lower, "nan") || isIndexedInterfaceName(lower, "gif") || isIndexedInterfaceName(lower, "stf") {
+	// macOS / BSD 虚拟隧道与内部 P2P 虚口（nan0 / gif0 / stf0），以及 Linux IP 隧道（sit0 / gre0 / ip6tnl0 / tunl0）。
+	if isIndexedInterfaceName(lower, "nan") ||
+		isIndexedInterfaceName(lower, "gif") ||
+		isIndexedInterfaceName(lower, "stf") ||
+		isIndexedInterfaceName(lower, "sit") ||
+		isIndexedInterfaceName(lower, "gre") ||
+		isIndexedInterfaceName(lower, "gretap") ||
+		isIndexedInterfaceName(lower, "ip6tnl") ||
+		isIndexedInterfaceName(lower, "ip6gre") ||
+		isIndexedInterfaceName(lower, "tunl") {
 		return true
 	}
 	virtualPrefixes := []string{
 		"loopback", "docker", "veth", "br-", "virbr", "vmnet", "vmenet",
 		"vnet", "utun", "tun", "tap", "wg", "wireguard", "wintun", "tailscale",
 		"zt", "zerotier", "vboxnet", "ham", "bridge", "awdl", "llw",
-		"cni", "flannel", "cali", "cilium", "podman", "kube-ipvs",
+		"cni", "flannel", "cali", "cilium", "podman", "kube-ipvs", "weave",
+		"vxlan", "genev", "ovs-system", "ovs-", "fwbr", "fwpr", "fwln",
+		"macvtap", "ipvtap",
 		"lxcbr", "lxdbr", "incusbr", "dummy", "ifb",
 		"vethernet", "vmware network adapter", "virtualbox host-only",
 		"npcap loopback", "tap-windows",
@@ -1151,6 +1173,10 @@ func (c *Collector) readInterfaceMasterName(name string) string {
 // 说明该接口挂在下层设备之上。物理口与聚合主口（bridge/bond）自身 iflink == ifindex，
 // 返回 ""。非 Linux 一律返回 ""。
 func (c *Collector) readInterfaceLowerName(name string) string {
+	return c.readInterfaceLowerNameWithIndex(name, c.buildInterfaceIfindexMap)
+}
+
+func (c *Collector) readInterfaceLowerNameWithIndex(name string, getIndexMap func() map[int]string) string {
 	if runtime.GOOS != "linux" {
 		return ""
 	}
@@ -1165,31 +1191,32 @@ func (c *Collector) readInterfaceLowerName(name string) string {
 		if iflink == ifindex {
 			return ""
 		}
-		if parent := c.lookupInterfaceByIfindex(iflink); parent != "" {
-			return parent
+		if getIndexMap != nil {
+			if parent := getIndexMap()[iflink]; parent != "" {
+				return parent
+			}
 		}
 	}
 	// 兜底：内核 >= 4.11 提供的 lower_<parent> 符号链接。
 	return readInterfaceLowerLinkName(base)
 }
 
-// lookupInterfaceByIfindex 把 ifindex 映射回 /sys/class/net 下的接口名。
-func (c *Collector) lookupInterfaceByIfindex(ifindex int) string {
+// buildInterfaceIfindexMap 一次性扫描 /sys/class/net 建立 ifindex -> 接口名索引，避免 O(N^2) 目录遍历。
+func (c *Collector) buildInterfaceIfindexMap() map[int]string {
 	dir := hostSysPath(c.hostRoot, "class", "net")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		return nil
 	}
+	indexMap := make(map[int]string, len(entries))
 	for _, entry := range entries {
 		raw, err := readSysfsInt(filepath.Join(dir, entry.Name(), "ifindex"))
 		if err != nil {
 			continue
 		}
-		if raw == ifindex {
-			return entry.Name()
-		}
+		indexMap[raw] = entry.Name()
 	}
-	return ""
+	return indexMap
 }
 
 // readInterfaceLowerLinkName 从 lower_<parent> 符号链接解析下层设备名。
@@ -1419,6 +1446,7 @@ type hostMount struct {
 	Device     string
 	Mountpoint string
 	Fstype     string
+	MajorMinor string
 	ReadOnly   bool
 }
 
@@ -1426,6 +1454,7 @@ type mountCandidate struct {
 	Device     string
 	Mountpoint string
 	Fstype     string
+	MajorMinor string
 	StatPath   string
 	ReadOnly   bool
 }
@@ -1447,6 +1476,7 @@ func (c *Collector) collectHostDiskUsage(now time.Time) []DiskPartition {
 			Device:     mount.Device,
 			Mountpoint: mount.Mountpoint,
 			Fstype:     mount.Fstype,
+			MajorMinor: mount.MajorMinor,
 			StatPath:   resolveHostMountPath(hostRoot, mount.Mountpoint),
 			ReadOnly:   mount.ReadOnly,
 		})
@@ -1487,6 +1517,28 @@ func sharedPoolDeviceKey(fstype, device string) (key string, isZFS bool) {
 	return device, false
 }
 
+// partitionDedupeKey returns (dedupeKey, displayDevice, isZFS).
+// For shared-pool filesystems (APFS, ZFS), displayDevice is the pool/container identifier.
+// For real block devices, kernel major:minor (when major != 0) or resolved symlinked block
+// names deduplicate bind mounts and /dev/root vs /dev/nvme0n1p1 or /dev/mapper/* vs /dev/dm-*.
+func partitionDedupeKey(fstype, device, majorMinor, hostRoot string) (dedupeKey, displayDevice string, isZFS bool) {
+	poolKey, zfs := sharedPoolDeviceKey(fstype, device)
+	if zfs || poolKey != device {
+		return poolKey, poolKey, zfs
+	}
+	if mm := strings.TrimSpace(majorMinor); mm != "" {
+		if major, _, ok := strings.Cut(mm, ":"); ok && major != "" && major != "0" {
+			return "devmm:" + mm, device, false
+		}
+	}
+	if strings.HasPrefix(device, "/dev/") && (runtime.GOOS == "linux" || strings.TrimSpace(hostRoot) != "") {
+		if blk := resolveLinuxDeviceToBlockName(device, hostRoot); blk != "" {
+			return "devblk:" + blk, device, false
+		}
+	}
+	return device, device, false
+}
+
 func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, mountpointDirCache map[string]bool, blockTotalCache map[string]uint64) []DiskPartition {
 	seenMountpoints := make(map[string]struct{})
 	seenDevices := make(map[string]struct{})
@@ -1498,6 +1550,7 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 		if device == "" {
 			continue
 		}
+		cleanedMountpoint := filepath.Clean(strings.TrimSpace(candidate.Mountpoint))
 		statPath := strings.TrimSpace(candidate.StatPath)
 		if statPath == "" {
 			statPath = candidate.Mountpoint
@@ -1511,20 +1564,20 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 		}
 		// B-06：只读挂载（ISO、只读镜像卷等）不参与总硬盘口径；只读的根分区
 		// 仍保留（系统盘本身可能被以 ro 挂载）。
-		if candidate.ReadOnly && candidate.Mountpoint != "/" {
+		if candidate.ReadOnly && cleanedMountpoint != "/" {
 			continue
 		}
-		if _, exists := seenMountpoints[candidate.Mountpoint]; exists {
+		if _, exists := seenMountpoints[cleanedMountpoint]; exists {
 			continue
 		}
-		deviceKey, isZFS := sharedPoolDeviceKey(candidate.Fstype, device)
+		deviceKey, displayDevice, isZFS := partitionDedupeKey(candidate.Fstype, device, candidate.MajorMinor, hostRoot)
 		if device != "none" {
 			if _, exists := seenDevices[deviceKey]; exists {
 				if index, ok := sharedPoolEntryIndex[deviceKey]; ok {
 					if isZFS {
 						if _, dupDataset := seenZFSDatasets[device]; !dupDataset {
 							if usageStat, err := statFilesystemUsage(statPath); err == nil {
-								seenMountpoints[candidate.Mountpoint] = struct{}{}
+								seenMountpoints[cleanedMountpoint] = struct{}{}
 								seenZFSDatasets[device] = struct{}{}
 								entry := &diskUsage[index]
 								entry.Used += usageStat.Used
@@ -1536,9 +1589,9 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 							}
 						}
 					}
-					if candidate.Mountpoint == "/" && diskUsage[index].Mountpoint != "/" {
-						diskUsage[index].Device = deviceKey
-						diskUsage[index].Mountpoint = candidate.Mountpoint
+					if cleanedMountpoint == "/" && diskUsage[index].Mountpoint != "/" {
+						diskUsage[index].Device = displayDevice
+						diskUsage[index].Mountpoint = cleanedMountpoint
 					}
 				}
 				continue
@@ -1549,7 +1602,7 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 		if err != nil {
 			continue
 		}
-		seenMountpoints[candidate.Mountpoint] = struct{}{}
+		seenMountpoints[cleanedMountpoint] = struct{}{}
 		if device != "none" {
 			seenDevices[deviceKey] = struct{}{}
 			if isZFS {
@@ -1573,15 +1626,11 @@ func collectPartitionUsageCached(candidates []mountCandidate, hostRoot string, m
 			usageStat.Total = total
 		}
 
-		entryDevice := device
-		if deviceKey != device {
-			entryDevice = deviceKey
-		}
 		if device != "none" {
 			sharedPoolEntryIndex[deviceKey] = len(diskUsage)
 		}
 		diskUsage = append(diskUsage, DiskPartition{
-			Device:      entryDevice,
+			Device:      displayDevice,
 			Mountpoint:  candidate.Mountpoint,
 			Fstype:      usageStat.Fstype,
 			Total:       usageStat.Total,
@@ -1681,15 +1730,26 @@ var skipMountPrefixes = []string{
 
 var skipFilesystems = map[string]struct{}{
 	"proc":        {},
+	"procfs":      {},
+	"linprocfs":   {},
 	"sysfs":       {},
+	"linsysfs":    {},
 	"tmpfs":       {},
 	"devtmpfs":    {},
+	"devfs":       {},
 	"squashfs":    {},
+	"erofs":       {},
+	"cramfs":      {},
 	"overlay":     {},
+	"overlayfs":   {},
+	"unionfs":     {},
 	"aufs":        {},
 	"ramfs":       {},
 	"autofs":      {},
+	"autofs4":     {},
 	"securityfs":  {},
+	"selinuxfs":   {},
+	"efivarfs":    {},
 	"pstore":      {},
 	"hugetlbfs":   {},
 	"configfs":    {},
@@ -1758,7 +1818,7 @@ func shouldSkipPartition(p disk.PartitionStat, statPath string, mountpointDirCac
 		}
 	}
 	fstype := strings.ToLower(p.Fstype)
-	if _, ok := skipFilesystems[fstype]; ok && p.Mountpoint != "/" {
+	if _, ok := skipFilesystems[fstype]; ok && mountpoint != "/" {
 		return true
 	}
 	if strings.HasPrefix(fstype, "fuse.") {
@@ -1858,6 +1918,7 @@ func parseMountInfoFile(path string) ([]hostMount, error) {
 
 	mounts := make([]hostMount, 0)
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -1876,6 +1937,7 @@ func parseMountInfoFile(path string) ([]hostMount, error) {
 			Device:     decodeMountField(right[1]),
 			Mountpoint: decodeMountField(left[4]),
 			Fstype:     decodeMountField(right[0]),
+			MajorMinor: strings.TrimSpace(left[2]),
 		}
 		// B-06：第 6 列为挂载选项（rw / ro,relatime …），从中识别只读挂载。
 		if len(left) >= 6 {
@@ -1898,6 +1960,7 @@ func parseProcMountsFile(path string) ([]hostMount, error) {
 
 	mounts := make([]hostMount, 0)
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for scanner.Scan() {
 		fields := strings.Fields(strings.TrimSpace(scanner.Text()))
 		if len(fields) < 3 {
@@ -2622,7 +2685,9 @@ func parseNVIDIAGPUStats(raw string, includeStatic bool) ([]GPUInfo, error) {
 func runDarwinGPUSample(_ string, includeStatic bool) ([]GPUInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOAccelerator").Output()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-c", "IOAccelerator")
+	cmdutil.HideWindow(cmd)
+	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("采样失败: %w", err)
 	}

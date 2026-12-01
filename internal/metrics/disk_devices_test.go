@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"math"
@@ -1578,14 +1579,16 @@ func TestWindowsVerifiedUnownedAndZeroTotalMountedDrives(t *testing.T) {
 	scanned := []windowsLogicalDriveInfo{
 		// Owned physical drive.
 		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 1_000_000_000_000, Free: 700_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
-		// Verified unowned DRIVE_FIXED with empty DosDevice and custom NTFS label (no hardcoded keyword).
-		{Name: "K:", VolumeName: "我的影音盘", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 1_000_000_000_000, Free: 400_000_000_000},
-		// Verified unowned third-party virtual disk using \Device\HarddiskVolume99 that failed IOCTL.
-		{Name: "H:", VolumeName: "EncryptedVault", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume99`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
-		// Verified unowned virtual disk using non-standard \Device\HarddiskVirtual0.
+		// Program-mounted DRIVE_FIXED with non-Harddisk DosDevice and custom NTFS label (no hardcoded keyword).
+		{Name: "K:", VolumeName: "我的影音盘", FileSystem: "NTFS", DosDevice: `\Device\WinFsp.Disk0`, DriveType: 3, Total: 1_000_000_000_000, Free: 400_000_000_000},
+		// Unowned \Device\HarddiskVolume99 without cloud markers (e.g. Windows dynamic/spanned/Storage Spaces volume whose IOCTL failed) -> must NOT become Cloud.
+		{Name: "H:", VolumeName: "LocalDynamicVol", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume99`, DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
+		// Unowned empty-DosDevice DRIVE_FIXED without cloud markers -> must NOT blindly become Cloud.
+		{Name: "J:", VolumeName: "UnmarkedLocal", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 500_000_000_000, Free: 200_000_000_000},
+		// Program-mounted virtual disk using non-standard \Device\HarddiskVirtual0.
 		{Name: "Q:", VolumeName: "CustomMount", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVirtual0`, DriveType: 3, Total: 200_000_000_000, Free: 100_000_000_000},
-		// Verified unowned DRIVE_REMOVABLE program mount with empty DosDevice.
-		{Name: "U:", VolumeName: "MountTool", FileSystem: "NTFS", DosDevice: "", DriveType: 2, Total: 1_000_000_000_000, Free: 800_000_000_000},
+		// Program-mounted DRIVE_REMOVABLE with Dokan DosDevice.
+		{Name: "U:", VolumeName: "MountTool", FileSystem: "NTFS", DosDevice: `\Device\Dokan_1`, DriveType: 2, Total: 1_000_000_000_000, Free: 800_000_000_000},
 		// Zero-total mounted cloud drive (e.g. quota-less S3/OpenList) with valid volume info -> show in DiskDetails, omit from stats.Disk.
 		{Name: "Z:", VolumeName: "OpenList", FileSystem: "WinFsp", DosDevice: `\Device\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}`, DriveType: 3, Total: 0, Free: 0},
 		{Name: "O:", VolumeName: "S3Mount", FileSystem: "NTFS", DosDevice: "", DriveType: 3, Total: 0, Free: 0},
@@ -1606,7 +1609,7 @@ func TestWindowsVerifiedUnownedAndZeroTotalMountedDrives(t *testing.T) {
 	for _, d := range devices {
 		byName[d.Name] = d
 	}
-	wantPresent := []string{"PhysicalDrive0", "K:", "H:", "Q:", "U:", "Z:", "O:"}
+	wantPresent := []string{"PhysicalDrive0", "K:", "Q:", "U:", "Z:", "O:"}
 	if len(devices) != len(wantPresent) {
 		t.Fatalf("expected %d devices (%v), got %d: %+v", len(wantPresent), wantPresent, len(devices), devices)
 	}
@@ -1615,7 +1618,7 @@ func TestWindowsVerifiedUnownedAndZeroTotalMountedDrives(t *testing.T) {
 			t.Fatalf("missing expected device %q in %+v", name, devices)
 		}
 	}
-	for _, forbidden := range []string{"E:", "F:", "G:", "S:", "V:"} {
+	for _, forbidden := range []string{"E:", "F:", "G:", "H:", "J:", "S:", "V:"} {
 		if _, exists := byName[forbidden]; exists {
 			t.Fatalf("did not expect %q in DiskDetails, got %+v", forbidden, byName[forbidden])
 		}
@@ -1629,15 +1632,15 @@ func TestWindowsVerifiedUnownedAndZeroTotalMountedDrives(t *testing.T) {
 	c := NewCollector("win-unowned", "win-unowned", "", nil)
 	c.setWindowsPhysDriveKeys(reconciled)
 	parts, remoteDevs := collectWindowsMountedRemotePartitionsExcluding(scanned, c.snapshotWindowsPhysDriveKeys())
-	if len(remoteDevs) != 6 {
-		t.Fatalf("expected 6 remote devices (H:, K:, O:, Q:, U:, Z:), got %d: %+v", len(remoteDevs), remoteDevs)
+	if len(remoteDevs) != 5 {
+		t.Fatalf("expected 5 remote devices (K:, O:, Q:, U:, Z:), got %d: %+v", len(remoteDevs), remoteDevs)
 	}
-	if len(parts) != 4 {
-		t.Fatalf("expected 4 non-zero partitions in stats.Disk (H:, K:, Q:, U:), got %d: %+v", len(parts), parts)
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 non-zero partitions in stats.Disk (K:, Q:, U:), got %d: %+v", len(parts), parts)
 	}
 	for _, p := range parts {
-		if p.Mountpoint == "Z:" || p.Mountpoint == "O:" {
-			t.Fatalf("zero-total mounted drive %q must not pollute stats.Disk: %+v", p.Mountpoint, p)
+		if p.Mountpoint == "Z:" || p.Mountpoint == "O:" || p.Mountpoint == "H:" || p.Mountpoint == "J:" {
+			t.Fatalf("unexpected partition %q in stats.Disk remote list: %+v", p.Mountpoint, p)
 		}
 	}
 
@@ -1975,4 +1978,255 @@ func TestWindowsPowerShellFailureAuthoritativeInventoryConsistency(t *testing.T)
 	if len(remoteDevs) != 1 || remoteDevs[0].Name != "Q:" || len(parts) != 1 || parts[0].Mountpoint != "Q:" {
 		t.Fatalf("expected 30s remote sync consistent with PowerShell-failed DiskDetails (only Q:, not H:), got parts=%+v devs=%+v", parts, remoteDevs)
 	}
+}
+
+func TestWindowsSpannedVolumeNeverMisclassifiedAsCloud(t *testing.T) {
+	// 1. Byte-level parser check for Win32 VOLUME_DISK_EXTENTS (x86/x64/ARM64 invariant layout).
+	makeExtentsBuf := func(count uint32, diskNums ...uint32) []byte {
+		buf := make([]byte, 8+len(diskNums)*24)
+		binary.LittleEndian.PutUint32(buf[0:4], count)
+		for i, n := range diskNums {
+			binary.LittleEndian.PutUint32(buf[8+i*24:12+i*24], n)
+		}
+		return buf
+	}
+	bufMulti := makeExtentsBuf(3, 1, 2, 1)
+	nums, needed, ok := parseWindowsVolumeDiskExtents(bufMulti, uint32(len(bufMulti)))
+	if !ok || needed != 3 || len(nums) != 2 || nums[0] != 1 || nums[1] != 2 {
+		t.Fatalf("parseWindowsVolumeDiskExtents multi-disk = (%v, %d, %v), want ([1 2], 3, true)", nums, needed, ok)
+	}
+	// ERROR_MORE_DATA case: header advertises 20 extents, buffer only holds 1.
+	bufOverflow := makeExtentsBuf(20, 1)
+	nums, needed, ok = parseWindowsVolumeDiskExtents(bufOverflow, uint32(len(bufOverflow)))
+	if ok || needed != 20 || len(nums) != 0 {
+		t.Fatalf("parseWindowsVolumeDiskExtents overflow = (%v, %d, %v), want ([], 20, false)", nums, needed, ok)
+	}
+	if nums, needed, ok := parseWindowsVolumeDiskExtents([]byte{1, 0}, 2); ok || needed != 0 || len(nums) != 0 {
+		t.Fatalf("parseWindowsVolumeDiskExtents short buf = (%v, %d, %v), want ([], 0, false)", nums, needed, ok)
+	}
+
+	// 2. Modern Windows (volmgrx.sys) Spanned Volume D: spanning Disk 1 + Disk 2:
+	//    - PowerShell Get-Partition returns no DriveLetter on LDM dynamic disks.
+	//    - QueryDosDevice("D:") returns \Device\HarddiskVolume5.
+	//    - IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS returns [1, 2].
+	psQuery := windowsDiskQueryPayload{
+		PhysicalDisks: []windowsPhysicalDiskPayload{
+			{DeviceID: "0", FriendlyName: "NVMe System", BusType: "17", MediaType: "4", Size: 256_000_000_000, Used: 80_000_000_000, Free: 176_000_000_000, PartTotal: 256_000_000_000, System: true, DriveLetters: windowsStringSlice{"C"}},
+			{DeviceID: "1", FriendlyName: "WDC WD10EZEX", BusType: "11", MediaType: "3", Size: 1_000_000_000_000},
+			{DeviceID: "2", FriendlyName: "ST2000DM008", BusType: "11", MediaType: "3", Size: 2_000_000_000_000},
+		},
+	}
+	scannedWithExtents := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 256_000_000_000, Free: 176_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0, PhysicalDiskNums: []uint32{0}},
+		{Name: "D:", VolumeName: "新加卷", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume5`, DriveType: 3, Total: 3_000_000_000_000, Free: 1_800_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 1, PhysicalDiskNums: []uint32{1, 2}},
+	}
+	reconciled := reconcileWindowsDiskQuery(psQuery, scannedWithExtents, "C")
+	devs := buildWindowsDiskDevices(context.Background(), reconciled, nil, nil, "")
+	if len(devs) != 3 {
+		t.Fatalf("expected only 3 physical disks (no fake Cloud entry for spanned D:), got %d: %+v", len(devs), devs)
+	}
+	for _, d := range devs {
+		if isMountedRemoteDiskType(d.Type) || d.Name == "D:" {
+			t.Fatalf("spanned volume D: must never be misclassified as Cloud/Network: %+v", devs)
+		}
+		if d.Name == "PhysicalDrive1" || d.Name == "PhysicalDrive2" {
+			if d.Used != 0 || d.Total == 0 {
+				t.Fatalf("expected spanned member %s to report physical Total with Used=0, got %+v", d.Name, d)
+			}
+		}
+	}
+	c := NewCollector("win-spanned", "win-spanned", "", nil)
+	c.setWindowsPhysDriveKeys(reconciled)
+	keys, auth, _ := c.snapshotWindowsPhysDriveState()
+	if _, hasD := keys["D:"]; !hasD {
+		t.Fatalf("expected spanned volume D: recorded in windowsPhysDriveKeys, got %v", keys)
+	}
+	parts, remoteDevs := collectWindowsMountedRemotePartitionsWithInventory(scannedWithExtents, keys, auth)
+	if len(parts) != 0 || len(remoteDevs) != 0 {
+		t.Fatalf("expected 0 remote mounts for spanned volume D:, got parts=%+v devs=%+v", parts, remoteDevs)
+	}
+
+	// 3. Even if IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS failed (PhysicalDiskNums=nil) on \Device\HarddiskVolume5
+	//    while PowerShell succeeded (HasAuthoritativePhysicalInventory=true), D: must STILL NOT become Cloud.
+	scannedIOCTLFailed := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 256_000_000_000, Free: 176_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0},
+		{Name: "D:", VolumeName: "新加卷", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume5`, DriveType: 3, Total: 3_000_000_000_000, Free: 1_800_000_000_000},
+	}
+	reconciledNoIOCTL := reconcileWindowsDiskQuery(psQuery, scannedIOCTLFailed, "C")
+	devsNoIOCTL := buildWindowsDiskDevices(context.Background(), reconciledNoIOCTL, nil, nil, "")
+	if len(devsNoIOCTL) != 3 {
+		t.Fatalf("spanned volume D: with failed IOCTL must still NOT be misclassified as Cloud, got %+v", devsNoIOCTL)
+	}
+	c2 := NewCollector("win-spanned-no-ioctl", "win-spanned-no-ioctl", "", nil)
+	c2.setWindowsPhysDriveKeys(reconciledNoIOCTL)
+	keys2, auth2, _ := c2.snapshotWindowsPhysDriveState()
+	parts2, remoteDevs2 := collectWindowsMountedRemotePartitionsWithInventory(scannedIOCTLFailed, keys2, auth2)
+	if len(parts2) != 0 || len(remoteDevs2) != 0 {
+		t.Fatalf("expected 0 remote mounts when IOCTL failed on \\Device\\HarddiskVolume5, got parts=%+v devs=%+v", parts2, remoteDevs2)
+	}
+
+	// 4. Multi-disk \Device\Volume{GUID} spanned volume (2+ extents) is treated as physical spanned,
+	//    while single-mount Dokan/WinFsp \Device\Volume{GUID} remains Cloud.
+	scannedGuidSpannedAndCloud := []windowsLogicalDriveInfo{
+		{Name: "C:", VolumeName: "Windows", FileSystem: "NTFS", DosDevice: `\Device\HarddiskVolume3`, DriveType: 3, Total: 256_000_000_000, Free: 176_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 0, PhysicalDiskNums: []uint32{0}},
+		{Name: "D:", VolumeName: "DataPool", FileSystem: "NTFS", DosDevice: `\Device\Volume{11111111-2222-3333-4444-555555555555}`, DriveType: 3, Total: 3_000_000_000_000, Free: 1_800_000_000_000, HasPhysicalDiskNum: true, PhysicalDiskNum: 1, PhysicalDiskNums: []uint32{1, 2}},
+		{Name: "Z:", VolumeName: "MyCloud", FileSystem: "NTFS", DosDevice: `\Device\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}`, DriveType: 3, Total: 10_000_000_000_000, Free: 9_000_000_000_000},
+	}
+	reconciledMixed := reconcileWindowsDiskQuery(psQuery, scannedGuidSpannedAndCloud, "C")
+	devsMixed := buildWindowsDiskDevices(context.Background(), reconciledMixed, nil, nil, "")
+	if len(devsMixed) != 4 {
+		t.Fatalf("expected 3 physical disks + 1 Cloud drive Z: (not spanned D:), got %d: %+v", len(devsMixed), devsMixed)
+	}
+	var sawZ bool
+	for _, d := range devsMixed {
+		if d.Name == "D:" {
+			t.Fatalf("multi-disk \\Device\\Volume{GUID} spanned volume D: must not appear as Cloud: %+v", devsMixed)
+		}
+		if d.Name == "Z:" && d.Type == "Cloud" {
+			sawZ = true
+		}
+	}
+	if !sawZ {
+		t.Fatalf("expected real Cloud mount Z: preserved in DiskDetails, got %+v", devsMixed)
+	}
+}
+
+func TestParseSmartctlJSONExtendedATADevStatUnitsAndSCSI(t *testing.T) {
+	t.Run("ATA Device Statistics GP Log 0x04 supplies lifetime R/W when 241/242 are absent", func(t *testing.T) {
+		raw := `{
+			"device": { "type": "sat", "protocol": "ATA" },
+			"model_name": "WDC WD40EFZX-68AWUN0",
+			"logical_block_size": 512,
+			"rotation_rate": 5400,
+			"power_on_time": { "hours": 12000 },
+			"ata_device_statistics": {
+				"pages": [
+					{
+						"number": 1,
+						"name": "General Statistics",
+						"table": [
+							{ "name": "Power-on Hours", "value": 12000, "flags": { "valid": true } },
+							{ "name": "Logical Sectors Written", "value": 20000000000, "flags": { "valid": true } },
+							{ "name": "Logical Sectors Read", "value": 50000000000, "flags": { "valid": true } }
+						]
+					}
+				]
+			},
+			"ata_smart_attributes": {
+				"table": [
+					{ "id": 9, "name": "Power_On_Hours", "raw": { "value": 12000, "string": "12000" } }
+				]
+			}
+		}`
+		info, ok := parseSmartctlJSON([]byte(raw))
+		if !ok {
+			t.Fatalf("parseSmartctlJSON failed")
+		}
+		if info.Type != "HDD" {
+			t.Fatalf("expected HDD, got %q", info.Type)
+		}
+		if info.WriteBytes == nil || *info.WriteBytes != 20000000000*512 {
+			t.Fatalf("expected WriteBytes=%d, got %v", uint64(20000000000*512), info.WriteBytes)
+		}
+		if info.ReadBytes == nil || *info.ReadBytes != 50000000000*512 {
+			t.Fatalf("expected ReadBytes=%d, got %v", uint64(50000000000*512), info.ReadBytes)
+		}
+	})
+
+	t.Run("SATA SSD 32MiB / GiB / Crucial 246 / drivedb size hint attributes", func(t *testing.T) {
+		raw32MiB := `{
+			"device": { "type": "sat", "protocol": "ATA" },
+			"model_name": "INTEL SSDSC2KB960G8",
+			"logical_block_size": 512,
+			"rotation_rate": 0,
+			"ata_smart_attributes": {
+				"table": [
+					{ "id": 9, "name": "Power_On_Hours", "raw": { "value": 4500, "string": "4500" } },
+					{ "id": 241, "name": "Host_Writes_32MiB", "raw": { "value": 10000, "string": "10000" } },
+					{ "id": 242, "name": "Host_Reads_32MiB", "raw": { "value": 8000, "string": "8000" } }
+				]
+			}
+		}`
+		info32, ok := parseSmartctlJSON([]byte(raw32MiB))
+		if !ok {
+			t.Fatalf("parseSmartctlJSON 32MiB failed")
+		}
+		const mib32 = uint64(32 * 1024 * 1024)
+		if info32.WriteBytes == nil || *info32.WriteBytes != 10000*mib32 {
+			t.Fatalf("expected 32MiB WriteBytes=%d, got %v", 10000*mib32, info32.WriteBytes)
+		}
+		if info32.ReadBytes == nil || *info32.ReadBytes != 8000*mib32 {
+			t.Fatalf("expected 32MiB ReadBytes=%d, got %v", 8000*mib32, info32.ReadBytes)
+		}
+
+		rawGiB := `{
+			"device": { "type": "sat", "protocol": "ATA" },
+			"model_name": "SanDisk SDSSDH3 1T00",
+			"logical_block_size": 512,
+			"rotation_rate": 0,
+			"ata_smart_attributes": {
+				"table": [
+					{ "id": 241, "name": "Total_Writes_GiB", "raw": { "value": 1500, "string": "1500" } },
+					{ "id": 242, "name": "Total_Reads_GiB", "raw": { "value": 2400, "string": "2400" } }
+				]
+			}
+		}`
+		infoGiB, ok := parseSmartctlJSON([]byte(rawGiB))
+		if !ok {
+			t.Fatalf("parseSmartctlJSON GiB failed")
+		}
+		const gib = uint64(1024 * 1024 * 1024)
+		if infoGiB.WriteBytes == nil || *infoGiB.WriteBytes != 1500*gib {
+			t.Fatalf("expected GiB WriteBytes=%d, got %v", 1500*gib, infoGiB.WriteBytes)
+		}
+		if infoGiB.ReadBytes == nil || *infoGiB.ReadBytes != 2400*gib {
+			t.Fatalf("expected GiB ReadBytes=%d, got %v", 2400*gib, infoGiB.ReadBytes)
+		}
+
+		rawCrucialAndHint := `{
+			"device": { "type": "sat", "protocol": "ATA" },
+			"model_name": "CT1000MX500SSD1",
+			"logical_block_size": 512,
+			"rotation_rate": 0,
+			"ata_smart_attributes": {
+				"table": [
+					{ "id": 246, "name": "Total_LBAs_Written", "raw": { "value": 4000000000, "string": "4000000000" } },
+					{ "id": 242, "name": "Total_LBAs_Read", "raw": { "value": 10000, "string": "10000 [327 GB]" } }
+				]
+			}
+		}`
+		infoCH, ok := parseSmartctlJSON([]byte(rawCrucialAndHint))
+		if !ok {
+			t.Fatalf("parseSmartctlJSON Crucial/hint failed")
+		}
+		if infoCH.WriteBytes == nil || *infoCH.WriteBytes != 4000000000*512 {
+			t.Fatalf("expected Crucial 246 WriteBytes=%d, got %v", uint64(4000000000*512), infoCH.WriteBytes)
+		}
+		if infoCH.ReadBytes == nil || *infoCH.ReadBytes != 327_000_000_000 {
+			t.Fatalf("expected drivedb hint ReadBytes=327GB, got %v", infoCH.ReadBytes)
+		}
+	})
+
+	t.Run("SAS/SCSI error counter log gigabytes_processed string", func(t *testing.T) {
+		rawSCSI := `{
+			"device": { "type": "scsi", "protocol": "SCSI" },
+			"scsi_model_name": "ST12000NM0027",
+			"rotation_rate": 7200,
+			"power_on_time": { "hours": 22000 },
+			"scsi_error_counter_log": {
+				"read": { "gigabytes_processed": "36537.378" },
+				"write": { "gigabytes_processed": "2811.293" }
+			}
+		}`
+		infoSCSI, ok := parseSmartctlJSON([]byte(rawSCSI))
+		if !ok {
+			t.Fatalf("parseSmartctlJSON SCSI failed")
+		}
+		if infoSCSI.ReadBytes == nil || *infoSCSI.ReadBytes != 36537378000000 {
+			t.Fatalf("expected SCSI ReadBytes=36537378000000, got %v", infoSCSI.ReadBytes)
+		}
+		if infoSCSI.WriteBytes == nil || *infoSCSI.WriteBytes != 2811293000000 {
+			t.Fatalf("expected SCSI WriteBytes=2811293000000, got %v", infoSCSI.WriteBytes)
+		}
+	})
 }

@@ -2,7 +2,10 @@ package history
 
 import (
 	"context"
+	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -361,5 +364,211 @@ func TestResourceSampleFromStatsSkipsZeroTotalMemoryError(t *testing.T) {
 	})
 	if !validMem.valid[1] {
 		t.Fatalf("expected memory sample with Total>0 to remain valid")
+	}
+}
+
+func TestResourceDownsampleBucketAlignment(t *testing.T) {
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	stepMs := resourceBucketInterval.Milliseconds()
+
+	if got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(time.Hour).UnixMilli()); got != 0 {
+		t.Fatalf("expected 1h resource range to stay raw (0), got %dms", got)
+	}
+	if got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(8*time.Hour).UnixMilli()); got != 0 {
+		t.Fatalf("expected 8h resource range to stay raw (0), got %dms", got)
+	}
+	for _, tc := range []struct {
+		name string
+		span time.Duration
+	}{
+		{"24h", 24 * time.Hour},
+		{"7d", 7 * 24 * time.Hour},
+		{"30d", 30 * 24 * time.Hour},
+	} {
+		got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(tc.span).UnixMilli())
+		if got <= 0 || got%stepMs != 0 {
+			t.Fatalf("%s: expected positive multiple of %dms, got %dms", tc.name, stepMs, got)
+		}
+		if buckets := tc.span.Milliseconds() / got; buckets > maxPointsPerSeries {
+			t.Fatalf("%s: bucket count %d exceeds cap %d", tc.name, buckets, maxPointsPerSeries)
+		}
+	}
+
+	// Verify metricSeries.observe aligns samples by floor(tsSeconds / bucketSeconds) * bucketSeconds.
+	series := newMetricSeries(60_000)
+	series.observe(121, 10)
+	series.observe(179, 30)
+	series.observe(180, 50)
+	if len(series.buckets) != 2 {
+		t.Fatalf("expected 2 floor-aligned buckets, got %d", len(series.buckets))
+	}
+	if got := series.valueAt(120); got == nil || math.Abs(*got-20) > 1e-6 {
+		t.Fatalf("expected bucket 120 avg=20, got %v", got)
+	}
+	if got := series.valueAt(180); got == nil || math.Abs(*got-50) > 1e-6 {
+		t.Fatalf("expected bucket 180 avg=50, got %v", got)
+	}
+}
+
+func TestHistoryQueriesRespectContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	now := time.Now().UTC()
+
+	ns, err := OpenNetworkStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+	defer ns.Close()
+	if _, err := ns.QueryPublicRange(ctx, "n1", now.Add(-time.Hour), now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("NetworkStore.QueryPublicRange expected context.Canceled, got %v", err)
+	}
+	if _, err := ns.QueryOverviewStats(ctx, "n1", now.Add(-time.Hour), now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("NetworkStore.QueryOverviewStats expected context.Canceled, got %v", err)
+	}
+
+	rs, err := OpenResourceStore(t.TempDir(), 7)
+	if err != nil {
+		t.Fatalf("OpenResourceStore failed: %v", err)
+	}
+	defer rs.Close()
+	if _, err := rs.QueryPublicRange(ctx, "n1", now.Add(-time.Hour), now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ResourceStore.QueryPublicRange expected context.Canceled, got %v", err)
+	}
+	if _, err := rs.QueryResourceStats(ctx, "n1", now.Add(-time.Hour), now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ResourceStore.QueryResourceStats expected context.Canceled, got %v", err)
+	}
+	if _, err := rs.QueryResourceStatsWindows(ctx, "n1", now, []ResourceWindowSpec{{Key: "1h", From: now.Add(-time.Hour)}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ResourceStore.QueryResourceStatsWindows expected context.Canceled, got %v", err)
+	}
+
+	osStore, err := OpenOfflineStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenOfflineStore failed: %v", err)
+	}
+	defer osStore.Close()
+	if _, err := osStore.QueryInsights(ctx, "n1", now, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("OfflineStore.QueryInsights expected context.Canceled, got %v", err)
+	}
+}
+
+func TestNetworkStoreOverviewEnforcesRetentionCutoff(t *testing.T) {
+	store, err := OpenNetworkStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+	defer store.Close()
+
+	to := time.Now().UTC().Truncate(time.Second)
+	cutoff := to.Add(-networkRetentionDays * 24 * time.Hour)
+	oldVal := 500.0
+	freshVal := 20.0
+	if err := store.AppendMigrationSamples([]MigrationSample{
+		{
+			NodeID: "n-ret",
+			Test: metrics.NetworkTestResult{
+				Name: "CF", Type: "icmp", Host: "1.1.1.1",
+				LatencyMs: &oldVal, PacketLoss: 0, Status: "ok",
+				CheckedAt: cutoff.Add(-time.Hour).Unix(),
+			},
+		},
+		{
+			NodeID: "n-ret",
+			Test: metrics.NetworkTestResult{
+				Name: "CF", Type: "icmp", Host: "1.1.1.1",
+				LatencyMs: &freshVal, PacketLoss: 0, Status: "ok",
+				CheckedAt: to.Add(-10 * time.Minute).Unix(),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("AppendMigrationSamples failed: %v", err)
+	}
+
+	overview, err := store.QueryOverviewStats(context.Background(), "n-ret", cutoff.Add(-2*time.Hour), to)
+	if err != nil {
+		t.Fatalf("QueryOverviewStats failed: %v", err)
+	}
+	stats := overview["icmp|1.1.1.1|0|cf"]
+	if stats == nil {
+		t.Fatalf("expected stats entry, got %v", overview)
+	}
+	if stats.AvailSamples != 1 || stats.LatencyCount != 1 || math.Abs(stats.LatencySum-20.0) > 1e-6 {
+		t.Fatalf("expected pre-cutoff sample excluded from overview, got availSamples=%d count=%d sum=%f", stats.AvailSamples, stats.LatencyCount, stats.LatencySum)
+	}
+}
+
+func TestResourceStoreHasNodeHistoryIncludesUnflushedAndCloseRace(t *testing.T) {
+	store, err := OpenResourceStore(t.TempDir(), 7)
+	if err != nil {
+		t.Fatalf("OpenResourceStore failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := store.Observe("n-mem", metrics.NodeStats{
+		CPU:    metrics.CPUInfo{UsagePercent: 15},
+		Memory: metrics.MemInfo{Total: 1024, Used: 512, UsedPercent: 50},
+	}, now); err != nil {
+		t.Fatalf("Observe failed: %v", err)
+	}
+	has, err := store.HasNodeHistory("n-mem")
+	if err != nil {
+		t.Fatalf("HasNodeHistory failed: %v", err)
+	}
+	if !has {
+		t.Fatalf("expected HasNodeHistory=true for unflushed in-memory accumulator")
+	}
+
+	// Race DeleteNode, Clear, SetRetentionDays against Close() under -race.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		_ = store.DeleteNode("n-mem")
+	}()
+	go func() {
+		defer wg.Done()
+		_ = store.Clear()
+	}()
+	go func() {
+		defer wg.Done()
+		store.SetRetentionDays(3)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = store.Close()
+	}()
+	wg.Wait()
+}
+
+func TestOpenTSDBWithRecoveryQuarantinesCorruptionAndPreservesLockedDB(t *testing.T) {
+	root := t.TempDir()
+	// 1. Corrupt head chunk segment -> quarantined to <dir>.corrupt-* and cleanly reopened.
+	corruptDir := filepath.Join(root, "corrupt-net")
+	chunksHeadDir := filepath.Join(corruptDir, "chunks_head")
+	if err := os.MkdirAll(chunksHeadDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(chunksHeadDir, "000001"), []byte("corrupt-head-chunk-header"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	ns, err := OpenNetworkStore(corruptDir)
+	if err != nil {
+		t.Fatalf("expected OpenNetworkStore to recover corrupt TSDB dir, got %v", err)
+	}
+	defer ns.Close()
+
+	matches, err := filepath.Glob(corruptDir + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 quarantine directory, got %v (err=%v)", matches, err)
+	}
+
+	// 2. Non-recoverable open error (active TSDB lock) MUST NOT quarantine the directory.
+	if _, err := OpenNetworkStore(corruptDir); err == nil {
+		t.Fatalf("expected second OpenNetworkStore on locked dir to fail")
+	}
+	matchesAfterLock, err := filepath.Glob(corruptDir + ".corrupt-*")
+	if err != nil || len(matchesAfterLock) != 1 {
+		t.Fatalf("expected lock contention NOT to quarantine active TSDB, got %v (err=%v)", matchesAfterLock, err)
 	}
 }

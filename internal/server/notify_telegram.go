@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -103,31 +104,45 @@ type telegramDeliveryResult struct {
 	err    error
 }
 
-// sendChunkToUsers 并发投递单个分片（沿用 Bot 路径的并发度）：400/401/403/404
-// 视为收件人永久不可达，跳过该收件人；普通/临时错误聚合返回；全部分片收件人都
-// 不可达（零成功）时返回明确错误，避免把“一个都没发出去”当成成功。
+// sendChunkToUsers 使用有界 worker 池并发投递单个分片（最多 telegramSendConcurrency
+// 个 goroutine）：400/401/403/404 视为收件人永久不可达，跳过该收件人；普通/临时错误
+// 聚合返回；全部分片收件人都不可达（零成功）时返回明确错误，避免把“一个都没发出去”当成成功。
 func (n *telegramNotifier) sendChunkToUsers(ctx context.Context, text string) error {
-	// 每个 goroutine 只写自己的结果到带缓冲 channel，不使用共享计数。
+	// 每个 worker 只写结果到带缓冲 channel，不使用共享计数。
+	jobs := make(chan int64, len(n.chatIDs))
 	results := make(chan telegramDeliveryResult, len(n.chatIDs))
-	sem := make(chan struct{}, telegramSendConcurrency)
-	var wg sync.WaitGroup
 	for _, id := range n.chatIDs {
+		jobs <- id
+	}
+	close(jobs)
+
+	workers := min(len(n.chatIDs), telegramSendConcurrency)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func(id int64) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			result := telegramDeliveryResult{chatID: id, status: telegramDeliveryOK}
-			if err := n.sendMessage(ctx, id, text); err != nil {
-				result.err = err
-				result.status = telegramDeliveryError
-				var apiErr *telegramAPIError
-				if errors.As(err, &apiErr) && apiErr.permanent() {
-					result.status = telegramDeliveryPermanent
+			for id := range jobs {
+				if err := ctx.Err(); err != nil {
+					results <- telegramDeliveryResult{
+						chatID: id,
+						status: telegramDeliveryError,
+						err:    fmt.Errorf("telegram 发送已取消: %s", telegramRequestErrorMessage(err)),
+					}
+					continue
 				}
+				result := telegramDeliveryResult{chatID: id, status: telegramDeliveryOK}
+				if err := n.sendMessage(ctx, id, text); err != nil {
+					result.err = err
+					result.status = telegramDeliveryError
+					var apiErr *telegramAPIError
+					if errors.As(err, &apiErr) && apiErr.permanent() {
+						result.status = telegramDeliveryPermanent
+					}
+				}
+				results <- result
 			}
-			results <- result
-		}(id)
+		}()
 	}
 	wg.Wait()
 	close(results)
@@ -200,12 +215,22 @@ func (n *telegramNotifier) sendMessage(ctx context.Context, chatID int64, text s
 		return fmt.Errorf("telegram 发送失败: %s", telegramRequestErrorMessage(err))
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := readResponseBodyLimited(resp.Body)
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return &telegramAPIError{
 			statusCode: resp.StatusCode,
-			err:        fmt.Errorf("telegram 响应错误: %d %s", resp.StatusCode, strings.TrimSpace(string(body))),
+			err:        fmt.Errorf("telegram 返回重定向(%d)，已拒绝跟随重定向", resp.StatusCode),
 		}
+	}
+	if resp.StatusCode >= 300 {
+		body, _ := readResponseBodyLimited(resp.Body)
+		apiErr := &telegramAPIError{
+			statusCode: resp.StatusCode,
+			err:        fmt.Errorf("telegram 响应错误: %d %s", resp.StatusCode, sampleNotifyBody(body)),
+		}
+		if seconds, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); parseErr == nil && seconds > 0 {
+			apiErr.retryAfter = time.Duration(seconds) * time.Second
+		}
+		return apiErr
 	}
 	var result telegramSendResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
@@ -286,8 +311,9 @@ func splitTelegramMessage(text string, limit int, weight func(rune) int) []strin
 					cut += size
 				}
 				if cut == 0 {
-					// 单 rune 转义后仍超限（理论上不可达）：按字节兜底，避免死循环。
-					cut = 1
+					// 单 rune 转义后仍超限（理论上不可达）：按完整 rune 兜底，避免切断 UTF-8 或死循环。
+					_, size := utf8.DecodeRuneInString(line)
+					cut = size
 				}
 				chunks = append(chunks, line[:cut])
 				line = line[cut:]

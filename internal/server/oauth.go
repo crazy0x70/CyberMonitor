@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -109,7 +110,9 @@ func cloneAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
 	return settings
 }
 
-func normalizeAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
+// normalizeAdminAuthFields 仅规范化字段（修剪空白、默认展示名/scopes、白名单去重），
+// 不强制回填 PasswordLoginEnabled，供校验与脱敏密钥合并阶段保留调用方真实意图。
+func normalizeAdminAuthFields(settings AdminAuthSettings) AdminAuthSettings {
 	settings = cloneAdminAuthSettings(settings)
 	settings.GitHub.DisplayName = strings.TrimSpace(settings.GitHub.DisplayName)
 	if settings.GitHub.DisplayName == "" {
@@ -133,7 +136,13 @@ func normalizeAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
 	settings.OIDC.AllowedSubjects = normalizeStringList(settings.OIDC.AllowedSubjects, nil, false)
 	settings.OIDC.AllowedEmails = normalizeEmailList(settings.OIDC.AllowedEmails)
 	settings.OIDC.AllowedEmailDomains = normalizeDomainList(settings.OIDC.AllowedEmailDomains)
+	return settings
+}
 
+// normalizeAdminAuthSettings 规范化字段并附带防锁死兜底：加载旧配置或运行时读取时，
+// 若不存在任何真正可用（已启用且凭据/白名单齐全）的 OAuth/OIDC 提供方，则强制开启密码登录。
+func normalizeAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
+	settings = normalizeAdminAuthFields(settings)
 	if !settings.PasswordLoginEnabled && !adminAuthProviderConfigured(settings) {
 		settings.PasswordLoginEnabled = true
 	}
@@ -141,15 +150,16 @@ func normalizeAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
 }
 
 func redactAdminAuthSettings(settings AdminAuthSettings) AdminAuthSettings {
-	settings = normalizeAdminAuthSettings(settings)
+	// 只规范化字段再清空密钥，不对已脱敏视图做防锁死回填，确保重复脱敏（如 ExportConfig）幂等。
+	settings = normalizeAdminAuthFields(settings)
 	settings.GitHub.ClientSecret = ""
 	settings.OIDC.ClientSecret = ""
 	return settings
 }
 
 func preserveAdminAuthSecrets(next, existing AdminAuthSettings) AdminAuthSettings {
-	next = normalizeAdminAuthSettings(next)
-	existing = normalizeAdminAuthSettings(existing)
+	next = normalizeAdminAuthFields(next)
+	existing = normalizeAdminAuthFields(existing)
 	if strings.TrimSpace(next.GitHub.ClientSecret) == "" && next.GitHub.ClientID == existing.GitHub.ClientID {
 		next.GitHub.ClientSecret = strings.TrimSpace(existing.GitHub.ClientSecret)
 	}
@@ -162,7 +172,7 @@ func preserveAdminAuthSecrets(next, existing AdminAuthSettings) AdminAuthSetting
 }
 
 func validateAdminAuthSettings(settings AdminAuthSettings) error {
-	settings = normalizeAdminAuthSettings(settings)
+	settings = normalizeAdminAuthFields(settings)
 	if settings.GitHub.Enabled {
 		if settings.GitHub.ClientID == "" || settings.GitHub.ClientSecret == "" {
 			return errors.New("github oauth client id and secret required")
@@ -189,11 +199,11 @@ func validateAdminAuthSettings(settings AdminAuthSettings) error {
 }
 
 func adminAuthSettingsEqual(a, b AdminAuthSettings) bool {
-	return reflect.DeepEqual(normalizeAdminAuthSettings(a), normalizeAdminAuthSettings(b))
+	return reflect.DeepEqual(normalizeAdminAuthFields(a), normalizeAdminAuthFields(b))
 }
 
 func adminAuthProviderConfigured(settings AdminAuthSettings) bool {
-	return settings.GitHub.Enabled || settings.OIDC.Enabled
+	return githubOAuthReady(settings.GitHub) || oidcOAuthReady(settings.OIDC)
 }
 
 func oauth2AllowListConfigured(primary, emails, domains []string) bool {
@@ -282,11 +292,18 @@ func buildAdminLoginConfig(store *Store) map[string]any {
 }
 
 func githubOAuthReady(settings OAuth2ProviderSettings) bool {
-	return settings.Enabled && settings.ClientID != "" && settings.ClientSecret != ""
+	return settings.Enabled &&
+		settings.ClientID != "" &&
+		settings.ClientSecret != "" &&
+		oauth2AllowListConfigured(settings.AllowedLogins, settings.AllowedEmails, settings.AllowedEmailDomains)
 }
 
 func oidcOAuthReady(settings OIDCProviderSettings) bool {
-	return settings.Enabled && settings.IssuerURL != "" && settings.ClientID != "" && settings.ClientSecret != ""
+	return settings.Enabled &&
+		validateOIDCIssuerURL(settings.IssuerURL) == nil &&
+		settings.ClientID != "" &&
+		settings.ClientSecret != "" &&
+		oauth2AllowListConfigured(settings.AllowedSubjects, settings.AllowedEmails, settings.AllowedEmailDomains)
 }
 
 func handleAdminOAuthStart(store *Store, jwtSecret string, trustedProxyHeaders bool) http.HandlerFunc {
@@ -308,7 +325,7 @@ func handleAdminOAuthStart(store *Store, jwtSecret string, trustedProxyHeaders b
 		oauthConfig, _, nonce, err := adminOAuthConfigForProvider(r.Context(), providerID, settings, redirectURI)
 		if err != nil {
 			// 不回显原始错误：其可能包含 issuer URL、解析出的内网 IP/端口与 TLS/连接细节。
-			log.Printf("管理员 OAuth start 失败: provider=%s remote=%s err=%v", providerID, r.RemoteAddr, err)
+			log.Printf("管理员 OAuth start 失败: provider=%s client=%s err=%v", providerID, clientIP, err)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": adminOAuthUnavailableMessage})
 			return
 		}
@@ -318,12 +335,20 @@ func handleAdminOAuthStart(store *Store, jwtSecret string, trustedProxyHeaders b
 			return
 		}
 		verifier := oauth2.GenerateVerifier()
+		rawReturnTo := r.URL.Query().Get("return_to")
+		if prefix := forwardedPrefix(r, trustedProxyHeaders); prefix != "" {
+			if rawReturnTo == prefix {
+				rawReturnTo = ""
+			} else if strings.HasPrefix(rawReturnTo, prefix+"/") {
+				rawReturnTo = strings.TrimPrefix(rawReturnTo, prefix)
+			}
+		}
 		payload := adminOAuthStatePayload{
 			Provider:     providerID,
 			State:        state,
 			CodeVerifier: verifier,
 			Nonce:        nonce,
-			ReturnTo:     sanitizeAdminReturnTo(r.URL.Query().Get("return_to"), store.AdminPath()),
+			ReturnTo:     sanitizeAdminReturnTo(rawReturnTo, store.AdminPath()),
 			ExpiresAt:    time.Now().Add(adminOAuthStateTTL).Unix(),
 		}
 		signedState, err := signAdminOAuthState(payload, jwtSecret, store.Credentials().TokenSalt)
@@ -346,13 +371,19 @@ func handleAdminOAuthCallback(store *Store, jwtSecret string, trustedProxyHeader
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		clientIP := clientIPFromRequest(r, trustedProxyHeaders)
+		if !store.allowAgentRate("admin-oauth-callback:"+clientIP, adminOAuthStartRateWindow, adminOAuthStartRateLimit, time.Now(), true) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "请求过于频繁，请稍后再试"})
+			return
+		}
 		payload, err := verifyAdminOAuthStateCookie(r, jwtSecret, store.Credentials().TokenSalt)
 		clearAdminOAuthStateCookie(w, r, trustedProxyHeaders)
 		if err != nil {
 			http.Error(w, "OAuth state invalid", http.StatusUnauthorized)
 			return
 		}
-		if payload.State == "" || payload.State != r.URL.Query().Get("state") {
+		queryState := r.URL.Query().Get("state")
+		if payload.State == "" || subtle.ConstantTimeCompare([]byte(payload.State), []byte(queryState)) != 1 {
 			http.Error(w, "OAuth state mismatch", http.StatusUnauthorized)
 			return
 		}
@@ -367,7 +398,6 @@ func handleAdminOAuthCallback(store *Store, jwtSecret string, trustedProxyHeader
 		}
 
 		settings := normalizeAdminAuthSettings(store.Credentials().AdminAuth)
-		clientIP := clientIPFromRequest(r, trustedProxyHeaders)
 		oauthConfig, provider, _, err := adminOAuthConfigForProvider(r.Context(), payload.Provider, settings, adminOAuthRedirectURI(r, trustedProxyHeaders))
 		if err != nil {
 			log.Printf("管理员 OAuth 回调失败（提供方不可用）: provider=%s client=%s err=%v", payload.Provider, clientIP, err)
@@ -667,6 +697,9 @@ func matchOAuthEmail(identity adminOAuthIdentity, allowedEmails, allowedDomains 
 
 func containsString(values []string, target string) bool {
 	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
 	for _, value := range values {
 		if strings.TrimSpace(value) == target {
 			return true
@@ -787,7 +820,7 @@ func setAdminOAuthStateCookie(w http.ResponseWriter, r *http.Request, value stri
 	cookie := &http.Cookie{
 		Name:     adminOAuthStateCookieName,
 		Value:    value,
-		Path:     "/",
+		Path:     adminCookiePath(r, trustedProxyHeaders),
 		MaxAge:   int(adminOAuthStateTTL.Seconds()),
 		Expires:  time.Now().Add(adminOAuthStateTTL),
 		HttpOnly: true,
@@ -803,7 +836,7 @@ func clearAdminOAuthStateCookie(w http.ResponseWriter, r *http.Request, trustedP
 	cookie := &http.Cookie{
 		Name:     adminOAuthStateCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     adminCookiePath(r, trustedProxyHeaders),
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,

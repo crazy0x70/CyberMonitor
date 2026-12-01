@@ -108,7 +108,7 @@ func (m *systemUpdateManager) ReserveStart() (*systemUpdateStartReservation, err
 }
 
 func (r *systemUpdateStartReservation) Cancel() {
-	if r == nil || !r.active {
+	if r == nil || r.manager == nil {
 		return
 	}
 	r.manager.mu.Lock()
@@ -120,12 +120,12 @@ func (r *systemUpdateStartReservation) Cancel() {
 }
 
 func (r *systemUpdateStartReservation) Start(info updater.ReleaseInfo, dockerManaged bool, apply func() error) error {
-	if r == nil || !r.active {
+	if r == nil || r.manager == nil {
 		return errSystemUpdateInProgress
 	}
 	m := r.manager
 	m.mu.Lock()
-	if m.updating || !m.starting {
+	if !r.active || m.updating || !m.starting {
 		r.active = false
 		m.mu.Unlock()
 		return errSystemUpdateInProgress
@@ -250,7 +250,14 @@ func (m *systemUpdateManager) refresh(ctx context.Context, force bool) (updater.
 
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), systemUpdateCheckTimeout)
 	defer cancel()
-	info, err := m.client.CheckLatest(checkCtx)
+	info, err := func() (checked updater.ReleaseInfo, checkErr error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				checkErr = fmt.Errorf("检查更新 panic 已恢复: %v", rec)
+			}
+		}()
+		return m.client.CheckLatest(checkCtx)
+	}()
 	checkedAt := time.Now()
 	m.mu.Lock()
 	defer func() {

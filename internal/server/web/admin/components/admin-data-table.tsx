@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { LayerCard, Table } from "@cloudflare/kumo";
+import { CaretRightIcon } from "@phosphor-icons/react";
 
 import { cn } from "@/lib/utils";
 
@@ -31,29 +32,24 @@ type AdminDataTableProps<Row> = {
   // 覆盖 <table> 自身样式，典型用途：列宽之和较大的表格在窄屏下声明更大的最小宽度。
   tableClassName?: string;
 
-  // A-05：作用于表格外层滚动容器（默认 w-full max-md:overflow-x-auto 的 div），
-  // 典型用途：卡片高度受控时声明 h-full overflow-y-auto 让表格在卡片内滚动。
+  // 作用于表格外层滚动容器，典型用途：卡片高度受控时声明 h-full overflow-y-auto 让表格在卡片内滚动。
   scrollClassName?: string;
 
-  // A-05：为 th 显式声明 sticky top-0 z-[1] 与表头背景（现有 th 样式已含吸顶
-  // 玻璃底；传入时 z 层收敛为 z-[1]，供内部滚动容器场景使用）。
+  // 内部滚动容器场景下将 sticky th 的 z-index 收敛为 z-[1]。
   stickyHeader?: boolean;
 
   fixed?: boolean;
   showRowChevron?: boolean;
 };
 
-// A-09 第 5/6 条：状态徽标（在线 / 离线 / 未配置 / 日志等级）共用一套规格 ——
-// 高 20px、--r-full、左右 8px、11px/600、前置 6px 圆点（bg-current 跟随文字色）、无边框。
-// 颜色：在线 ok / 离线 danger / 警告 warn / 信息 accent（小字用 --accent-text 保 AA）/ 调试·未配置中性。
 export type AdminStatusBadgeTone = "ok" | "danger" | "warn" | "accent" | "neutral";
 
 const adminStatusBadgeToneClass: Record<AdminStatusBadgeTone, string> = {
-  ok: "bg-[var(--ok-tint)] text-[var(--ok)]",
-  danger: "bg-[var(--danger-tint)] text-[var(--danger-text)]",
-  warn: "bg-[var(--warn-tint)] text-[var(--warn-text)]",
-  accent: "bg-[var(--accent-tint)] text-[var(--accent-text)]",
-  neutral: "bg-[var(--surface-sunken)] text-[var(--label-2)]",
+  ok: "bg-kumo-success-tint text-kumo-success",
+  danger: "bg-kumo-danger-tint text-kumo-danger",
+  warn: "bg-kumo-warning-tint text-kumo-warning",
+  accent: "bg-kumo-info-tint text-kumo-info",
+  neutral: "bg-kumo-tint text-kumo-default",
 };
 
 export function adminStatusBadgeClass(tone: AdminStatusBadgeTone) {
@@ -83,21 +79,11 @@ export function AdminDataTable<Row>({
   const clickable = Boolean(onRowClick);
   const rowChevron = clickable && showRowChevron;
 
-  // A-05 第 6 条：滚动容器在 scrollHeight > clientHeight + 1 且未滚到底时加
-  // is-scrollable 类（配合恒挂的 [&.is-scrollable]:mask… 做 16px 底部渐隐），
-  // 在 ResizeObserver 与 scroll 事件中更新。默认容器不可纵向滚动，恒不触发。
-  // 无障碍：容器一旦实际可滚动（横向或纵向），axe scrollable-region-focusable 要求
-  // 它能被键盘聚焦。因此同一观测里同步 scrollable 状态，仅在可滚动时授予
-  // tabIndex=0 + role="region"（附带 aria-label），避免不可滚动的表多出空 tab 停靠点。
-  // 观测对象必须同时包含容器与 <table> 本身：容器尺寸被固定时（h-full / max-h 限高、
-  // 或首页卡片绝对定位），数据行晚到只会撑高内容、容器自身尺寸不变，只观测容器会漏掉
-  // 「现在才变成可滚动」这一刻。
-  // 渐隐类也走 state 而非 classList 直改：React 重渲染写回 className 时会把命令式加上的
-  // 类抹掉（时机与 setScrollable 的渲染同步），造成数据到达后恰好在顶部却无渐隐。
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [scrollable, setScrollable] = useState(false);
   const [tailHidden, setTailHidden] = useState(false);
+
   useEffect(() => {
     const el = scrollRef.current;
     const table = tableRef.current;
@@ -125,6 +111,9 @@ export function AdminDataTable<Row>({
   }, []);
 
   const handleRowKeyDown = (event: KeyboardEvent<HTMLTableRowElement>, row: Row, index: number) => {
+    if (event.target !== event.currentTarget) {
+      return;
+    }
     if (event.key !== "Enter" && event.key !== " ") {
       return;
     }
@@ -133,18 +122,7 @@ export function AdminDataTable<Row>({
   };
 
   return (
-    // A-09 第 1 条：表格整体入卡。--surface-raised、--r-lg、--shadow-1、1px --hairline 边。
-    // 说明：不加 overflow-hidden——那会创建滚动容器、令 sticky 表头（第 2 条）失效；
-    // 圆角由表头单元格与末行/空态单元格的自身圆角保证（悬停背景在 td 上，同样被圆角约束）。
-    <div
-      className={cn(
-        "rounded-[var(--r-lg)] border border-[var(--hairline)] bg-[var(--surface-raised)] shadow-[var(--shadow-1)]",
-        className,
-      )}
-    >
-      {/* A-13 第 1 条：w-full 保证表头/表格铺满卡片宽度；thead 的背景落在各 th 上。
-          A-05：scrollClassName 作用于该滚动容器；is-scrollable 由上方 effect 按需
-          切换（尾部仍有内容时显示底部 16px 渐隐）。 */}
+    <LayerCard className={cn("overflow-visible p-0", className)}>
       <div
         ref={scrollRef}
         {...(scrollable
@@ -158,27 +136,31 @@ export function AdminDataTable<Row>({
           "cm-thin-scroll w-full overflow-x-auto",
           "[&.is-scrollable]:[mask-image:linear-gradient(to_bottom,black_calc(100%-16px),transparent)]",
           tailHidden && "is-scrollable",
-          // 可滚动时可用键盘聚焦，沿用现有焦点环（--primary-ring），内缩避免被卡片圆角裁切
           scrollable &&
-            "outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--primary-ring)]",
+            "outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand",
           scrollClassName,
         )}
       >
-        <table
+        <Table
           ref={tableRef}
+          layout={fixed ? "fixed" : "auto"}
           aria-label={ariaLabel}
           className={cn(
-            "w-full border-separate border-spacing-0 text-sm",
-            fixed && "table-fixed max-md:min-w-[44rem]",
+            "border-separate border-spacing-0 text-sm",
+            "[&_th]:h-9 [&_th]:border-b [&_th]:border-kumo-hairline [&_th]:bg-kumo-elevated [&_th]:px-3 [&_th]:py-0 [&_th]:text-xs [&_th]:font-medium [&_th]:whitespace-nowrap [&_th]:text-kumo-subtle",
+            "[&_td]:px-3 [&_td]:py-3.5",
+            fixed && "max-md:min-w-[44rem]",
             tableClassName,
           )}
         >
-          <thead>
-            <tr>
+          <Table.Header
+            sticky
+            className={stickyHeader ? "[&_th]:z-[1]" : "[&_th]:z-10"}
+          >
+            <Table.Row className="even:bg-transparent">
               {columns.map((column) => (
-                <th
+                <Table.Head
                   key={column.key}
-                  scope="col"
                   style={
                     column.width
                       ? { width: column.width }
@@ -187,57 +169,41 @@ export function AdminDataTable<Row>({
                         : undefined
                   }
                   className={cn(
-                    // A-09 第 2 条：36px 高、--t-caption、--label-3、下边 1px --hairline。
-                    // 吸顶（sticky top-0）：玻璃条 --mat-bar-bg + --blur-thin——纯 CSS 无法区分
-                    // 「是否已吸顶」，玻璃底常驻（未吸顶时表头下无内容滑过，视觉≈卡内白色表头）。
-                    "sticky top-0 z-10 h-9 border-b border-[var(--hairline)] bg-[var(--mat-bar-bg)] px-3 text-left whitespace-nowrap text-[var(--label-3)] [-webkit-backdrop-filter:var(--blur-thin)] [backdrop-filter:var(--blur-thin)] [font:var(--t-caption)] first:rounded-tl-[var(--r-lg)] first:pl-4 last:rounded-tr-[var(--r-lg)] last:pr-4",
-                    // A-05：stickyHeader 时 z 收敛为 z-[1]（内部滚动容器场景）。
-                    stickyHeader && "z-[1]",
+                    "first:rounded-tl-lg first:pl-4 last:rounded-tr-lg last:pr-4",
                     column.align === "center" && "text-center",
                     column.align === "right" && "text-right",
                   )}
                 >
                   {column.label}
-                </th>
+                </Table.Head>
               ))}
               {rowChevron ? (
-                <th
-                  scope="col"
+                <Table.Head
                   aria-hidden="true"
-                  className={cn(
-                    "sticky top-0 z-10 h-9 w-8 border-b border-[var(--hairline)] bg-[var(--mat-bar-bg)] py-0 pr-4 [-webkit-backdrop-filter:var(--blur-thin)] [backdrop-filter:var(--blur-thin)]",
-                    "rounded-tr-[var(--r-lg)]",
-                    stickyHeader && "z-[1]",
-                  )}
+                  className="w-8 rounded-tr-lg py-0 last:pr-4"
                 />
               ) : null}
-            </tr>
-          </thead>
-          <tbody
+            </Table.Row>
+          </Table.Header>
+          <Table.Body
             className={cn(
-              // A-09 第 3 条：行分隔 1px --hairline，左端缩进 16px（iOS / macOS 分隔线规则）。
-              // 用 tr::after 画线（首列 border 无法只从 16px 处起笔），末行不画。
-              "[&_tr]:relative [&_tr::after]:pointer-events-none [&_tr::after]:absolute [&_tr::after]:-bottom-px [&_tr::after]:left-4 [&_tr::after]:right-0 [&_tr::after]:h-px [&_tr::after]:bg-[var(--hairline)] [&_tr::after]:content-['']",
+              "[&_tr]:relative [&_tr::after]:pointer-events-none [&_tr::after]:absolute [&_tr::after]:-bottom-px [&_tr::after]:left-4 [&_tr::after]:right-0 [&_tr::after]:h-px [&_tr::after]:bg-kumo-hairline [&_tr::after]:content-['']",
               "[&_tr:last-child::after]:content-none",
-              // 末行首/末单元格承接卡片底部圆角（悬停背景在 td 上，圆角对背景生效）
-              "[&_tr:last-child>td:first-child]:rounded-bl-[var(--r-lg)] [&_tr:last-child>td:last-child]:rounded-br-[var(--r-lg)]",
+              "[&_tr:last-child>td:first-child]:rounded-bl-lg [&_tr:last-child>td:last-child]:rounded-br-lg",
             )}
           >
             {rows.length === 0 ? (
-              <tr>
-                <td
+              <Table.Row className="even:bg-transparent">
+                <Table.Cell
                   colSpan={columns.length + (rowChevron ? 1 : 0)}
-                  className={cn(
-                    "px-5 py-12 text-center text-sm text-[var(--label-3)]",
-                    "first:rounded-bl-[var(--r-lg)] last:rounded-br-[var(--r-lg)]",
-                  )}
+                  className="px-5! py-12! text-center text-sm text-kumo-subtle first:rounded-bl-lg last:rounded-br-lg"
                 >
                   {emptyLabel}
-                </td>
-              </tr>
+                </Table.Cell>
+              </Table.Row>
             ) : (
               rows.map((row, index) => (
-                <tr
+                <Table.Row
                   key={rowKey(row, index)}
                   tabIndex={clickable ? 0 : undefined}
                   {...(rowAttributes?.(row, index) || {})}
@@ -246,11 +212,8 @@ export function AdminDataTable<Row>({
                     clickable &&
                       cn(
                         "cursor-pointer outline-none",
-                        // 悬停 / 按下背景落在 td 上（末行圆角由 td 承接）；深色取对称提亮值
-                        "hover:[&>td]:bg-[rgba(0,0,0,0.025)] hover:dark:[&>td]:bg-[rgba(255,255,255,0.05)]",
-                        "active:[&>td]:bg-[rgba(0,0,0,0.05)] active:dark:[&>td]:bg-[rgba(255,255,255,0.10)]",
-                        "focus-visible:[&>td]:bg-[rgba(0,0,0,0.025)] focus-visible:dark:[&>td]:bg-[rgba(255,255,255,0.05)]",
-                        "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--primary-ring)]",
+                        "hover:[&>td]:bg-kumo-tint active:[&>td]:bg-kumo-fill focus-visible:[&>td]:bg-kumo-tint",
+                        "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand",
                       ),
                   )}
                   onClick={clickable ? () => onRowClick?.(row, index) : undefined}
@@ -259,42 +222,39 @@ export function AdminDataTable<Row>({
                   }
                 >
                   {columns.map((column) => (
-                    <td
+                    <Table.Cell
                       key={column.key}
                       className={cn(
-                        // A-09 第 3/4 条：48px 行高（py 14px + 20px 行高）；名称列 14px/500 由列渲染处给出。
-                        // mono 列（IP/版本/时间戳/端点）：.num（--font-data + tabular-nums）13px --label-2。
-                        "whitespace-nowrap px-3 py-[14px] text-left text-sm text-[var(--label-1)]",
+                        "whitespace-nowrap text-left text-sm text-kumo-default",
                         "first:pl-4 last:pr-4",
-                        // 固定布局下列宽固定，内容超宽时裁切在本列内，避免溢出压到相邻列上。
                         fixed && "overflow-hidden text-ellipsis",
                         column.align === "center" && "text-center",
                         column.align === "right" && "text-right",
-                        column.mono && "data-text text-[13px] font-normal text-[var(--label-2)]",
+                        column.mono && "data-text text-[13px] font-normal text-kumo-subtle",
                       )}
                     >
                       {column.render(row, index)}
-                    </td>
+                    </Table.Cell>
                   ))}
                   {rowChevron ? (
-                    <td className="w-8 py-[14px] pr-4 text-right text-[var(--label-4)] transition-colors duration-150 group-hover/row:text-[var(--label-2)]">
-                      <ChevronRight
+                    <Table.Cell className="w-8 text-right text-kumo-inactive transition-colors duration-150 last:pr-4 group-hover/row:text-kumo-subtle">
+                      <CaretRightIcon
                         aria-hidden="true"
                         className="ml-auto h-4 w-4 transition-transform duration-150 group-hover/row:translate-x-0.5"
                       />
-                    </td>
+                    </Table.Cell>
                   ) : null}
-                </tr>
+                </Table.Row>
               ))
             )}
-          </tbody>
-        </table>
+          </Table.Body>
+        </Table>
       </div>
       {footer ? (
-        <div className="flex min-w-0 items-center gap-2 rounded-b-[var(--r-lg)] border-t border-[var(--hairline)] px-4 py-2 text-[12px] text-[var(--label-3)]">
+        <div className="flex min-w-0 items-center gap-2 rounded-b-lg border-t border-kumo-hairline bg-kumo-elevated px-4 py-2 text-xs text-kumo-subtle">
           {footer}
         </div>
       ) : null}
-    </div>
+    </LayerCard>
   );
 }

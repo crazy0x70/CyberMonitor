@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/google/uuid"
@@ -152,44 +153,132 @@ func resolveStableDockerNodeID(hostRoot string) (string, error) {
 }
 
 func readStableHostFingerprint(hostRoot string) (string, error) {
-	root := strings.TrimSpace(hostRoot)
-	if root == "" {
+	root := filepath.Clean(strings.TrimSpace(hostRoot))
+	if root == "" || root == "." {
 		return "", os.ErrNotExist
 	}
 
-	type fingerprintSource struct {
-		label string
-		path  string
-	}
-
-	sources := []fingerprintSource{
-		{label: "machine-id", path: filepath.Join(root, "etc", "machine-id")},
-		{label: "dbus-machine-id", path: filepath.Join(root, "var", "lib", "dbus", "machine-id")},
-		{label: "product-uuid", path: filepath.Join(root, "sys", "class", "dmi", "id", "product_uuid")},
-		{label: "product-serial", path: filepath.Join(root, "sys", "class", "dmi", "id", "product_serial")},
-		{label: "board-serial", path: filepath.Join(root, "sys", "class", "dmi", "id", "board_serial")},
-		{label: "hostname", path: filepath.Join(root, "etc", "hostname")},
-	}
-
-	var readable []string
-	for _, source := range sources {
-		value, err := readTrimmedFile(source.path)
+	readSource := func(relPath string) (string, bool) {
+		value, err := readHostRootTrimmedFile(root, relPath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) {
-				continue
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrInvalid) {
+				log.Printf("机器指纹源 %s 不可读，指纹跳过该源: %v", filepath.Join(root, relPath), err)
 			}
-			log.Printf("机器指纹源 %s 不可读，指纹跳过该源: %v", source.path, err)
-			continue
+			return "", false
 		}
-		readable = append(readable, source.label+"="+value)
+		if isPlaceholderFingerprintValue(value) {
+			return "", false
+		}
+		return value, true
 	}
-	if len(readable) > 0 {
-		return strings.Join(readable, "\n"), nil
+
+	// Tier 1: OS machine-id (world-readable 0444 across root & non-root cm user,
+	// unaffected by hostname renames or enabling/disabling SMART root privileges).
+	if value, ok := readSource(filepath.Join("etc", "machine-id")); ok {
+		return "machine-id=" + value, nil
 	}
+	if value, ok := readSource(filepath.Join("var", "lib", "dbus", "machine-id")); ok {
+		return "machine-id=" + value, nil
+	}
+
+	// Tier 2: hardware DMI identifiers for minimal hosts without machine-id.
+	if value, ok := readSource(filepath.Join("sys", "class", "dmi", "id", "product_uuid")); ok {
+		return "product-uuid=" + value, nil
+	}
+	var serials []string
+	if value, ok := readSource(filepath.Join("sys", "class", "dmi", "id", "product_serial")); ok {
+		serials = append(serials, "product-serial="+value)
+	}
+	if value, ok := readSource(filepath.Join("sys", "class", "dmi", "id", "board_serial")); ok {
+		serials = append(serials, "board-serial="+value)
+	}
+	if len(serials) > 0 {
+		return strings.Join(serials, "\n"), nil
+	}
+
+	// Tier 3: non-generic host hostname as last resort.
+	if value, ok := readSource(filepath.Join("etc", "hostname")); ok && !isGenericHostname(value) {
+		return "hostname=" + value, nil
+	}
+
 	// 全部指纹源不可读时不得用机器无关的占位符生成指纹（不同宿主会哈希出同一
 	// node ID），必须走 os.ErrNotExist → 随机 node id + 告警路径。
 	log.Printf("机器指纹源目录 %s 下无可读指纹源，将退回随机 node id（请检查宿主机目录挂载）", root)
 	return "", os.ErrNotExist
+}
+
+func readHostRootTrimmedFile(hostRoot, relativePath string) (string, error) {
+	resolved, err := resolveHostRootPath(hostRoot, relativePath)
+	if err != nil {
+		return "", err
+	}
+	return readTrimmedFile(resolved)
+}
+
+func resolveHostRootPath(hostRoot, relativePath string) (string, error) {
+	root := filepath.Clean(strings.TrimSpace(hostRoot))
+	if root == "" || root == "." {
+		return "", os.ErrNotExist
+	}
+	current := filepath.Join(root, filepath.Clean(relativePath))
+	for depth := 0; depth < 8; depth++ {
+		current = filepath.Clean(current)
+		rel, err := filepath.Rel(root, current)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", os.ErrPermission
+		}
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		target, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			current = filepath.Join(root, strings.TrimPrefix(filepath.Clean(target), string(filepath.Separator)))
+		} else {
+			current = filepath.Join(filepath.Dir(current), target)
+		}
+	}
+	return "", os.ErrInvalid
+}
+
+func isPlaceholderFingerprintValue(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return true
+	}
+	switch lower {
+	case "none", "n/a", "na", "null", "unknown", "invalid", "uninitialized",
+		"not specified", "not settable", "not present", "not available",
+		"default string", "to be filled by o.e.m.", "to be filled by oem",
+		"system serial number", "system product name", "chassis serial number",
+		"base board serial number", "board serial number", "empty",
+		"00000000-0000-0000-0000-000000000000",
+		"ffffffff-ffff-ffff-ffff-ffffffffffff":
+		return true
+	}
+	allZeroOrF := true
+	for _, r := range lower {
+		if r != '0' && r != 'f' && r != '-' && r != ' ' {
+			allZeroOrF = false
+			break
+		}
+	}
+	return allZeroOrF
+}
+
+func isGenericHostname(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "localhost", "localhost.localdomain", "localhost4", "localhost6":
+		return true
+	default:
+		return false
+	}
 }
 
 func deriveStableNodeIDFromFingerprint(fingerprint string) string {
@@ -200,7 +289,29 @@ func deriveStableNodeIDFromFingerprint(fingerprint string) string {
 }
 
 func loadPersistedAgentToken(filePath string) (string, error) {
-	return readTrimmedFile(filePath)
+	value, err := readTrimmedFile(filePath)
+	if err != nil {
+		return "", err
+	}
+	tightenSecretFileMode(filePath)
+	return value, nil
+}
+
+func tightenSecretFileMode(filePath string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "" {
+		return
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		_ = os.Chmod(trimmed, 0o600)
+	}
 }
 
 func persistAgentToken(filePath, token string) error {
@@ -291,6 +402,10 @@ func writeTrimmedFile(filePath, value string) error {
 		}
 	}()
 
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.WriteString(trimmedValue + "\n"); err != nil {
 		_ = tmp.Close()
 		return err

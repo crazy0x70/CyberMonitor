@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -109,7 +108,10 @@ type ResourceStore struct {
 	// （ingest 早于持久化），分桶与刷新都以这里的「已见最大时间」为准。
 	clock         time.Time
 	retentionDays int
-	closed        bool
+	closed        atomic.Bool
+	// deleteWG 跟踪已脱离 s.mu 正在执行 DB.Delete 的 DeleteNode/Clear 调用，Close 取消
+	// purgeCtx 后等待它们全部退出再关闭 TSDB，避免并发 Delete 与 db.Close 竞争。
+	deleteWG sync.WaitGroup
 	// retentionMu 串行化「应用 TSDB 保留配置 → 更新内存保留期 → 安排清理」这一整段。
 	// ApplyConfig 只保护自己的保留字段，不与其他调用串行化：并发交错（A 写内存 1 天、
 	// B 写内存 30 天并 ApplyConfig(30)、A 再 ApplyConfig(1)）会让内存值与磁盘实际保留
@@ -223,9 +225,6 @@ func OpenResourceStore(dir string, retentionDays int) (*ResourceStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("resource history dir required")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
 
 	days := normalizeResourceRetentionDays(retentionDays)
 	opts := tsdb.DefaultOptions()
@@ -234,7 +233,7 @@ func OpenResourceStore(dir string, retentionDays int) (*ResourceStore, error) {
 	opts.OutOfOrderTimeWindow = 0
 	opts.MaxBytes = resourceMaxBytes
 
-	db, err := tsdb.Open(dir, nil, nil, opts, nil)
+	db, err := openTSDBWithRecovery(dir, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -261,19 +260,22 @@ func (s *ResourceStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	// 严格遵守 retentionMu -> mu 锁顺序：阻断并发的 ApplyConfig/purge 入队，再标记关闭。
+	s.retentionMu.Lock()
 	s.mu.Lock()
-	if s.closed || s.db == nil {
+	if s.closed.Load() || s.db == nil {
 		s.mu.Unlock()
+		s.retentionMu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.closed.Store(true)
 	// 已完成的桶尽力落盘，未完成的桶（仍可能被后续样本补全）直接丢弃。
 	flushErr := s.flushCompletedLocked(time.Now().UTC())
 	s.accumulators = make(map[string]*resourceBucket)
 	db := s.db
 	s.mu.Unlock()
-	// 先取消并停掉后台清理，避免它在数据库关闭后继续 Delete。取消先于等待：
-	// 进行中的 DB.Delete 会等压缩锁，只能靠 context 打断。
+	s.retentionMu.Unlock()
+	// 先取消并停掉后台清理，再等待在途 DeleteNode/Clear 退出，避免在数据库关闭后继续 Delete。
 	s.purgeClose.Do(func() {
 		if s.purgeCancel != nil {
 			s.purgeCancel()
@@ -281,6 +283,7 @@ func (s *ResourceStore) Close() error {
 		close(s.purgeStop)
 		<-s.purgeDone
 	})
+	s.deleteWG.Wait()
 	return errors.Join(flushErr, db.Close())
 }
 
@@ -304,7 +307,7 @@ func (s *ResourceStore) Observe(nodeID string, stats metrics.NodeStats, now time
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilResourceStore
 	}
 
@@ -335,7 +338,7 @@ func (s *ResourceStore) FlushExpired(now time.Time) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return errNilResourceStore
 	}
 	return s.flushCompletedLocked(now)
@@ -378,20 +381,34 @@ func (s *ResourceStore) SyncRetention(latest func() int) error {
 // 才更新内存保留期并安排一次性清理。ApplyConfig 失败时内存值不变（否则巡检会以为
 // 已经生效而不再纠正），返回错误后由下一次巡检重试。
 func (s *ResourceStore) applyRetentionDaysLocked(days int) error {
+	if s.closed.Load() {
+		return errNilResourceStore
+	}
 	if err := s.applyTSDBRetention(days); err != nil {
 		return err
 	}
 	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return errNilResourceStore
+	}
 	previous := s.retentionDays
 	s.retentionDays = days
 	s.mu.Unlock()
 	if days < previous {
 		cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
-		select {
-		case s.purgeCh <- cutoff:
-		default:
-			// 已有清理在排队：block 级淘汰会继续兜底，查询结果也已按新保留期截断。
-			log.Printf("资源历史已有清理任务在排队，跳过本次一次性删除")
+		for {
+			select {
+			case s.purgeCh <- cutoff:
+				return nil
+			case existing := <-s.purgeCh:
+				// 合并更严格的 cutoff（更大时间戳），防止 30d->7d->1d 连续缩短时丢掉 1d 清理。
+				if existing > cutoff {
+					cutoff = existing
+				}
+			case <-s.purgeStop:
+				return nil
+			}
 		}
 	}
 	return nil
@@ -486,7 +503,7 @@ func (s *ResourceStore) DeleteNode(nodeID string) error {
 		return err
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return errNilResourceStore
 	}
@@ -494,7 +511,9 @@ func (s *ResourceStore) DeleteNode(nodeID string) error {
 	delete(s.pending, nodeID)
 	delete(s.committed, nodeID)
 	deleteCtx := s.purgeCtx
+	s.deleteWG.Add(1)
 	s.mu.Unlock()
+	defer s.deleteWG.Done()
 	if deleteCtx == nil {
 		deleteCtx = context.Background()
 	}
@@ -511,7 +530,7 @@ func (s *ResourceStore) Clear() error {
 		return err
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return errNilResourceStore
 	}
@@ -519,7 +538,9 @@ func (s *ResourceStore) Clear() error {
 	s.pending = make(map[string][]*resourceBucket)
 	s.committed = make(map[string]int64)
 	deleteCtx := s.purgeCtx
+	s.deleteWG.Add(1)
 	s.mu.Unlock()
+	defer s.deleteWG.Done()
 	if deleteCtx == nil {
 		deleteCtx = context.Background()
 	}
@@ -527,13 +548,24 @@ func (s *ResourceStore) Clear() error {
 }
 
 func (s *ResourceStore) HasNodeHistory(nodeID string) (bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return false, errNilResourceStore
 	}
 	var err error
 	nodeID, err = NormalizeNodeID(nodeID)
 	if err != nil || nodeID == "" {
 		return false, err
+	}
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return false, errNilResourceStore
+	}
+	_, inAcc := s.accumulators[nodeID]
+	inPending := len(s.pending[nodeID]) > 0
+	s.mu.Unlock()
+	if inAcc || inPending {
+		return true, nil
 	}
 	nameMatcher, err := newMetricNameMatcher(resourceMetricNames)
 	if err != nil {
@@ -550,20 +582,30 @@ func (s *ResourceStore) HasNodeHistory(nodeID string) (bool, error) {
 // QueryPublicRange 查询节点在 [from, to] 内的资源历史，按 maxPointsPerSeries 降采样。
 func (s *ResourceStore) QueryPublicRange(ctx context.Context, nodeID string, from, to time.Time) (*ResourceHistoryEntry, error) {
 	entry := NewEmptyResourceHistoryEntry()
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilResourceStore
 	}
 	nodeID = normalizeNodeID(nodeID)
 	if nodeID == "" || to.Before(from) {
 		return entry, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	mint := from.UnixMilli()
 	maxt := to.UnixMilli()
-	bucketMillis := downsampleBucketMillis(mint, maxt)
+	bucketMillis := resourceDownsampleBucketMillis(mint, maxt)
 	cutoffMillis := s.retentionCutoffMillis(to.UTC())
+	queryMint := mint
+	if cutoffMillis > queryMint {
+		queryMint = cutoffMillis
+	}
+	if queryMint > maxt {
+		return entry, nil
+	}
 
-	querier, err := s.db.Querier(mint, maxt)
+	querier, err := s.db.Querier(queryMint, maxt)
 	if err != nil {
 		return nil, err
 	}
@@ -580,17 +622,27 @@ func (s *ResourceStore) QueryPublicRange(ctx context.Context, nodeID string, fro
 
 	accumulator := newResourceAccumulator(bucketMillis)
 	seriesSet := querier.Select(ctx, false, &storage.SelectHints{
-		Start: mint,
+		Start: queryMint,
 		End:   maxt,
 	}, nameMatcher, nodeMatcher)
 	for seriesSet.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		series := seriesSet.At()
 		target := accumulator.seriesFor(series.Labels().Get(labels.MetricName))
 		if target == nil {
 			continue
 		}
 		iterator := series.Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}
@@ -615,17 +667,26 @@ func (s *ResourceStore) QueryPublicRange(ctx context.Context, nodeID string, fro
 // 降采样（那会把桶均值再等权平均，桶内点数不同时结果失真），也不物化原始序列。
 func (s *ResourceStore) QueryResourceStats(ctx context.Context, nodeID string, from, to time.Time) (*ResourceStatsEntry, error) {
 	entry := &ResourceStatsEntry{}
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilResourceStore
 	}
 	nodeID = normalizeNodeID(nodeID)
 	if nodeID == "" || to.Before(from) {
 		return entry, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	mint := from.UnixMilli()
 	maxt := to.UnixMilli()
 	cutoffMillis := s.retentionCutoffMillis(to.UTC())
+	if cutoffMillis > mint {
+		mint = cutoffMillis
+	}
+	if mint > maxt {
+		return entry, nil
+	}
 
 	querier, err := s.db.Querier(mint, maxt)
 	if err != nil {
@@ -656,7 +717,14 @@ func (s *ResourceStore) QueryResourceStats(ctx context.Context, nodeID string, f
 			continue
 		}
 		iterator := series.Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}
@@ -689,12 +757,15 @@ type ResourceWindowSpec struct {
 // 供 AI 快照一次扫描 7d 同步推导 1h / 24h / 7d 窗口。
 func (s *ResourceStore) QueryResourceStatsWindows(ctx context.Context, nodeID string, to time.Time, windows []ResourceWindowSpec) (map[string]*ResourceStatsEntry, error) {
 	result := make(map[string]*ResourceStatsEntry, len(windows))
-	if s == nil || s.db == nil {
+	if s == nil || s.db == nil || s.closed.Load() {
 		return nil, errNilResourceStore
 	}
 	nodeID = normalizeNodeID(nodeID)
 	if nodeID == "" || len(windows) == 0 {
 		return result, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	type activeWindow struct {
@@ -727,6 +798,12 @@ func (s *ResourceStore) QueryResourceStatsWindows(ctx context.Context, nodeID st
 	}
 
 	cutoffMillis := s.retentionCutoffMillis(to.UTC())
+	if cutoffMillis > earliestMillis {
+		earliestMillis = cutoffMillis
+	}
+	if earliestMillis > maxt {
+		return result, nil
+	}
 	querier, err := s.db.Querier(earliestMillis, maxt)
 	if err != nil {
 		return nil, err
@@ -760,7 +837,14 @@ func (s *ResourceStore) QueryResourceStatsWindows(ctx context.Context, nodeID st
 			targets[i] = active[i].entry.statsFor(metricName)
 		}
 		iterator := series.Iterator(nil)
+		seen := 0
 		for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+			seen++
+			if seen%ctxCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if valueType != chunkenc.ValFloat {
 				continue
 			}
