@@ -522,12 +522,19 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
   const [probesError, setProbesError] = useState(false);
   const [probesReloadKey, setProbesReloadKey] = useState(0);
 
-  // 页头「实时 · HH:mm:ss」时钟，每秒一跳。
+  // 页头「实时 · HH:mm:ss」时钟，每秒一跳；标签页隐藏时暂停刷新，回到前台立即对齐当前时间。
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setClockText(formatDashboardClock(new Date()));
-    }, 1000);
-    return () => window.clearInterval(timer);
+    const syncClock = () => {
+      if (!document.hidden) {
+        setClockText(formatDashboardClock(new Date()));
+      }
+    };
+    const timer = window.setInterval(syncClock, 1000);
+    document.addEventListener("visibilitychange", syncClock);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncClock);
+    };
   }, []);
 
   // system/status：每 10s；document.hidden 时暂停，切回前台补拉。

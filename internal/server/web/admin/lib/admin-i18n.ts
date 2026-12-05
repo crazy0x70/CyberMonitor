@@ -508,7 +508,10 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["单击复制完整命令，拖拽可自由选择局部内容", "Click to copy the full command. Drag to select part of it."],
   ["服务器管理", "Server management"],
   ["当前还没有节点接入。", "No nodes have connected yet."],
+  ["没有匹配的节点", "No matching nodes"],
+  ["请调整搜索关键词或状态筛选条件。", "Adjust your search query or status filter."],
   ["没有匹配的节点，请调整搜索条件。", "No matching nodes. Adjust the search criteria."],
+  ["复制 Node ID", "Copy Node ID"],
   ["告警已关闭", "Alerts off"],
   ["编辑配置", "Edit configuration"],
   ["最近状态", "Recent status"],
@@ -2172,6 +2175,12 @@ const ADMIN_TEXT_PATTERNS: Array<{
     en: /^Alert rules saved, but saving node settings failed:\s*(.+)$/,
     toZh: (match) =>
       `告警规则已保存，节点设置保存失败：${translateSegment(match[1], "zh-CN")}`,
+  },
+  {
+    zh: /^移除\s+(.+)$/,
+    toEn: (match) => `Remove ${match[1]}`,
+    en: /^Remove\s+(.+)$/,
+    toZh: (match) => `移除 ${match[1]}`,
   },
 ];
 

@@ -67,7 +67,7 @@ import {
   triggerSystemUpdate,
   testAIProvider,
 } from "@/lib/admin-api";
-import type { AdminSocketStatus } from "@/lib/admin-api";
+import type { AdminSocketStatus, AdminSocketStatusDetail } from "@/lib/admin-api";
 import type {
   AIProviderConfig,
   AdminBootPayload,
@@ -168,6 +168,7 @@ const ADMIN_THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
   { value: "light", label: "浅色主题" },
   { value: "dark", label: "深色主题" },
 ];
+const DISCONNECT_BANNER_GRACE_MS = 3000;
 const PAGE_QUERY_KEY = ADMIN_PAGE_QUERY_KEY;
 const PAGE_VALUES = ["dashboard", "servers", "groups", "probes", "settings", "alerts", "ai", "logs"] as const;
 const LoginPage = lazy(() => import("./pages/Login"));
@@ -799,9 +800,14 @@ export default function App() {
   // 节点列表是否已经有一次权威结果（REST 或 WS 快照）。首页的零节点引导只在
   // 确认“确实没有节点”后显示，避免已有节点时因节点请求晚到而闪现引导卡。
   const [nodesLoaded, setNodesLoaded] = useState(false);
-  // 实时连接状态：由 connectAdminSocket 的 onStatus 驱动（connecting / open / closed），
-  // 用于顶部断线横幅与首页实时指示，避免断线时仍显示健康态。
+  // 实时连接状态：由 connectAdminSocket 的 onStatus 驱动（connecting / open / closed）；
+  // 在线静默回收时给 3s 宽限避免横幅闪烁，离线或重连失败时立即提示断线。
   const [socketStatus, setSocketStatus] = useState<AdminSocketStatus>("connecting");
+  const [socketHasOpened, setSocketHasOpened] = useState(false);
+  const [showDisconnectBanner, setShowDisconnectBanner] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(
+    () => typeof navigator !== "undefined" && navigator.onLine === false,
+  );
   const [currentPage, setCurrentPage] = useState<Page>(() => resolveInitialPage());
   // 设置类页面（settings/alerts）的当前分区；其余页面（含 ai 运维助手单页）恒为 null。
   const [currentSection, setCurrentSection] = useState<string | null>(() =>
@@ -826,6 +832,8 @@ export default function App() {
   // 通知告警 / 基础设置页上报的“存在校验错误的分区”，供侧栏子项红点展示（U1-b 第 3 条、F3 第 4 条）。
   const [sectionValidationErrors, setSectionValidationErrors] = useState<AdminSectionErrors>({});
   const socketRef = useRef<{ close: () => void } | null>(null);
+  const socketStatusRef = useRef<AdminSocketStatus>("connecting");
+  const socketDisconnectGraceTimerRef = useRef<number | null>(null);
   const systemUpdatePollRef = useRef<number | null>(null);
   const loadAllRequestRef = useRef(0);
   const systemUpdatePollErrorToastAtRef = useRef(0);
@@ -1387,13 +1395,72 @@ export default function App() {
   }, [token]);
 
   useEffect(() => {
+    const clearDisconnectGraceTimer = () => {
+      if (socketDisconnectGraceTimerRef.current !== null) {
+        window.clearTimeout(socketDisconnectGraceTimerRef.current);
+        socketDisconnectGraceTimerRef.current = null;
+      }
+    };
+
     if (!token) {
+      clearDisconnectGraceTimer();
       socketRef.current?.close();
       socketRef.current = null;
+      socketStatusRef.current = "connecting";
       setSocketStatus("connecting");
+      setSocketHasOpened(false);
+      setShowDisconnectBanner(false);
       return;
     }
+
+    const handleOffline = () => {
+      setBrowserOffline(true);
+      clearDisconnectGraceTimer();
+      if (socketStatusRef.current === "closed") {
+        setShowDisconnectBanner(true);
+      }
+    };
+    const handleOnline = () => {
+      setBrowserOffline(false);
+    };
+    setBrowserOffline(typeof navigator !== "undefined" && navigator.onLine === false);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+
+    const handleSocketStatus = (status: AdminSocketStatus, detail?: AdminSocketStatusDetail) => {
+      socketStatusRef.current = status;
+      setSocketStatus(status);
+      if (status === "open") {
+        clearDisconnectGraceTimer();
+        setSocketHasOpened(true);
+        setShowDisconnectBanner(false);
+        return;
+      }
+      if (status === "connecting") {
+        clearDisconnectGraceTimer();
+        setShowDisconnectBanner(false);
+        return;
+      }
+      const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
+      if (isOfflineNow || detail?.reconnectFailed) {
+        clearDisconnectGraceTimer();
+        setShowDisconnectBanner(true);
+        return;
+      }
+      if (socketDisconnectGraceTimerRef.current === null) {
+        socketDisconnectGraceTimerRef.current = window.setTimeout(() => {
+          socketDisconnectGraceTimerRef.current = null;
+          if (socketStatusRef.current === "closed") {
+            setShowDisconnectBanner(true);
+          }
+        }, DISCONNECT_BANNER_GRACE_MS);
+      }
+    };
+
+    socketStatusRef.current = "connecting";
     setSocketStatus("connecting");
+    setSocketHasOpened(false);
+    setShowDisconnectBanner(false);
     const socket = connectAdminSocket(
       (snapshot) => {
         if (Array.isArray(snapshot.nodes)) {
@@ -1416,10 +1483,13 @@ export default function App() {
           });
         }
       },
-      { onStatus: setSocketStatus },
+      { onStatus: handleSocketStatus },
     );
     socketRef.current = socket;
     return () => {
+      clearDisconnectGraceTimer();
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
       socket.close();
       if (socketRef.current === socket) {
         socketRef.current = null;
@@ -1480,9 +1550,11 @@ export default function App() {
         const data = await saveSettings(payload);
         setSettings(data);
         setPublicSettings((current) => mergePublicSettings(data, current));
-        const nextLocale = normalizeAdminLocale(data.locale);
-        setLocale(nextLocale);
-        writeStoredAdminLocale(nextLocale);
+        if (payload.locale !== undefined) {
+          const nextLocale = normalizeAdminLocale(data.locale);
+          setLocale(nextLocale);
+          writeStoredAdminLocale(nextLocale);
+        }
         setStoredAdminToken("session");
         setToken("session");
         void refreshNodesAfterMutation("设置已保存");
@@ -1688,6 +1760,15 @@ export default function App() {
     [handleLogout, refreshNodesAfterMutation],
   );
 
+  const disconnectBannerVisible = Boolean(token) && (browserOffline || showDisconnectBanner);
+  const effectiveLiveStatus: AdminSocketStatus = disconnectBannerVisible
+    ? "closed"
+    : socketStatus === "closed"
+      ? socketHasOpened
+        ? "open"
+        : "connecting"
+      : socketStatus;
+
   const nodePageContent = useMemo(() => {
     switch (currentPage) {
       case "dashboard":
@@ -1695,7 +1776,7 @@ export default function App() {
           <Suspense fallback={<SectionLoader label={t("正在加载首页…")} variant="dashboard" />}>
             <DashboardPage
               settings={settings}
-              liveStatus={socketStatus}
+              liveStatus={effectiveLiveStatus}
               nodes={nodes}
               nodesLoaded={nodesLoaded}
               onNavigate={navigateToPage}
@@ -1776,7 +1857,7 @@ export default function App() {
     refreshingNodes,
     savingPage,
     settings,
-    socketStatus,
+    effectiveLiveStatus,
     t,
     updateSettings,
   ]);
@@ -2003,8 +2084,8 @@ export default function App() {
                     id="admin-main-content"
                     className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
                   >
-                    {/* 实时连接断开横幅：只在已登录且 socket 非主动关闭时出现；重连成功后自动消失。 */}
-                    {token && socketStatus === "closed" ? (
+                    {/* 实时连接断开横幅：仅在真正断线（离线、重连失败或超过静默重连宽限）时出现；重连成功后自动消失。 */}
+                    {disconnectBannerVisible ? (
                       <Banner
                         role="status"
                         variant="alert"

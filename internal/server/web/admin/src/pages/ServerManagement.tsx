@@ -40,6 +40,7 @@ import {
   adminStatusBadgeClass,
 } from "@/components/admin-data-table";
 import { AdminDrawer } from "@/components/admin-drawer";
+import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminKVField } from "@/components/admin-kv-field";
 import { AdminMetricStrip } from "@/components/admin-metric-strip";
 import { AlertRuleDrawer } from "@/components/alert-rule-drawer";
@@ -1196,6 +1197,12 @@ export default function ServerManagement({
     });
   }, [search, sortedNodeListEntries, statusFilter]);
 
+  const hasActiveNodeFilter = statusFilter !== "all" || Boolean(search.trim());
+  const clearNodeFilters = () => {
+    setStatusFilter("all");
+    setSearch("");
+  };
+
   const configuredAgentEndpoint = settings?.agent_endpoint?.trim() || "";
   const agentEndpointSuggestion = settings?.agent_endpoint_suggestion?.trim() || "";
   // 推断值只用于生成安装命令，不写回设置。
@@ -1267,6 +1274,14 @@ export default function ServerManagement({
   );
 
   useEffect(() => {
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+      copyFeedbackTimerRef.current = null;
+    }
+    setCopiedCommand(false);
+  }, [effectiveReconnectNodeId, installPlatform]);
+
+  useEffect(() => {
     drawerCopySessionRef.current += 1;
     if (drawerCopyFeedbackTimerRef.current !== null) {
       window.clearTimeout(drawerCopyFeedbackTimerRef.current);
@@ -1277,6 +1292,9 @@ export default function ServerManagement({
 
   useEffect(() => {
     if (!editingNode) {
+      agentUpdateRequestSeqRef.current += 1;
+      setRefreshingAgentUpdate(false);
+      setUpdatingAgent(false);
       setForm(null);
       setAgentUpdateInfo(null);
       setSourceConflict(false);
@@ -1295,6 +1313,9 @@ export default function ServerManagement({
     const nextSourceSignature = formSourceSignature(nextForm, testCatalogSignature, alertRulesSignature);
     const currentDraftMatchesIncoming = currentFormSignature === nextDraftSignature;
     if (formInitializationKeyRef.current !== nextKey) {
+      agentUpdateRequestSeqRef.current += 1;
+      setRefreshingAgentUpdate(false);
+      setUpdatingAgent(false);
       setForm(nextForm);
       setAgentUpdateInfo(null);
       setSourceConflict(false);
@@ -1909,7 +1930,15 @@ export default function ServerManagement({
       }
       toast.success("已完成 Agent 版本检查");
     } catch (error) {
-      toast.error(getErrorMessage(error, "检查 Agent 更新失败"));
+      if (
+        agentUpdateRequestSeqRef.current !== requestSeq ||
+        formInitializationKeyRef.current !== requestNodeID
+      ) {
+        return;
+      }
+      if (!(error instanceof AdminApiError && error.status === 401)) {
+        toast.error(getErrorMessage(error, "检查 Agent 更新失败"));
+      }
     } finally {
       if (agentUpdateRequestSeqRef.current === requestSeq) {
         setRefreshingAgentUpdate(false);
@@ -1946,7 +1975,15 @@ export default function ServerManagement({
         published_at: current?.published_at,
       }));
     } catch (error) {
-      toast.error(getErrorMessage(error, "下发 Agent 更新失败"));
+      if (
+        agentUpdateRequestSeqRef.current !== requestSeq ||
+        formInitializationKeyRef.current !== requestNodeID
+      ) {
+        return;
+      }
+      if (!(error instanceof AdminApiError && error.status === 401)) {
+        toast.error(getErrorMessage(error, "下发 Agent 更新失败"));
+      }
     } finally {
       if (agentUpdateRequestSeqRef.current === requestSeq) {
         setUpdatingAgent(false);
@@ -2247,7 +2284,6 @@ export default function ServerManagement({
             ) : null}
             <code
               id={installPlatform === "windows" ? agentInstallWindowsId : agentInstallLinuxId}
-              data-admin-i18n-skip=""
               className={`${adminCodeBlockPanelClass} block w-full cursor-pointer select-text whitespace-pre-wrap break-all transition-colors duration-150 hover:border-kumo-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kumo-brand`}
               tabIndex={0}
               role="button"
@@ -2306,7 +2342,24 @@ export default function ServerManagement({
           rowAttributes={(entry) => ({ "data-node-card-id": entry.nodeId })}
           onRowClick={(entry) => handleOpen(entry.node)}
           emptyLabel={
-            nodes.length === 0 ? "当前还没有节点接入。" : "没有匹配的节点，请调整搜索条件。"
+            hasActiveNodeFilter && nodes.length > 0 ? (
+              <AdminEmptyState
+                icon={<MagnifyingGlassIcon aria-hidden="true" />}
+                title="没有匹配的节点"
+                description="请调整搜索关键词或状态筛选条件。"
+                action={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={clearNodeFilters}
+                  >
+                    清除筛选
+                  </Button>
+                }
+              />
+            ) : (
+              "当前还没有节点接入。"
+            )
           }
         />
       </AdminPanel>
@@ -2830,10 +2883,10 @@ export default function ServerManagement({
                     variant="mono-secondary"
                     truncate={false}
                     className="break-all text-left"
-                    data-admin-i18n-skip=""
+                    value={resolveNodeId(editingNode)}
                     labels={{ copyAction: "复制 Node ID", copied: "已复制" }}
                   >
-                    {resolveNodeId(editingNode)}
+                    <span data-admin-i18n-skip="">{resolveNodeId(editingNode)}</span>
                   </InlineCopyText>
                 </AdminKVField>
                 {installReady && editingNodeIdValue && editingNode.status !== "online" ? (
@@ -3689,6 +3742,7 @@ export default function ServerManagement({
                     <button
                       key={item.value}
                       type="button"
+                      aria-label={`移除 ${item.label}`}
                       className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-kumo-line bg-kumo-base px-2.5 py-1 text-xs font-medium text-kumo-default transition-colors hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
                       disabled={editorInputDisabled}
                       onClick={() => handleRemoveGroupSelection(item.value)}

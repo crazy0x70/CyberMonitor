@@ -686,7 +686,9 @@ export default function ProbeSettings({
     setFormState((current) => ({
       ...current,
       [field]: checked
-        ? [...current[field], value]
+        ? current[field].includes(value)
+          ? current[field]
+          : [...current[field], value]
         : current[field].filter((item) => item !== value),
     }));
     setFormError((current) => (current?.field === "scope" ? null : current));
@@ -1031,6 +1033,9 @@ export default function ProbeSettings({
                   type,
                   port: type === "tcp" ? current.port : "",
                 }));
+                if (type !== "tcp") {
+                  setFormError((current) => (current?.field === "port" ? null : current));
+                }
               }}
             />
           </AdminKVField>

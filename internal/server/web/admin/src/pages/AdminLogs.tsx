@@ -11,7 +11,7 @@ import {
 } from "@/components/admin-data-table";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
-import { fetchAdminLogs } from "@/lib/admin-api";
+import { AdminApiError, fetchAdminLogs } from "@/lib/admin-api";
 import type { AdminLogEntry, AdminLogLevel } from "@/lib/admin-types";
 import { copyTextToClipboard, getErrorMessage } from "@/lib/admin-format";
 import { adminHelpTextClass, adminPageShellClass } from "@/lib/admin-ui";
@@ -61,6 +61,14 @@ function levelBadgeVariant(level: AdminLogEntry["level"]): BadgeVariant {
     default:
       return "secondary";
   }
+}
+
+function formatLogTimestamp(entry: AdminLogEntry) {
+  const date = new Date(entry.timestamp * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return entry.time || "--";
+  }
+  return date.toLocaleString("zh-CN", { hour12: false });
 }
 
 // A-18 第 5 条：时间列拆「日期 subtle / 时间 default」两个 span，仅拆显示不改数据。
@@ -214,7 +222,7 @@ export default function AdminLogs() {
       } catch (error) {
         if (active) {
           setSyncFailed(true);
-          if (!errorNotified) {
+          if (!errorNotified && !(error instanceof AdminApiError && error.status === 401)) {
             toast.error(getErrorMessage(error, "加载日志失败"));
             errorNotified = true;
           }
@@ -385,7 +393,7 @@ export default function AdminLogs() {
           detailEntry ? (
             <span className="inline-flex flex-wrap items-center gap-1.5">
               <span className="data-text">
-                {new Date(detailEntry.timestamp * 1000).toLocaleString("zh-CN", { hour12: false })}
+                {formatLogTimestamp(detailEntry)}
               </span>
               <span aria-hidden="true">·</span>
               <span data-admin-i18n-skip="">{detailEntry.source}</span>
@@ -400,7 +408,7 @@ export default function AdminLogs() {
                 variant="secondary"
                 icon={CopyIcon}
                 onClick={() => {
-                  const text = `${new Date(detailEntry.timestamp * 1000).toLocaleString("zh-CN", { hour12: false })} [${detailEntry.level.toUpperCase()}] ${detailEntry.source}: ${detailEntry.message}`;
+                  const text = `${formatLogTimestamp(detailEntry)} [${detailEntry.level.toUpperCase()}] ${detailEntry.source}: ${detailEntry.message}`;
                   void copyTextToClipboard(text)
                     .then(() => toast.success("日志已复制"))
                     .catch(() => toast.error("复制失败，请手动选择后复制"));

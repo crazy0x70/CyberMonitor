@@ -24,8 +24,12 @@ export function normalizePublicIconURL(value: string | undefined | null) {
 
 export async function copyTextToClipboard(value: string) {
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(value);
-    return;
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch {
+      // Clipboard API 权限被拒或受限上下文失败时回落到 execCommand 复制。
+    }
   }
 
   const textarea = document.createElement("textarea");
@@ -35,11 +39,15 @@ export async function copyTextToClipboard(value: string) {
   textarea.style.opacity = "0";
   textarea.style.pointerEvents = "none";
   document.body.appendChild(textarea);
-  textarea.select();
-  const copied = document.execCommand("copy");
-  textarea.remove();
-  if (!copied) {
-    throw new Error("copy failed");
+  try {
+    textarea.select();
+    textarea.setSelectionRange(0, value.length);
+    const copied = document.execCommand("copy");
+    if (!copied) {
+      throw new Error("copy failed");
+    }
+  } finally {
+    textarea.remove();
   }
 }
 

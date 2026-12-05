@@ -451,15 +451,24 @@ interface AdminSocketConnection {
 // 实时连接状态：主动 close()（页面卸载 / 登出）不回调，只有真正的断开才报 closed。
 export type AdminSocketStatus = "connecting" | "open" | "closed";
 
+export interface AdminSocketStatusDetail {
+  reconnectFailed?: boolean;
+}
+
 interface AdminSocketOptions {
   reconnectDelayMs?: number;
   reconnectMaxDelayMs?: number;
   staleTimeoutMs?: number;
   // 状态回调：connecting（每次尝试建连）/ open / closed（非主动关闭）。
-  onStatus?: (status: AdminSocketStatus) => void;
+  onStatus?: (status: AdminSocketStatus, detail?: AdminSocketStatusDetail) => void;
 }
 
-const DEFAULT_STALE_TIMEOUT_MS = 70000;
+// 服务端每 15s 推送应用层 heartbeat（并对客户端 ping 返回 pong）；45s（3 倍心跳间隔）
+// 未收到任何帧时先发一次 ping 探活，5s 无响应再关闭重连，避免后台节流或睡眠唤醒误杀健康连接。
+const DEFAULT_STALE_TIMEOUT_MS = 45000;
+const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+const WAKE_PROBE_MIN_SILENCE_MS = 5000;
+const STUCK_CONNECTING_TIMEOUT_MS = 8000;
 
 export function connectAdminSocket(
   onSnapshot: (snapshot: Snapshot) => void,
@@ -474,16 +483,21 @@ export function connectAdminSocket(
     1000,
     Number(options.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS),
   );
+  const probeTimeoutMs = Math.min(DEFAULT_PROBE_TIMEOUT_MS, staleTimeoutMs);
   let nextReconnectDelayMs = reconnectDelayMs;
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let staleTimer: ReturnType<typeof setTimeout> | null = null;
+  let probeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastMessageAt = 0;
+  let connectStartedAt = 0;
+  let hasClosedOnce = false;
   let closed = false;
 
   // 回调由调用方提供，抛错（例如已卸载组件）不得中断重连。
-  const emitStatus = (status: AdminSocketStatus) => {
+  const emitStatus = (status: AdminSocketStatus, detail?: AdminSocketStatusDetail) => {
     try {
-      options.onStatus?.(status);
+      options.onStatus?.(status, detail);
     } catch {
       // 状态回调异常不影响建连 / 重连流程，直接忽略。
     }
@@ -496,32 +510,10 @@ export function connectAdminSocket(
     }
   };
 
-  const armStaleTimer = () => {
-    clearStaleTimer();
-    if (closed || !socket) {
-      return;
-    }
-    staleTimer = setTimeout(() => {
-      staleTimer = null;
-      const activeSocket = socket;
-      socket = null;
-      try {
-        activeSocket?.close();
-      } catch {
-        // 关闭已失效的 socket 可能抛错，不影响后续重连。
-      }
-    }, staleTimeoutMs);
-  };
-
-  const handleMessage = (event: MessageEvent) => {
-    armStaleTimer();
-    try {
-      const payload = JSON.parse(event.data) as Snapshot;
-      if (isSnapshotPayload(payload)) {
-        onSnapshot(payload);
-      }
-    } catch {
-      // 解析失败的帧直接丢弃，保持连接与重连逻辑不受影响。
+  const clearProbeTimer = () => {
+    if (probeTimer) {
+      clearTimeout(probeTimer);
+      probeTimer = null;
     }
   };
 
@@ -532,37 +524,208 @@ export function connectAdminSocket(
     }
   };
 
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer) {
+      return;
+    }
+    const delay = nextReconnectDelayMs;
+    nextReconnectDelayMs = reconnectDelayMs === 0
+      ? 0
+      : Math.min(reconnectMaxDelayMs, Math.max(reconnectDelayMs, nextReconnectDelayMs * 2));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const abortAndReconnect = (targetSocket: WebSocket, immediate: boolean) => {
+    if (closed || socket !== targetSocket) {
+      return;
+    }
+    clearStaleTimer();
+    clearProbeTimer();
+    clearReconnectTimer();
+    socket = null;
+    try {
+      targetSocket.close();
+    } catch {
+      // 关闭已失效的 socket 可能抛错，不影响后续重连。
+    }
+    hasClosedOnce = true;
+    emitStatus("closed", { reconnectFailed: false });
+    if (immediate) {
+      nextReconnectDelayMs = reconnectDelayMs;
+      connect();
+      return;
+    }
+    scheduleReconnect();
+  };
+
+  const probeSocket = (targetSocket: WebSocket) => {
+    if (closed || socket !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (probeTimer) {
+      return;
+    }
+    try {
+      targetSocket.send(JSON.stringify({ type: "ping" }));
+    } catch {
+      abortAndReconnect(targetSocket, true);
+      return;
+    }
+    probeTimer = setTimeout(() => {
+      probeTimer = null;
+      abortAndReconnect(targetSocket, true);
+    }, probeTimeoutMs);
+  };
+
+  const armStaleTimer = (targetSocket: WebSocket) => {
+    clearStaleTimer();
+    if (closed || socket !== targetSocket) {
+      return;
+    }
+    staleTimer = setTimeout(() => {
+      staleTimer = null;
+      if (closed || socket !== targetSocket) {
+        return;
+      }
+      if (targetSocket.readyState === WebSocket.OPEN) {
+        probeSocket(targetSocket);
+        return;
+      }
+      abortAndReconnect(targetSocket, true);
+    }, staleTimeoutMs);
+  };
+
+  const handleMessage = (currentSocket: WebSocket, event: MessageEvent) => {
+    if (closed || socket !== currentSocket) {
+      return;
+    }
+    lastMessageAt = Date.now();
+    clearProbeTimer();
+    armStaleTimer(currentSocket);
+    try {
+      const payload = JSON.parse(event.data) as unknown;
+      if (isKeepalivePayload(payload)) {
+        return;
+      }
+      if (isSnapshotPayload(payload)) {
+        onSnapshot(payload);
+      }
+    } catch {
+      // 解析失败的帧直接丢弃，保持连接与重连逻辑不受影响。
+    }
+  };
+
   const connect = () => {
     if (closed) {
       return;
     }
-    socket = new WebSocket(adminSocketURL());
-    socket.addEventListener("open", () => {
+    clearReconnectTimer();
+    clearStaleTimer();
+    clearProbeTimer();
+    let currentSocket: WebSocket;
+    try {
+      currentSocket = new WebSocket(adminSocketURL());
+    } catch {
+      const reconnectFailed = hasClosedOnce;
+      hasClosedOnce = true;
+      emitStatus("closed", { reconnectFailed });
+      scheduleReconnect();
+      return;
+    }
+    let opened = false;
+    socket = currentSocket;
+    connectStartedAt = Date.now();
+
+    currentSocket.addEventListener("open", () => {
+      if (closed || socket !== currentSocket) {
+        return;
+      }
+      opened = true;
+      hasClosedOnce = false;
+      lastMessageAt = Date.now();
       nextReconnectDelayMs = reconnectDelayMs;
-      armStaleTimer();
+      clearProbeTimer();
+      armStaleTimer(currentSocket);
       emitStatus("open");
     });
-    socket.addEventListener("message", handleMessage);
-    socket.addEventListener("close", () => {
+
+    currentSocket.addEventListener("message", (event) => {
+      handleMessage(currentSocket, event);
+    });
+
+    currentSocket.addEventListener("close", () => {
+      if (socket !== currentSocket) {
+        return;
+      }
       clearStaleTimer();
+      clearProbeTimer();
       socket = null;
       // 先通知界面断线，再按退避重连；重连期间保持 closed（不切回
       // connecting），避免断线横幅每次重试闪烁。
       if (!closed) {
-        emitStatus("closed");
-      }
-      if (!closed && !reconnectTimer) {
-        const delay = nextReconnectDelayMs;
-        nextReconnectDelayMs = reconnectDelayMs === 0
-          ? 0
-          : Math.min(reconnectMaxDelayMs, Math.max(reconnectDelayMs, nextReconnectDelayMs * 2));
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          connect();
-        }, delay);
+        const reconnectFailed = !opened && hasClosedOnce;
+        hasClosedOnce = true;
+        emitStatus("closed", { reconnectFailed });
+        scheduleReconnect();
       }
     });
   };
+
+  const recoverConnection = (forceProbe: boolean) => {
+    if (closed) {
+      return;
+    }
+    if (
+      !socket ||
+      socket.readyState === WebSocket.CLOSED ||
+      socket.readyState === WebSocket.CLOSING
+    ) {
+      clearReconnectTimer();
+      clearStaleTimer();
+      clearProbeTimer();
+      socket = null;
+      nextReconnectDelayMs = reconnectDelayMs;
+      connect();
+      return;
+    }
+    if (socket.readyState === WebSocket.CONNECTING) {
+      if (
+        forceProbe ||
+        (connectStartedAt > 0 && Date.now() - connectStartedAt >= STUCK_CONNECTING_TIMEOUT_MS)
+      ) {
+        abortAndReconnect(socket, true);
+      }
+      return;
+    }
+    if (socket.readyState === WebSocket.OPEN) {
+      const silenceMs = lastMessageAt > 0 ? Date.now() - lastMessageAt : Number.POSITIVE_INFINITY;
+      if (forceProbe || silenceMs >= WAKE_PROBE_MIN_SILENCE_MS) {
+        probeSocket(socket);
+      } else {
+        armStaleTimer(socket);
+      }
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      recoverConnection(false);
+    }
+  };
+
+  const handleOnline = () => {
+    recoverConnection(true);
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", handleOnline);
+  }
 
   emitStatus("connecting");
   connect();
@@ -570,13 +733,32 @@ export function connectAdminSocket(
   return {
     close() {
       closed = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleOnline);
+      }
       clearReconnectTimer();
       clearStaleTimer();
+      clearProbeTimer();
       const activeSocket = socket;
       socket = null;
-      activeSocket?.close();
+      try {
+        activeSocket?.close();
+      } catch {
+        // 主动关闭已断连 socket 时忽略异常。
+      }
     },
   };
+}
+
+function isKeepalivePayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const type = (payload as { type?: unknown }).type;
+  return type === "heartbeat" || type === "pong";
 }
 
 function isSnapshotPayload(payload: unknown): payload is Snapshot {

@@ -392,7 +392,9 @@ export function AlertRuleDrawer({
     .map((name) => ({ value: name, label: name }));
   const toggleListValue = (list: string[], value: string, checked: boolean) =>
     checked
-      ? [...list, value]
+      ? list.includes(value)
+        ? list
+        : [...list, value]
       : list.filter((item) => item !== value);
 
   return (
