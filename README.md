@@ -34,7 +34,8 @@
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-server
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- install-server
 ```
 
 Upon completion, the installer prints the status page URL, randomized admin console path, admin username, and one-time initial password. Change the password immediately after first sign-in.
@@ -45,17 +46,25 @@ Upon completion, the installer prints the status page URL, randomized admin cons
 #### Windows (Administrator PowerShell)
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-server
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) install-server
 ```
 
 #### Docker
 
 ```bash
 docker run -d --name cyber-monitor-server --restart=always \
-  -p 25012:25012 -v "$PWD/data:/data" \
+  -p 25012:25012 \
+  -v "$PWD/data:/data" \
   ghcr.io/crazy0x70/cyber-monitor-server:latest
-docker logs cyber-monitor-server                        # Initial username and one-time password
-sudo grep -o '"admin_path": *"[^"]*"' data/state.json    # Randomized admin console path
+
+# View initial admin username and one-time password
+docker logs cyber-monitor-server
+# View the randomized admin console path
+sudo grep -o '"admin_path": *"[^"]*"' data/state.json
 ```
 
 See [server-example.yml](./server-example.yml) for a complete Docker Compose configuration.
@@ -67,46 +76,131 @@ Open **Nodes** in the admin console and click the pre-filled command in the **Qu
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- install-agent \
+    --server-url 'http://YOUR_SERVER:25012' \
+    --agent-token 'YOUR_TOKEN'
 ```
 
 #### Windows (Administrator PowerShell)
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) install-agent `
+  -ServerUrl 'http://YOUR_SERVER:25012' `
+  -AgentToken 'YOUR_TOKEN'
 ```
 
 #### Docker (Linux Hosts)
 
 ```bash
 docker run -d --name cyber-monitor-agent --restart=always \
-  --net=host --pid=host -v /:/host:ro \
-  -e CM_SERVER_URL=http://YOUR_SERVER:25012 -e CM_AGENT_TOKEN=YOUR_TOKEN \
+  --net=host --pid=host \
+  -v /:/host:ro \
+  -v "$PWD/agent-state:/state" \
+  -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+  -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+  -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
 ```
 
-The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. On Linux, non-root users are elevated via `sudo` automatically while `root` runs directly without requiring `sudo`.
+The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. For Linux script installs, non-root users are elevated via `sudo` automatically while `root` runs directly without requiring `sudo`.
+
+- **Pin a fixed `Node ID`**: To assign a fixed custom ID at initial deployment, add `-e CM_NODE_ID='YOUR_NODE_ID'` to the command above (or uncomment `CM_NODE_ID` in [agent-example.yml](./agent-example.yml)).
+- **Identity precedence & persistence**: The Agent resolves node identity in order: `CM_NODE_ID` > `CM_NODE_ID_FILE` > host fingerprint (`/host`). When both `CM_NODE_ID` and `CM_NODE_ID_FILE` are configured, `CM_NODE_ID` is automatically synced into the state file so the node keeps its identity across container recreations and image upgrades.
 
 #### Reconnect an Existing Node After OS Reinstall
 
 When reinstalling an OS or rebinding a host to an existing registered node (preserving its config, groups, alerts, traffic quotas, and time-series history), reuse the node's original `Node ID`:
 
 - **Admin Console One-Click Copy (Recommended)**: Pick the existing node from the selector in **Nodes → Quick Agent onboarding**, or open the offline node's detail drawer to copy its pre-filled reconnect command.
+
 - **Linux / macOS**:
+
   ```bash
   # Fresh install on a reinstalled host bound to an existing Node ID
-  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN' --node-id 'YOUR_NODE_ID'
-  # Rebind an already installed Agent (omit --server-url to reuse the existing config; auto-installs if not yet installed)
-  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN' [--server-url 'http://YOUR_SERVER:25012']
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+    | bash -s -- install-agent \
+      --server-url 'http://YOUR_SERVER:25012' \
+      --agent-token 'YOUR_TOKEN' \
+      --node-id 'YOUR_NODE_ID'
+
+  # Rebind an already-installed Agent to an existing Node ID
+  # Omit --server-url to reuse the existing config; if not yet installed or
+  # changing the server address, append: --server-url 'http://YOUR_SERVER:25012'
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+    | bash -s -- reconnect-agent \
+      --node-id 'YOUR_NODE_ID' \
+      --agent-token 'YOUR_TOKEN'
   ```
+
 - **Windows (Administrator PowerShell)**:
+
   ```powershell
   # Fresh install on a reinstalled host bound to an existing Node ID
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN' -NodeId 'YOUR_NODE_ID'
-  # Rebind an already installed Agent (omit -ServerUrl to reuse the existing config; auto-installs if not yet installed)
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) reconnect-agent -NodeId 'YOUR_NODE_ID' -AgentToken 'YOUR_TOKEN' [-ServerUrl 'http://YOUR_SERVER:25012']
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+  & ([scriptblock]::Create((
+    Invoke-RestMethod -UseBasicParsing `
+      'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+  ))) install-agent `
+    -ServerUrl 'http://YOUR_SERVER:25012' `
+    -AgentToken 'YOUR_TOKEN' `
+    -NodeId 'YOUR_NODE_ID'
+
+  # Rebind an already-installed Agent to an existing Node ID
+  # Omit -ServerUrl to reuse the existing config; if not yet installed or
+  # changing the server address, append: -ServerUrl 'http://YOUR_SERVER:25012'
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+  & ([scriptblock]::Create((
+    Invoke-RestMethod -UseBasicParsing `
+      'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+  ))) reconnect-agent `
+    -NodeId 'YOUR_NODE_ID' `
+    -AgentToken 'YOUR_TOKEN'
   ```
-- **Docker / Standalone Binary**: Pass `-e CM_NODE_ID=YOUR_NODE_ID` in Docker (also persisted into `CM_NODE_ID_FILE` when configured) or `-node-id YOUR_NODE_ID` when running the binary directly.
+
+- **Docker (Fixed Node ID / OS Reinstall or Host Migration Recovery)**: Find the existing node's `Node ID` in **Nodes** or its **Node detail drawer**, then start the container with `-e CM_NODE_ID='YOUR_NODE_ID'`, `-e CM_AGENT_TOKEN='YOUR_TOKEN'`, and the persistent state volume `-v "$PWD/agent-state:/state"` (with `CM_NODE_ID_FILE` and `CM_AGENT_TOKEN_FILE`). `CM_NODE_ID` takes highest precedence and is automatically synced into `CM_NODE_ID_FILE`; the Agent exchanges `CM_AGENT_TOKEN` for that node's dedicated token (automatically refreshing and replacing `/state` even if it previously held another node's token), preserving all config, groups, alerts, traffic quotas, and historical charts.
+
+  `docker run`:
+
+  ```bash
+  # If an older container exists on this host, remove it first:
+  # docker rm -f cyber-monitor-agent
+  docker run -d --name cyber-monitor-agent --restart=always \
+    --net=host --pid=host \
+    -v /:/host:ro \
+    -v "$PWD/agent-state:/state" \
+    -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+    -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+    -e CM_NODE_ID='YOUR_NODE_ID' \
+    -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+    -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
+    ghcr.io/crazy0x70/cyber-monitor-agent:latest
+  ```
+
+  `docker compose` (using [agent-example.yml](./agent-example.yml)):
+
+  ```bash
+  # 1. Uncomment and set in agent-example.yml: CM_NODE_ID: "YOUR_NODE_ID"
+  # 2. Start or recreate the container (set CM_VERSION to latest or e.g. v0.9.5)
+  CM_VERSION=latest \
+  CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  CM_AGENT_TOKEN='YOUR_TOKEN' \
+    docker compose -f agent-example.yml up -d --force-recreate
+  ```
+
+- **Standalone Binary**: Pass `-node-id` when launching the binary directly:
+
+  ```bash
+  ./cyber-monitor-agent \
+    -server-url 'http://YOUR_SERVER:25012' \
+    -agent-token 'YOUR_TOKEN' \
+    -node-id 'YOUR_NODE_ID'
+  ```
 
 ## Upgrade & Uninstall
 
@@ -117,35 +211,84 @@ When reinstalling an OS or rebinding a host to an existing registered node (pres
    - Update all connected agents via **Update all** on the **Nodes** page.
    - Supported on Linux, macOS, and Docker containers with Docker socket access (see [server-example.yml](./server-example.yml)). For Windows, use the upgrade script below.
 2. **Script Upgrade** (preserves configuration and history):
+
    ```bash
-   # Linux / macOS
-   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server   # or: upgrade-agent
-   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server --version v1.2.3
+   # Linux / macOS (replace upgrade-server with upgrade-agent to upgrade the Agent)
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+     | bash -s -- upgrade-server
+
+   # Upgrade to a specific version
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+     | bash -s -- upgrade-server --version v1.2.3
    ```
+
    ```powershell
-   # Windows (Administrator PowerShell)
-   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) upgrade-server   # or: upgrade-agent
+   # Windows (Administrator PowerShell; replace upgrade-server with upgrade-agent for the Agent)
+   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+   & ([scriptblock]::Create((
+     Invoke-RestMethod -UseBasicParsing `
+       'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+   ))) upgrade-server
    ```
+
 3. **Docker Image Upgrade**:
+   - Keep your original `-v "$PWD/data:/data"` volume and environment variables when upgrading the server.
+   - Keep `-v "$PWD/agent-state:/state"` (with `CM_NODE_ID_FILE` and `CM_AGENT_TOKEN_FILE`) or `-e CM_NODE_ID` when upgrading the Agent so it retains the same node identity across image upgrades:
+
    ```bash
+   # Upgrade the server (preserve your original data volume and env vars)
    docker pull ghcr.io/crazy0x70/cyber-monitor-server:latest
    docker rm -f cyber-monitor-server
-   # Re-run your original docker run command with the same volume and env vars
+   docker run -d --name cyber-monitor-server --restart=always \
+     -p 25012:25012 \
+     -v "$PWD/data:/data" \
+     ghcr.io/crazy0x70/cyber-monitor-server:latest
+
+   # Upgrade the Agent (keep the state volume + CM_NODE_ID_FILE, or pass -e CM_NODE_ID)
+   docker pull ghcr.io/crazy0x70/cyber-monitor-agent:latest
+   docker rm -f cyber-monitor-agent
+   docker run -d --name cyber-monitor-agent --restart=always \
+     --net=host --pid=host \
+     -v /:/host:ro \
+     -v "$PWD/agent-state:/state" \
+     -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+     -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+     -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+     -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
+     ghcr.io/crazy0x70/cyber-monitor-agent:latest
    ```
 
 ### Uninstall
 
 ```bash
-# Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-agent
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server              # Removes the data directory
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server --keep-data  # Preserves the data directory
+# Linux / macOS: uninstall the Agent
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-agent
+
+# Linux / macOS: uninstall the server (removes the data directory)
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-server
+
+# Linux / macOS: uninstall the server (preserves the data directory)
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-server --keep-data
 ```
 
 ```powershell
-# Windows (Administrator PowerShell)
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-agent
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-server -KeepData
+# Windows (Administrator PowerShell): uninstall the Agent
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) uninstall-agent
+
+# Windows (Administrator PowerShell): uninstall the server (keeps data; omit -KeepData to delete)
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) uninstall-server `
+  -KeepData
 ```
 
 Omitting arguments launches an interactive menu covering all lifecycle operations (you can also download `one-click.sh` or `one-click.ps1` locally if you prefer running them as standalone files).
@@ -255,7 +398,7 @@ Enable `CM_TRUST_PROXY_HEADERS=true` on the server and point agents' `--server-u
    **A:** ICMP requires raw sockets. Run the agent as `root` (default with the install script) or grant the binary `CAP_NET_RAW`. Use TCP probes in unprivileged environments.
 
 3. **Q: Why does a Docker agent register as a new node after recreating the container?**<br>
-   **A:** Container recreation resets internal container identifiers. Mount the host root (`-v /:/host:ro`) so the agent derives a stable host fingerprint, persist the agent state volume (see [agent-example.yml](./agent-example.yml)), or explicitly set `CM_NODE_ID`.
+   **A:** Without persistent state files, recreating a container discards its internal state. Mount `-v "$PWD/agent-state:/state"` together with `CM_NODE_ID_FILE='/state/.cybermonitor-node-id'` and `CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token'` (alongside `-v /:/host:ro` as a stable host-fingerprint fallback; see [agent-example.yml](./agent-example.yml)), or explicitly pin the identity with `-e CM_NODE_ID='YOUR_NODE_ID'`.
 
 4. **Q: How do I enable physical disk SMART telemetry inside a Docker agent?**<br>
    **A:** Non-root containers cannot query host block devices. To collect SMART power-on hours and lifetime I/O, follow the commented options in [agent-example.yml](./agent-example.yml): mount `-v /dev:/dev:ro`, run with `CM_RUNTIME_USER=root` (or `user: "0:0"`), and add `SYS_RAWIO` (`SYS_ADMIN` is also required by Linux NVMe ioctls).
@@ -279,7 +422,7 @@ Enable `CM_TRUST_PROXY_HEADERS=true` on the server and point agents' `--server-u
     **A:** When **Agent endpoint** is blank, the console derives a temporary URL from your current browser origin (never persisted). If you access the console via loopback, reverse proxy, or an internal address unreachable by agents, configure a reachable **Agent endpoint** under **Settings → Agent onboarding**. In split-port mode (`-public-listen`), the suggestion automatically uses the status page port.
 
 11. **Q: How do I reconnect a server to its existing node after reinstalling the OS without losing configuration or history?**<br>
-    **A:** In the admin console, select the existing node under **Nodes → Quick Agent onboarding** or copy the one-click reconnect command from the offline node's detail drawer. You can also pass the original `Node ID` manually: on Linux/macOS run `one-click.sh install-agent ... --node-id <ID>` or `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>` (also available in interactive menu options `2` / `7`); on Windows run `one-click.ps1 install-agent ... -NodeId <ID>` or `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`; for Docker pass `-e CM_NODE_ID=<ID>`; for standalone binaries pass `-node-id <ID>`.
+    **A:** In the admin console, select the existing node under **Nodes → Quick Agent onboarding** or copy the one-click reconnect command from the offline node's detail drawer. You can also pass the original `Node ID` manually: on Linux/macOS run `one-click.sh install-agent ... --node-id <ID>` or `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>` (also available in interactive menu options `2` / `7`); on Windows run `one-click.ps1 install-agent ... -NodeId <ID>` or `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`; for Docker mount `-v "$PWD/agent-state:/state"` with `CM_NODE_ID_FILE='/state/.cybermonitor-node-id'`, `CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token'`, `-e CM_AGENT_TOKEN='<TOKEN>'`, and `-e CM_NODE_ID='<ID>'` (see [Reconnect an Existing Node After OS Reinstall](#reconnect-an-existing-node-after-os-reinstall) above); for standalone binaries pass `-node-id '<ID>'`.
 
 ## Build from Source
 

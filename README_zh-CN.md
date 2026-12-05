@@ -34,7 +34,8 @@
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-server
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- install-server
 ```
 
 安装完成后，终端将输出公开状态页地址、随机管理后台路径、管理员账号及一次性初始密码，请首次登录后及时修改密码。
@@ -45,17 +46,25 @@ curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts
 #### Windows（以管理员身份运行 PowerShell）
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-server
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) install-server
 ```
 
 #### Docker
 
 ```bash
 docker run -d --name cyber-monitor-server --restart=always \
-  -p 25012:25012 -v "$PWD/data:/data" \
+  -p 25012:25012 \
+  -v "$PWD/data:/data" \
   ghcr.io/crazy0x70/cyber-monitor-server:latest
-docker logs cyber-monitor-server                        # 查看初始账号与一次性密码
-sudo grep -o '"admin_path": *"[^"]*"' data/state.json    # 查看随机管理后台路径
+
+# 查看初始管理员账号与一次性密码
+docker logs cyber-monitor-server
+# 查看随机生成的管理后台路径
+sudo grep -o '"admin_path": *"[^"]*"' data/state.json
 ```
 
 Docker Compose 完整示例见 [server-example.yml](./server-example.yml)。
@@ -67,46 +76,130 @@ Docker Compose 完整示例见 [server-example.yml](./server-example.yml)。
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- install-agent \
+    --server-url 'http://YOUR_SERVER:25012' \
+    --agent-token 'YOUR_TOKEN'
 ```
 
 #### Windows（以管理员身份运行 PowerShell）
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) install-agent `
+  -ServerUrl 'http://YOUR_SERVER:25012' `
+  -AgentToken 'YOUR_TOKEN'
 ```
 
 #### Docker（Linux 宿主机）
 
 ```bash
 docker run -d --name cyber-monitor-agent --restart=always \
-  --net=host --pid=host -v /:/host:ro \
-  -e CM_SERVER_URL=http://YOUR_SERVER:25012 -e CM_AGENT_TOKEN=YOUR_TOKEN \
+  --net=host --pid=host \
+  -v /:/host:ro \
+  -v "$PWD/agent-state:/state" \
+  -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+  -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+  -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
 ```
 
-部署完成后数秒内即可在公开状态页与管理后台查看该节点。Compose 完整配置（含持久化状态卷与可选 SMART 权限配置）见 [agent-example.yml](./agent-example.yml)。Linux 下非 root 用户会自动通过 `sudo` 提权，`root` 用户无需 `sudo` 可直接运行。
+部署完成后数秒内即可在公开状态页与管理后台查看该节点。Compose 完整配置（含持久化状态卷与可选 SMART 权限配置）见 [agent-example.yml](./agent-example.yml)。Linux 脚本部署时非 root 用户会自动通过 `sudo` 提权，`root` 用户无需 `sudo` 可直接运行。
+
+- **固定 `Node ID`**：首次部署即可在上方命令中追加 `-e CM_NODE_ID='YOUR_NODE_ID'`（或在 [agent-example.yml](./agent-example.yml) 中取消 `CM_NODE_ID` 注释）为节点指定自定义固定 ID。
+- **身份优先级与持久化**：Agent 解析节点身份的优先级为 `CM_NODE_ID` > `CM_NODE_ID_FILE` > 宿主机指纹（`/host`）。同时配置 `CM_NODE_ID` 与 `CM_NODE_ID_FILE` 时，Agent 会自动将 `CM_NODE_ID` 同步写入状态文件，容器重建或升级后仍保持同一节点身份。
 
 #### 重装系统 / 重连已有节点
 
 若服务器重装系统或需要重新绑定到已注册节点（保留原有节点配置、分组、告警、流量配额与历史趋势），可直接复用该节点的 `Node ID`：
 
 - **管理后台一键复制（推荐）**：在 **节点管理 → Agent 快速接入** 中选择目标已有节点，或打开对应离线节点的 **节点详情抽屉** 复制重装恢复命令（自动附带原 `Node ID`）。
+
 - **Linux / macOS**：
+
   ```bash
-  # 重装后全新安装并绑定原 Node ID
-  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN' --node-id 'YOUR_NODE_ID'
-  # 已有 Agent 切换/重绑 Node ID（已安装时可省略 --server-url；未安装时自动执行安装）
-  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN' [--server-url 'http://YOUR_SERVER:25012']
+  # 重装系统后全新安装并绑定原 Node ID
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+    | bash -s -- install-agent \
+      --server-url 'http://YOUR_SERVER:25012' \
+      --agent-token 'YOUR_TOKEN' \
+      --node-id 'YOUR_NODE_ID'
+
+  # 已有 Agent 切换/重绑 Node ID
+  # 已安装时可省略 --server-url；未安装或需更改主控地址时追加：
+  # --server-url 'http://YOUR_SERVER:25012'
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+    | bash -s -- reconnect-agent \
+      --node-id 'YOUR_NODE_ID' \
+      --agent-token 'YOUR_TOKEN'
   ```
+
 - **Windows（以管理员身份运行 PowerShell）**：
+
   ```powershell
-  # 重装后全新安装并绑定原 Node ID
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN' -NodeId 'YOUR_NODE_ID'
-  # 已有 Agent 切换/重绑 Node ID（已安装时可省略 -ServerUrl；未安装时自动执行安装）
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) reconnect-agent -NodeId 'YOUR_NODE_ID' -AgentToken 'YOUR_TOKEN' [-ServerUrl 'http://YOUR_SERVER:25012']
+  # 重装系统后全新安装并绑定原 Node ID
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+  & ([scriptblock]::Create((
+    Invoke-RestMethod -UseBasicParsing `
+      'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+  ))) install-agent `
+    -ServerUrl 'http://YOUR_SERVER:25012' `
+    -AgentToken 'YOUR_TOKEN' `
+    -NodeId 'YOUR_NODE_ID'
+
+  # 已有 Agent 切换/重绑 Node ID
+  # 已安装时可省略 -ServerUrl；未安装或需更改主控地址时追加：
+  # -ServerUrl 'http://YOUR_SERVER:25012'
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+  & ([scriptblock]::Create((
+    Invoke-RestMethod -UseBasicParsing `
+      'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+  ))) reconnect-agent `
+    -NodeId 'YOUR_NODE_ID' `
+    -AgentToken 'YOUR_TOKEN'
   ```
-- **Docker / 二进制**：Docker 传入 `-e CM_NODE_ID=YOUR_NODE_ID`（配合 `CM_NODE_ID_FILE` 会持久化写入状态文件）；直接运行二进制时传入 `-node-id YOUR_NODE_ID`。
+
+- **Docker（固定 Node ID / 重装系统或迁移恢复）**：在管理后台 **节点管理** 或目标节点的 **节点详情抽屉** 中找到原 `Node ID`，启动容器时传入 `-e CM_NODE_ID='YOUR_NODE_ID'`、`-e CM_AGENT_TOKEN='YOUR_TOKEN'` 与持久化状态卷 `-v "$PWD/agent-state:/state"`（配合 `CM_NODE_ID_FILE` 与 `CM_AGENT_TOKEN_FILE`）。`CM_NODE_ID` 优先级最高且会自动同步写入 `CM_NODE_ID_FILE`，Agent 会用 `CM_AGENT_TOKEN` 自动换取并落盘该节点的专属凭据（即使 `/state` 中先前存有其他节点的旧凭据，也会在鉴权刷新时自动重新注册替换），完整保留原有配置、分组、告警、流量配额与历史曲线。
+
+  `docker run`：
+
+  ```bash
+  # 若本机已有旧容器，先执行：docker rm -f cyber-monitor-agent
+  docker run -d --name cyber-monitor-agent --restart=always \
+    --net=host --pid=host \
+    -v /:/host:ro \
+    -v "$PWD/agent-state:/state" \
+    -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+    -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+    -e CM_NODE_ID='YOUR_NODE_ID' \
+    -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+    -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
+    ghcr.io/crazy0x70/cyber-monitor-agent:latest
+  ```
+
+  `docker compose`（使用 [agent-example.yml](./agent-example.yml)）：
+
+  ```bash
+  # 1. 先在 agent-example.yml 中取消注释并填入：CM_NODE_ID: "YOUR_NODE_ID"
+  # 2. 启动或重建容器（CM_VERSION 可设为 latest 或指定版本如 v0.9.5）
+  CM_VERSION=latest \
+  CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  CM_AGENT_TOKEN='YOUR_TOKEN' \
+    docker compose -f agent-example.yml up -d --force-recreate
+  ```
+
+- **独立二进制**：直接运行 Agent 二进制时通过 `-node-id` 传入原节点 ID：
+
+  ```bash
+  ./cyber-monitor-agent \
+    -server-url 'http://YOUR_SERVER:25012' \
+    -agent-token 'YOUR_TOKEN' \
+    -node-id 'YOUR_NODE_ID'
+  ```
 
 ## 升级与卸载
 
@@ -117,35 +210,84 @@ docker run -d --name cyber-monitor-agent --restart=always \
    - 在 **节点管理** 中点击 **全部更新** 批量升级所有 Agent。
    - 适用于 Linux、macOS 及已挂载 Docker Socket 的容器部署（参见 [server-example.yml](./server-example.yml)）；Windows 节点请使用下方脚本升级。
 2. **脚本升级**（自动保留现有配置与历史数据）：
+
    ```bash
-   # Linux / macOS
-   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server   # 或 upgrade-agent
-   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server --version v1.2.3
+   # Linux / macOS（升级 Agent 将 upgrade-server 替换为 upgrade-agent）
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+     | bash -s -- upgrade-server
+
+   # 升级至指定版本
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+     | bash -s -- upgrade-server --version v1.2.3
    ```
+
    ```powershell
-   # Windows（以管理员身份运行 PowerShell）
-   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) upgrade-server   # 或 upgrade-agent
+   # Windows（以管理员身份运行 PowerShell；升级 Agent 替换为 upgrade-agent）
+   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+   & ([scriptblock]::Create((
+     Invoke-RestMethod -UseBasicParsing `
+       'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+   ))) upgrade-server
    ```
+
 3. **Docker 镜像升级**：
+   - 升级服务端时保持原有 `-v "$PWD/data:/data"` 数据卷与环境变量；
+   - 升级 Agent 时务必保留 `-v "$PWD/agent-state:/state"`（配合 `CM_NODE_ID_FILE` 与 `CM_AGENT_TOKEN_FILE`）或 `-e CM_NODE_ID`，确保跨镜像升级保持同一节点身份：
+
    ```bash
+   # 升级服务端（保留原数据卷与环境变量）
    docker pull ghcr.io/crazy0x70/cyber-monitor-server:latest
    docker rm -f cyber-monitor-server
-   # 使用原有数据卷与环境变量重新执行 docker run
+   docker run -d --name cyber-monitor-server --restart=always \
+     -p 25012:25012 \
+     -v "$PWD/data:/data" \
+     ghcr.io/crazy0x70/cyber-monitor-server:latest
+
+   # 升级 Agent（保留状态卷与 CM_NODE_ID_FILE，或同时传入原 -e CM_NODE_ID）
+   docker pull ghcr.io/crazy0x70/cyber-monitor-agent:latest
+   docker rm -f cyber-monitor-agent
+   docker run -d --name cyber-monitor-agent --restart=always \
+     --net=host --pid=host \
+     -v /:/host:ro \
+     -v "$PWD/agent-state:/state" \
+     -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+     -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+     -e CM_NODE_ID_FILE='/state/.cybermonitor-node-id' \
+     -e CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token' \
+     ghcr.io/crazy0x70/cyber-monitor-agent:latest
    ```
 
 ### 卸载
 
 ```bash
-# Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-agent
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server              # 同时删除数据目录
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server --keep-data  # 保留数据目录
+# Linux / macOS：卸载 Agent
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-agent
+
+# Linux / macOS：卸载服务端（同时删除数据目录）
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-server
+
+# Linux / macOS：卸载服务端（保留数据目录）
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
+  | bash -s -- uninstall-server --keep-data
 ```
 
 ```powershell
-# Windows（以管理员身份运行 PowerShell）
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-agent
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-server -KeepData
+# Windows（以管理员身份运行 PowerShell）：卸载 Agent
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) uninstall-agent
+
+# Windows（以管理员身份运行 PowerShell）：卸载服务端（保留数据目录；移除 -KeepData 则同时删除）
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+& ([scriptblock]::Create((
+  Invoke-RestMethod -UseBasicParsing `
+    'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'
+))) uninstall-server `
+  -KeepData
 ```
 
 不带参数直接运行将进入交互式管理菜单（如需离线反复使用，也可将 `one-click.sh` 或 `one-click.ps1` 下载至本地执行）。
@@ -255,7 +397,7 @@ server {
    **A：** ICMP 探测依赖原始套接字（Raw Socket）。请以 `root` 权限运行 Agent（一键脚本默认配置），或为 Agent 二进制授予 `CAP_NET_RAW` 能力；非特权环境可使用 TCP 探测替代。
 
 3. **Q：Docker 部署的 Agent 重建容器后为什么会识别为新节点？**<br>
-   **A：** 容器重建会导致容器内部标识变化。请挂载宿主机根目录（`-v /:/host:ro`）以生成稳定的宿主机指纹，并持久化节点身份卷（参考 [agent-example.yml](./agent-example.yml)），或显式指定 `CM_NODE_ID`。
+   **A：** 未持久化状态文件时，容器重建会导致容器内部状态丢失。请挂载持久化状态卷 `-v "$PWD/agent-state:/state"` 并设置 `CM_NODE_ID_FILE='/state/.cybermonitor-node-id'` 与 `CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token'`（同时挂载 `-v /:/host:ro` 作为宿主机指纹回退，完整示例见 [agent-example.yml](./agent-example.yml)），或显式传入 `-e CM_NODE_ID='YOUR_NODE_ID'` 固定节点身份。
 
 4. **Q：Docker 部署的 Agent 如何采集物理硬盘 SMART 信息？**<br>
    **A：** 容器默认以非特权用户运行，无法直接访问宿主机块设备。如需采集通电时长等 SMART 数据，请参考 [agent-example.yml](./agent-example.yml) 挂载 `-v /dev:/dev:ro`，设置 `CM_RUNTIME_USER=root`（或 `user: "0:0"`），并授予 `SYS_RAWIO`（NVMe 硬盘另需 `SYS_ADMIN`）权限。
@@ -279,7 +421,7 @@ server {
     **A：** 未配置 **Agent 对接地址** 时，后台会临时借用当前浏览器的访问地址生成接入命令（不落盘）。若通过反代、本机回环或内网地址访问后台导致被控节点无法连通，请在 **基础设置 → 接入配置** 中填写节点可达的 **Agent 对接地址**。启用分端口模式（`-public-listen`）时，建议地址自动采用状态页端口。
 
 11. **Q：服务器重装系统后，如何用原 Node ID 重新连接已有节点而不丢失历史与配置？**<br>
-    **A：** 在管理后台 **节点管理 → Agent 快速接入** 中选择目标已有节点，或打开该离线节点的 **节点详情抽屉** 一键复制重装恢复命令执行即可；也可手动指定原 `Node ID`：Linux/macOS 使用 `one-click.sh install-agent ... --node-id <ID>` 或 `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>`（交互菜单选项 `2` / `7` 均支持），Windows 使用 `one-click.ps1 install-agent ... -NodeId <ID>` 或 `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`，Docker 传入 `-e CM_NODE_ID=<ID>`，二进制直接运行传入 `-node-id <ID>`。
+    **A：** 在管理后台 **节点管理 → Agent 快速接入** 中选择目标已有节点，或打开该离线节点的 **节点详情抽屉** 一键复制重装恢复命令执行即可；也可手动指定原 `Node ID`：Linux/macOS 使用 `one-click.sh install-agent ... --node-id <ID>` 或 `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>`（交互菜单选项 `2` / `7` 均支持），Windows 使用 `one-click.ps1 install-agent ... -NodeId <ID>` 或 `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`，Docker 挂载 `-v "$PWD/agent-state:/state"` 并配置 `CM_NODE_ID_FILE='/state/.cybermonitor-node-id'`、`CM_AGENT_TOKEN_FILE='/state/.cybermonitor-agent-token'`、`-e CM_AGENT_TOKEN='<TOKEN>'` 与 `-e CM_NODE_ID='<ID>'`（详见上方 [重装系统 / 重连已有节点](#重装系统--重连已有节点)），独立二进制传入 `-node-id '<ID>'`。
 
 ## 从源码构建
 
