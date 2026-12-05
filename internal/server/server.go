@@ -57,7 +57,8 @@ const (
 	wsSendQueueSize                 = 8
 	wsWriteWait                     = 10 * time.Second
 	wsPongWait                      = 60 * time.Second
-	wsPingPeriod                    = (wsPongWait * 9) / 10
+	wsPingPeriod                    = 20 * time.Second
+	wsAppHeartbeatInterval          = 15 * time.Second
 	agentRateSweepInterval          = 5 * time.Minute
 	agentUpdateLeaseDelivery        = 2 * time.Minute
 	agentUpdateLeaseUpdating        = 10 * time.Minute
@@ -617,6 +618,15 @@ func (c *hubClient) writeMessage(msg hubMessage) error {
 	return c.conn.WriteMessage(websocket.TextMessage, msg.payload)
 }
 
+func (c *hubClient) writePing() error {
+	if c == nil || c.conn == nil {
+		return errors.New("websocket 连接不存在")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait))
+}
+
 func (c *hubClient) close() error {
 	if c == nil {
 		return nil
@@ -642,6 +652,11 @@ func (c *hubClient) enqueue(payload []byte, prepared *websocket.PreparedMessage)
 		select {
 		case <-c.done:
 			return false
+		default:
+		}
+		select {
+		case <-c.done:
+			return false
 		case c.send <- msg:
 			return true
 		default:
@@ -653,6 +668,25 @@ func (c *hubClient) enqueue(payload []byte, prepared *websocket.PreparedMessage)
 		default:
 			continue
 		}
+	}
+}
+
+func (c *hubClient) enqueueNonBlocking(payload []byte) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case <-c.done:
+		return false
+	case c.send <- hubMessage{payload: payload}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -994,12 +1028,14 @@ func shutdownHTTPServer(server *http.Server) {
 	_ = server.Shutdown(ctx)
 }
 
-// tickRunner 持有跨 tick 的派生状态（快照摘要、限速回收时间），使单次 tick 可被独立
+// tickRunner 持有跨 tick 的派生状态（快照摘要、心跳时间、限速回收时间），使单次 tick 可被独立
 // 调用与测试。
 type tickRunner struct {
-	lastBalancedDigest string
-	lastAdminDigest    string
-	lastRateSweep      time.Time
+	lastBalancedDigest    string
+	lastAdminDigest       string
+	lastPublicBroadcastAt time.Time
+	lastAdminBroadcastAt  time.Time
+	lastRateSweep         time.Time
 	// F4 评估节奏：expiry 每天本地 09:00（启动后立即一次）、traffic_quota 每分钟。
 	lastExpiryScan      time.Time
 	lastExpiryConfigGen uint64
@@ -1036,14 +1072,27 @@ func (t *tickRunner) runOnce(store *Store, hub *Hub, now time.Time) {
 	// 清理超过保留期的样本；与离线宽限期无关，必须放在它之前。
 	store.FlushResourceHistory(now)
 	store.ReconcileResourceHistoryRetention()
+	var heartbeatPayload []byte
+	getHeartbeatPayload := func() []byte {
+		if heartbeatPayload == nil {
+			heartbeatPayload = marshalWSControlMessage("heartbeat", now)
+		}
+		return heartbeatPayload
+	}
 	if hub.HasVariant(adminVariant) {
-
-		payload, err := json.Marshal(adminStoreSnapshot(store))
+		snapshot, tokenSalt := store.adminSnapshotWithSalt()
+		payload, err := json.Marshal(snapshot)
 		if err != nil {
 			log.Printf("序列化管理端节点快照失败: %v", err)
 		} else if digest := snapshotPayloadDigest(payload); digest != t.lastAdminDigest {
-			hub.BroadcastAdmin(payload, store.Credentials().TokenSalt)
+			hub.BroadcastAdmin(payload, tokenSalt)
 			t.lastAdminDigest = digest
+			t.lastAdminBroadcastAt = now
+		} else if t.lastAdminBroadcastAt.IsZero() || now.Before(t.lastAdminBroadcastAt) {
+			t.lastAdminBroadcastAt = now
+		} else if now.Sub(t.lastAdminBroadcastAt) >= wsAppHeartbeatInterval {
+			hub.BroadcastAdmin(getHeartbeatPayload(), tokenSalt)
+			t.lastAdminBroadcastAt = now
 		}
 	}
 	if hub.HasVariant(publicVariantBalanced) {
@@ -1053,6 +1102,12 @@ func (t *tickRunner) runOnce(store *Store, hub *Hub, now time.Time) {
 		} else if digest := snapshotPayloadDigest(payload); digest != t.lastBalancedDigest {
 			hub.BroadcastVariant(payload, publicVariantBalanced)
 			t.lastBalancedDigest = digest
+			t.lastPublicBroadcastAt = now
+		} else if t.lastPublicBroadcastAt.IsZero() || now.Before(t.lastPublicBroadcastAt) {
+			t.lastPublicBroadcastAt = now
+		} else if now.Sub(t.lastPublicBroadcastAt) >= wsAppHeartbeatInterval {
+			hub.BroadcastVariant(getHeartbeatPayload(), publicVariantBalanced)
+			t.lastPublicBroadcastAt = now
 		}
 	}
 	if store.reconcileProfiles(now) {
@@ -1740,6 +1795,23 @@ type offlineRecoveryCandidate struct {
 }
 
 func (s *Store) ReconcileOfflineTracker(now time.Time) {
+	// 读锁快速路径：所有节点均在线且无活跃离线会话时直接返回，避免每秒 tick 抢占写锁。
+	s.mu.RLock()
+	needsWrite := len(s.offlineSessions) > 0
+	if !needsWrite {
+		threshold := s.offlineAlertThreshold()
+		for _, node := range s.nodes {
+			if now.Sub(node.LastSeen) >= threshold {
+				needsWrite = true
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+	if !needsWrite {
+		return
+	}
+
 	var (
 		needsPersist       bool
 		recoveryCandidates []offlineRecoveryCandidate
@@ -2746,23 +2818,54 @@ func parsePublicHistoryRange(raw string, now time.Time) (string, time.Time, time
 }
 
 func storeSnapshot(s *Store) Snapshot {
-	return buildStoreSnapshot(s, s.Snapshot())
+	snapshot, _ := s.buildSnapshot(false)
+	return snapshot
 }
 
 func adminStoreSnapshot(s *Store) Snapshot {
-	return buildStoreSnapshot(s, s.AdminSnapshot())
+	snapshot, _ := s.buildSnapshot(true)
+	return snapshot
 }
 
-func buildStoreSnapshot(s *Store, nodes []NodeView) Snapshot {
+func (s *Store) adminSnapshotWithSalt() (Snapshot, string) {
+	return s.buildSnapshot(true)
+}
+
+func (s *Store) buildSnapshot(admin bool) (Snapshot, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var nodes []NodeView
+	if admin {
+		nodes = s.snapshotLocked(true)
+	} else {
+		nodes = s.publicSnapshotLocked()
+	}
 	snapshot := Snapshot{
 		Type:        "snapshot",
 		GeneratedAt: time.Now().Unix(),
 		Nodes:       nodes,
-		Groups:      s.SettingsGroups(),
-		GroupTree:   s.SettingsGroupTree(),
-		Settings:    s.PublicSettings(),
+		Groups:      s.settingsGroupsLocked(),
+		GroupTree:   cloneGroupNodes(s.settings.GroupTree),
+		Settings:    s.publicSettingsLocked(),
 	}
-	return snapshot
+	if admin {
+		return snapshot, strings.TrimSpace(s.settings.TokenSalt)
+	}
+	return snapshot, ""
+}
+
+func buildStoreSnapshot(s *Store, nodes []NodeView) Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return Snapshot{
+		Type:        "snapshot",
+		GeneratedAt: time.Now().Unix(),
+		Nodes:       nodes,
+		Groups:      s.settingsGroupsLocked(),
+		GroupTree:   cloneGroupNodes(s.settings.GroupTree),
+		Settings:    s.publicSettingsLocked(),
+	}
 }
 
 func broadcastStoreSnapshot(hub *Hub, store *Store) {
@@ -2776,19 +2879,20 @@ func broadcastStoreSnapshot(hub *Hub, store *Store) {
 		payload, err := json.Marshal(storeSnapshot(store))
 		if err != nil {
 			log.Printf("序列化节点快照失败: %v", err)
-			return
+		} else {
+			hub.BroadcastVariant(payload, publicVariantBalanced)
 		}
-		hub.BroadcastVariant(payload, publicVariantBalanced)
 	}
 	if !hub.HasVariant(adminVariant) {
 		return
 	}
-	payload, err := json.Marshal(adminStoreSnapshot(store))
+	snapshot, tokenSalt := store.adminSnapshotWithSalt()
+	payload, err := json.Marshal(snapshot)
 	if err != nil {
 		log.Printf("序列化管理端节点快照失败: %v", err)
 		return
 	}
-	hub.BroadcastAdmin(payload, store.Credentials().TokenSalt)
+	hub.BroadcastAdmin(payload, tokenSalt)
 }
 
 func snapshotPayloadDigest(payload []byte) string {
@@ -2942,7 +3046,10 @@ func (s *Store) FlushResourceHistory(now time.Time) {
 func (s *Store) Snapshot() []NodeView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.publicSnapshotLocked()
+}
 
+func (s *Store) publicSnapshotLocked() []NodeView {
 	groupNames, tagKeys, treeMode := groupSelectionSets(s.settings)
 	all := s.snapshotLocked(false)
 	visible := all[:0]
@@ -3076,6 +3183,40 @@ func nodeViewLess(left, right NodeView) bool {
 }
 
 func (s *Store) reconcileProfiles(now time.Time) bool {
+	// 读锁快速路径：所有节点已有 profile、无到期自动续费且无超时更新任务时直接返回，
+	// 避免每秒 tick 持写锁阻塞并发读快照与心跳上报。
+	s.mu.RLock()
+	needsWork := false
+	for _, node := range s.nodes {
+		if s.profiles[node.Stats.NodeID] == nil {
+			needsWork = true
+			break
+		}
+	}
+	if !needsWork {
+		nowUnix := now.Unix()
+		for _, profile := range s.profiles {
+			if profile == nil {
+				continue
+			}
+			if profile.AutoRenew && profile.ExpireAt > 0 && profile.RenewIntervalSec > 0 && nowUnix >= profile.ExpireAt {
+				needsWork = true
+				break
+			}
+			if profile.AgentUpdate != nil && !isAgentUpdateTerminalState(profile.AgentUpdateState) &&
+				profile.AgentUpdate.RequestedAt > 0 &&
+				nowUnix-profile.AgentUpdate.RequestedAt >= int64(agentUpdateDispatchTimeout/time.Second) &&
+				!(profile.AgentUpdateReportedAt > 0 && nowUnix-profile.AgentUpdateReportedAt < int64(agentUpdateProgressTimeout/time.Second)) {
+				needsWork = true
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+	if !needsWork {
+		return false
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed := false
@@ -3255,6 +3396,10 @@ func resolveProfileGroupTagsSelections(profile *NodeProfile, selections []string
 func (s *Store) SettingsGroups() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.settingsGroupsLocked()
+}
+
+func (s *Store) settingsGroupsLocked() []string {
 	if len(s.settings.GroupTree) > 0 {
 		return flattenGroupTree(s.settings.GroupTree)
 	}
@@ -3389,8 +3534,11 @@ func (h *Hub) CloseAll() {
 	}
 }
 
-func (h *Hub) broadcast(payload []byte, salt string, include func(client *hubClient, currentSalt string) bool) {
-	clients := h.snapshotClients()
+func (h *Hub) broadcast(payload []byte, variant string, salt string, include func(client *hubClient, currentSalt string) bool) {
+	if h == nil {
+		return
+	}
+	clients := h.snapshotClientsByVariant(variant)
 	if len(clients) == 0 {
 		return
 	}
@@ -3422,11 +3570,11 @@ func (h *Hub) adminClientAllowed(client *hubClient, currentSalt string) bool {
 }
 
 func (h *Hub) BroadcastVariant(payload []byte, variant string) {
-	h.broadcast(payload, "", func(client *hubClient, _ string) bool { return client.variant == variant })
+	h.broadcast(payload, variant, "", func(client *hubClient, _ string) bool { return client.variant == variant })
 }
 
 func (h *Hub) BroadcastAdmin(payload []byte, tokenSalt string) {
-	h.broadcast(payload, tokenSalt, h.adminClientAllowed)
+	h.broadcast(payload, adminVariant, tokenSalt, h.adminClientAllowed)
 }
 
 func (h *Hub) prepareBroadcast(payload []byte) *websocket.PreparedMessage {
@@ -3438,6 +3586,9 @@ func (h *Hub) prepareBroadcast(payload []byte) *websocket.PreparedMessage {
 }
 
 func (h *Hub) HasVariant(variant string) bool {
+	if h == nil {
+		return false
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, client := range h.clients {
@@ -3470,11 +3621,29 @@ func (h *Hub) ClientCounts() (admin int, public int) {
 }
 
 func (h *Hub) snapshotClients() []*hubClient {
+	if h == nil {
+		return nil
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	clients := make([]*hubClient, 0, len(h.clients))
 	for _, client := range h.clients {
 		if client != nil {
+			clients = append(clients, client)
+		}
+	}
+	return clients
+}
+
+func (h *Hub) snapshotClientsByVariant(variant string) []*hubClient {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var clients []*hubClient
+	for _, client := range h.clients {
+		if client != nil && (variant == "" || client.variant == variant) {
 			clients = append(clients, client)
 		}
 	}
@@ -3561,7 +3730,37 @@ func (q *publicWSQuota) acquire(clientIP string) (func(), bool) {
 	}, true
 }
 
-func heartbeatLoop(client *hubClient, hub *Hub) {
+type wsControlMessage struct {
+	Type string `json:"type"`
+	TS   int64  `json:"ts"`
+}
+
+func marshalWSControlMessage(kind string, now time.Time) []byte {
+	payload, err := json.Marshal(wsControlMessage{
+		Type: kind,
+		TS:   now.Unix(),
+	})
+	if err != nil {
+		return fmt.Appendf(nil, `{"type":%q,"ts":%d}`, kind, now.Unix())
+	}
+	return payload
+}
+
+func isWSClientPingMessage(payload []byte) bool {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return false
+	}
+	var msg struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(msg.Type), "ping")
+}
+
+func writeLoop(client *hubClient, hub *Hub) {
 	if client == nil {
 		return
 	}
@@ -3571,29 +3770,17 @@ func heartbeatLoop(client *hubClient, hub *Hub) {
 		select {
 		case <-client.done:
 			return
-		case <-ticker.C:
-		}
-		if client.variant == adminVariant && !client.adminExpiresAt.IsZero() && !time.Now().Before(client.adminExpiresAt) {
-			hub.removeClient(client)
-			return
-		}
-		if err := client.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)); err != nil {
-			hub.removeClient(client)
-			return
-		}
-	}
-}
-
-func writeLoop(client *hubClient, hub *Hub) {
-	if client == nil {
-		return
-	}
-	for {
-		select {
-		case <-client.done:
-			return
 		case msg := <-client.send:
 			if err := client.writeMessage(msg); err != nil {
+				hub.removeClient(client)
+				return
+			}
+		case <-ticker.C:
+			if client.variant == adminVariant && !client.adminExpiresAt.IsZero() && !time.Now().Before(client.adminExpiresAt) {
+				hub.removeClient(client)
+				return
+			}
+			if err := client.writePing(); err != nil {
 				hub.removeClient(client)
 				return
 			}
@@ -3608,8 +3795,13 @@ func readLoop(client *hubClient, hub *Hub) {
 	defer hub.removeClient(client)
 	conn := client.conn
 	for {
-		if _, _, err := conn.ReadMessage(); err != nil {
+		msgType, payload, err := conn.ReadMessage()
+		if err != nil {
 			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		if msgType == websocket.TextMessage && isWSClientPingMessage(payload) {
+			client.enqueueNonBlocking(marshalWSControlMessage("pong", time.Now()))
 		}
 	}
 }
@@ -4254,6 +4446,10 @@ func redactAISettingsForView(settings AISettings) AISettings {
 func (s *Store) PublicSettings() PublicSettings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.publicSettingsLocked()
+}
+
+func (s *Store) publicSettingsLocked() PublicSettings {
 	return PublicSettings{
 		SiteTitle:           s.settings.SiteTitle,
 		SiteIcon:            safeSiteIconURL(s.settings.SiteIcon),

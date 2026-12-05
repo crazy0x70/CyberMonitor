@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -794,7 +797,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				}
 			}
 			// 公开（未认证）连接同时受全局与按真实客户端 IP 上限约束：超限在 Upgrade
-			// 之前直接 503，不支付全量快照序列化与三条 goroutine 的成本。管理端连接不
+			// 之前直接 503，不支付全量快照序列化与两条 goroutine 的成本。管理端连接不
 			// 占额度，公开流量饱和时仍可建连。
 			isPublic := audience == "public"
 			releaseQuota := func() {}
@@ -821,11 +824,16 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				return
 			}
 			configureWSConn(conn)
-			variant := publicVariantBalanced
-			snapshot := storeSnapshot(store)
+			var (
+				variant  string
+				snapshot Snapshot
+			)
 			if audience == "admin" {
 				variant = adminVariant
 				snapshot = adminStoreSnapshot(store)
+			} else {
+				variant = publicVariantBalanced
+				snapshot = storeSnapshot(store)
 			}
 			payload, err := json.Marshal(snapshot)
 			if err != nil {
@@ -842,7 +850,6 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				return
 			}
 
-			go heartbeatLoop(client, hub)
 			go writeLoop(client, hub)
 			go readLoop(client, hub)
 		}
@@ -859,13 +866,13 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	if err != nil {
 		return publicMux, adminMux, err
 	}
-	assetsHandler := withNoStore(http.StripPrefix("/assets/", http.FileServer(http.FS(assetsRoot))))
+	assetsHandler := http.StripPrefix("/assets/", withEmbeddedAssetCache(assetsRoot, publicAssetCacheControl, http.FileServer(http.FS(assetsRoot))))
 
 	adminDistRoot, err := fs.Sub(webRoot, "dist/admin")
 	if err != nil {
 		return publicMux, adminMux, err
 	}
-	adminDistFileServer := http.FileServer(http.FS(adminDistRoot))
+	adminDistFileServer := withEmbeddedAssetCache(adminDistRoot, adminAssetCacheControl, http.FileServer(http.FS(adminDistRoot)))
 	publicMux.Handle("/assets/", assetsHandler)
 	if splitMode {
 		adminMux.Handle("/assets/", assetsHandler)
@@ -935,7 +942,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			trimmedRawPath := strings.TrimPrefix(r.URL.RawPath, prefix)
 			next.URL.RawPath = "/" + strings.TrimPrefix(trimmedRawPath, "/")
 		}
-		withNoStore(adminDistFileServer).ServeHTTP(w, next)
+		adminDistFileServer.ServeHTTP(w, next)
 	}
 
 	handleAdminRequest := func(w http.ResponseWriter, r *http.Request) bool {
@@ -990,4 +997,106 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	}
 
 	return publicMux, adminMux, nil
+}
+
+type embeddedAssetCacheMeta struct {
+	etag         string
+	cacheControl string
+}
+
+var hashedAdminAssetPattern = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
+
+func publicAssetCacheControl(relPath string) string {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".woff2", ".woff":
+		return "public, max-age=604800"
+	default:
+		return "no-cache"
+	}
+}
+
+func adminAssetCacheControl(relPath string) string {
+	if hashedAdminAssetPattern.MatchString(relPath) {
+		return "private, max-age=31536000, immutable"
+	}
+	return "no-cache"
+}
+
+func indexEmbeddedAssets(root fs.FS, cacheControlFor func(string) string) map[string]embeddedAssetCacheMeta {
+	assets := make(map[string]embeddedAssetCacheMeta)
+	if root == nil {
+		return assets
+	}
+	_ = fs.WalkDir(root, ".", func(relPath string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		cleaned := strings.TrimPrefix(path.Clean("/"+relPath), "/")
+		if cleaned == "" || strings.EqualFold(path.Ext(cleaned), ".html") {
+			return nil
+		}
+		data, err := fs.ReadFile(root, relPath)
+		if err != nil {
+			return nil
+		}
+		sum := sha256.Sum256(data)
+		assets[cleaned] = embeddedAssetCacheMeta{
+			etag:         fmt.Sprintf(`W/"%x"`, sum[:8]),
+			cacheControl: cacheControlFor(cleaned),
+		}
+		return nil
+	})
+	return assets
+}
+
+func withEmbeddedAssetCache(root fs.FS, cacheControlFor func(string) string, next http.Handler) http.Handler {
+	assets := indexEmbeddedAssets(root, cacheControlFor)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		meta, ok := assets[relPath]
+		if !ok {
+			w.Header().Set("Cache-Control", "no-store")
+			if relPath != "" && root != nil {
+				if _, err := fs.Stat(root, relPath); errors.Is(err, fs.ErrNotExist) {
+					http.NotFound(w, r)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", meta.cacheControl)
+		w.Header().Set("ETag", meta.etag)
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			r.Header.Get("Range") == "" &&
+			ifNoneMatchMatches(r.Header.Get("If-None-Match"), meta.etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func ifNoneMatchMatches(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" || etag == "" {
+		return false
+	}
+	if header == "*" {
+		return true
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, part := range strings.Split(header, ",") {
+		candidate := strings.TrimSpace(part)
+		if candidate == "" {
+			continue
+		}
+		if candidate == "*" {
+			return true
+		}
+		if strings.TrimPrefix(candidate, "W/") == target {
+			return true
+		}
+	}
+	return false
 }

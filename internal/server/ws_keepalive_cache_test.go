@@ -1,0 +1,654 @@
+package server
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"cyber_monitor/internal/metrics"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestWSKeepaliveConstants(t *testing.T) {
+	if wsPongWait != 60*time.Second {
+		t.Fatalf("expected wsPongWait=60s, got %s", wsPongWait)
+	}
+	if wsPingPeriod != 20*time.Second {
+		t.Fatalf("expected wsPingPeriod=20s, got %s", wsPingPeriod)
+	}
+	if wsAppHeartbeatInterval != 15*time.Second {
+		t.Fatalf("expected wsAppHeartbeatInterval=15s, got %s", wsAppHeartbeatInterval)
+	}
+	if wsPingPeriod >= wsPongWait {
+		t.Fatalf("wsPingPeriod (%s) must be strictly less than wsPongWait (%s)", wsPingPeriod, wsPongWait)
+	}
+}
+
+func TestTickRunnerWSIdleHeartbeatPublicAndAdmin(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now().Truncate(time.Second)
+	store.nodes["pub-1"] = NodeState{
+		Stats: metrics.NodeStats{
+			NodeID:       "pub-1",
+			Hostname:     "pub-host",
+			PublicIPv4:   "203.0.113.10",
+			AgentVersion: "v1.2.3",
+			CPU:          metrics.CPUInfo{UsagePercent: 12.5},
+		},
+		LastSeen: now,
+	}
+	store.profiles["pub-1"] = &NodeProfile{
+		ServerID:          "srv-secret-1",
+		Alias:             "Public Node",
+		TrafficLimitBytes: 1024 * 1024,
+	}
+	store.nodes["hidden-1"] = NodeState{
+		Stats: metrics.NodeStats{
+			NodeID:   "hidden-1",
+			Hostname: "hidden-host",
+		},
+		LastSeen: now,
+	}
+	store.profiles["hidden-1"] = &NodeProfile{
+		HideFromDisplay: true,
+		HideFromCR:      true,
+		HideFromAll:     true,
+	}
+
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub failed: %v", err)
+	}
+	cfg := Config{JWTSecret: "ws-heartbeat-jwt-secret"}
+	creds := store.Credentials()
+	adminToken, _, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
+	if err != nil {
+		t.Fatalf("generateToken failed: %v", err)
+	}
+
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	defer hub.CloseAll()
+	publicMux, _, err := newRouteMuxes(routeDeps{
+		cfg:     cfg,
+		store:   store,
+		hub:     hub,
+		webRoot: webRoot,
+	})
+	if err != nil {
+		t.Fatalf("newRouteMuxes failed: %v", err)
+	}
+	srv := httptest.NewServer(publicMux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+
+	pubConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("public ws dial failed: %v", err)
+	}
+	defer pubConn.Close()
+
+	adminHeader := http.Header{}
+	adminHeader.Set("Authorization", "Bearer "+adminToken)
+	adminConn, _, err := websocket.DefaultDialer.Dial(wsURL, adminHeader)
+	if err != nil {
+		t.Fatalf("admin ws dial failed: %v", err)
+	}
+	defer adminConn.Close()
+
+	type wsReader struct {
+		msgs chan map[string]any
+		done chan struct{}
+	}
+	startReader := func(conn *websocket.Conn) *wsReader {
+		r := &wsReader{
+			msgs: make(chan map[string]any, 16),
+			done: make(chan struct{}),
+		}
+		go func() {
+			defer close(r.done)
+			for {
+				_, raw, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var out map[string]any
+				if err := json.Unmarshal(raw, &out); err != nil {
+					continue
+				}
+				r.msgs <- out
+			}
+		}()
+		return r
+	}
+	readNext := func(r *wsReader, timeout time.Duration) (map[string]any, bool) {
+		select {
+		case msg := <-r.msgs:
+			return msg, true
+		case <-r.done:
+			return nil, false
+		case <-time.After(timeout):
+			return nil, false
+		}
+	}
+	expectClosed := func(r *wsReader, timeout time.Duration) bool {
+		select {
+		case <-r.done:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+
+	pubReader := startReader(pubConn)
+	adminReader := startReader(adminConn)
+
+	assertPublicRedlines := func(msg map[string]any) {
+		t.Helper()
+		nodes, _ := msg["nodes"].([]any)
+		if len(nodes) != 1 {
+			t.Fatalf("expected exactly 1 public node, got %d (%v)", len(nodes), msg)
+		}
+		nodeMap, _ := nodes[0].(map[string]any)
+		if _, leaked := nodeMap["server_id"]; leaked {
+			t.Fatalf("public WS snapshot leaked server_id: %v", nodeMap)
+		}
+		if _, leaked := nodeMap["traffic_limit_bytes"]; leaked {
+			t.Fatalf("public WS snapshot leaked traffic_limit_bytes: %v", nodeMap)
+		}
+		statsMap, _ := nodeMap["stats"].(map[string]any)
+		for _, secretKey := range []string{"public_ipv4", "public_ipv6", "agent_version", "deploy_mode"} {
+			if _, leaked := statsMap[secretKey]; leaked {
+				t.Fatalf("public WS snapshot leaked stats.%s: %v", secretKey, statsMap)
+			}
+		}
+	}
+
+	// 1. Initial snapshots on connect.
+	pubInit, ok := readNext(pubReader, 2*time.Second)
+	if !ok || pubInit["type"] != "snapshot" {
+		t.Fatalf("expected initial public snapshot, got msg=%v ok=%v", pubInit, ok)
+	}
+	assertPublicRedlines(pubInit)
+
+	adminInit, ok := readNext(adminReader, 2*time.Second)
+	if !ok || adminInit["type"] != "snapshot" {
+		t.Fatalf("expected initial admin snapshot, got msg=%v ok=%v", adminInit, ok)
+	}
+	if adminNodes, _ := adminInit["nodes"].([]any); len(adminNodes) != 2 {
+		t.Fatalf("expected 2 nodes in admin snapshot, got %d", len(adminNodes))
+	}
+
+	// 2. First tick establishes digest and broadcasts snapshot.
+	runner := &tickRunner{}
+	t0 := now.Add(time.Second)
+	runner.runOnce(store, hub, t0)
+
+	for name, r := range map[string]*wsReader{"public": pubReader, "admin": adminReader} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok || msg["type"] != "snapshot" {
+			t.Fatalf("%s expected first-tick snapshot, got msg=%v ok=%v", name, msg, ok)
+		}
+	}
+
+	// 3. Idle tick at +14s (< wsAppHeartbeatInterval) sends nothing.
+	runner.runOnce(store, hub, t0.Add(14*time.Second))
+	for name, r := range map[string]*wsReader{"public": pubReader, "admin": adminReader} {
+		if msg, ok := readNext(r, 80*time.Millisecond); ok {
+			t.Fatalf("%s expected no message at +14s, got %v", name, msg)
+		}
+	}
+
+	// 4. Idle tick at +15s broadcasts {"type":"heartbeat","ts":<unix>} to both variants.
+	t15 := t0.Add(wsAppHeartbeatInterval)
+	runner.runOnce(store, hub, t15)
+	for name, r := range map[string]*wsReader{"public": pubReader, "admin": adminReader} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok {
+			t.Fatalf("%s expected heartbeat at +15s, timed out", name)
+		}
+		if msg["type"] != "heartbeat" {
+			t.Fatalf("%s expected type=heartbeat, got %v", name, msg)
+		}
+		if ts, ok := msg["ts"].(float64); !ok || int64(ts) != t15.Unix() {
+			t.Fatalf("%s expected ts=%d, got %v", name, t15.Unix(), msg["ts"])
+		}
+	}
+
+	// 5. Idle tick at +29s sends nothing; +30s sends a second heartbeat.
+	runner.runOnce(store, hub, t15.Add(14*time.Second))
+	if msg, ok := readNext(pubReader, 80*time.Millisecond); ok {
+		t.Fatalf("public expected no message 14s after heartbeat, got %v", msg)
+	}
+	t30 := t15.Add(wsAppHeartbeatInterval)
+	runner.runOnce(store, hub, t30)
+	for name, r := range map[string]*wsReader{"public": pubReader, "admin": adminReader} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok || msg["type"] != "heartbeat" || int64(msg["ts"].(float64)) != t30.Unix() {
+			t.Fatalf("%s expected second heartbeat ts=%d, got msg=%v ok=%v", name, t30.Unix(), msg, ok)
+		}
+	}
+
+	// 6. Snapshot change resets heartbeat interval and preserves public redlines.
+	store.mu.Lock()
+	n := store.nodes["pub-1"]
+	n.Stats.CPU.UsagePercent = 42.0
+	store.nodes["pub-1"] = n
+	store.mu.Unlock()
+
+	t35 := t30.Add(5 * time.Second)
+	runner.runOnce(store, hub, t35)
+	pubSnap, ok := readNext(pubReader, 2*time.Second)
+	if !ok || pubSnap["type"] != "snapshot" {
+		t.Fatalf("expected updated public snapshot, got msg=%v ok=%v", pubSnap, ok)
+	}
+	assertPublicRedlines(pubSnap)
+	adminSnap, ok := readNext(adminReader, 2*time.Second)
+	if !ok || adminSnap["type"] != "snapshot" {
+		t.Fatalf("expected updated admin snapshot, got msg=%v ok=%v", adminSnap, ok)
+	}
+
+	// 14s after snapshot: silent. 15s after snapshot: heartbeat resumes.
+	runner.runOnce(store, hub, t35.Add(14*time.Second))
+	if msg, ok := readNext(pubReader, 80*time.Millisecond); ok {
+		t.Fatalf("expected silence 14s after snapshot broadcast, got %v", msg)
+	}
+	t50 := t35.Add(wsAppHeartbeatInterval)
+	runner.runOnce(store, hub, t50)
+	for name, r := range map[string]*wsReader{"public": pubReader, "admin": adminReader} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok || msg["type"] != "heartbeat" || int64(msg["ts"].(float64)) != t50.Unix() {
+			t.Fatalf("%s expected heartbeat after snapshot reset, got msg=%v ok=%v", name, msg, ok)
+		}
+	}
+
+	// 7. Rotating admin token salt evicts stale admin WS on the next idle heartbeat while keeping public WS alive.
+	store.mu.Lock()
+	store.settings.TokenSalt = "rotated-salt-after-logout"
+	store.mu.Unlock()
+
+	t65 := t50.Add(wsAppHeartbeatInterval)
+	runner.runOnce(store, hub, t65)
+	pubHB, ok := readNext(pubReader, 2*time.Second)
+	if !ok || pubHB["type"] != "heartbeat" {
+		t.Fatalf("public WS should continue receiving heartbeat after admin salt rotation, got msg=%v ok=%v", pubHB, ok)
+	}
+	if !expectClosed(adminReader, 2*time.Second) {
+		t.Fatalf("expected stale admin WS to be closed on salt mismatch during heartbeat")
+	}
+}
+
+func TestWSClientPingPongAndReadDeadlineRenewal(t *testing.T) {
+	store := newTestStore(t)
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub failed: %v", err)
+	}
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	defer hub.CloseAll()
+	publicMux, _, err := newRouteMuxes(routeDeps{
+		cfg:     Config{JWTSecret: "ping-pong-secret"},
+		store:   store,
+		hub:     hub,
+		webRoot: webRoot,
+	})
+	if err != nil {
+		t.Fatalf("newRouteMuxes failed: %v", err)
+	}
+	srv := httptest.NewServer(publicMux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	// Drain initial snapshot.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("initial snapshot read failed: %v", err)
+	}
+
+	// Send {"type":"ping"} -> expect {"type":"pong","ts":...}.
+	before := time.Now().Unix()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("write ping failed: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read pong failed: %v", err)
+	}
+	var pong wsControlMessage
+	if err := json.Unmarshal(raw, &pong); err != nil {
+		t.Fatalf("unmarshal pong failed: %v (raw=%q)", err, string(raw))
+	}
+	if pong.Type != "pong" || pong.TS < before || pong.TS > time.Now().Unix()+2 {
+		t.Fatalf("unexpected pong payload: %+v (before=%d)", pong, before)
+	}
+
+	// Non-ping and invalid text messages are safely ignored without closing the socket.
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"noop"}`)); err != nil {
+		t.Fatalf("write noop failed: %v", err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`not-json`)); err != nil {
+		t.Fatalf("write non-json failed: %v", err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("write second ping failed: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw2, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read second pong failed: %v", err)
+	}
+	var pong2 wsControlMessage
+	if err := json.Unmarshal(raw2, &pong2); err != nil || pong2.Type != "pong" {
+		t.Fatalf("expected second pong after ignored messages, got %q err=%v", string(raw2), err)
+	}
+
+	// Verify readLoop renews conn ReadDeadline after every successful ReadMessage.
+	t.Run("readLoop renews ReadDeadline on incoming message", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		srvConnCh := make(chan *websocket.Conn, 1)
+		pairSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err == nil {
+				srvConnCh <- c
+			}
+		}))
+		defer pairSrv.Close()
+
+		cConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(pairSrv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial pair server failed: %v", err)
+		}
+		defer cConn.Close()
+		sConn := <-srvConnCh
+
+		pairHub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+		defer pairHub.CloseAll()
+
+		// Set an aggressively short initial read deadline (90ms).
+		sConn.SetReadLimit(wsMaxClientMessageBytes)
+		_ = sConn.SetReadDeadline(time.Now().Add(90 * time.Millisecond))
+
+		client, err := pairHub.Add(sConn, publicVariantBalanced, "", time.Time{}, []byte(`{"type":"snapshot","generated_at":1,"nodes":[]}`))
+		if err != nil {
+			t.Fatalf("pairHub.Add failed: %v", err)
+		}
+		go writeLoop(client, pairHub)
+		go readLoop(client, pairHub)
+
+		// Drain initial snapshot.
+		_ = cConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := cConn.ReadMessage(); err != nil {
+			t.Fatalf("drain initial snapshot failed: %v", err)
+		}
+
+		// Send first ping before 90ms deadline expires -> readLoop renews deadline to wsPongWait (60s).
+		if err := cConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("first ping write failed: %v", err)
+		}
+		_ = cConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := cConn.ReadMessage(); err != nil {
+			t.Fatalf("first pong read failed: %v", err)
+		}
+
+		// Sleep well past the original 90ms deadline; connection must stay open.
+		time.Sleep(150 * time.Millisecond)
+
+		if err := cConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("second ping write after original deadline failed: %v", err)
+		}
+		_ = cConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawPong, err := cConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("expected connection alive after ReadDeadline renewal, got err=%v", err)
+		}
+		var second wsControlMessage
+		if err := json.Unmarshal(rawPong, &second); err != nil || second.Type != "pong" {
+			t.Fatalf("expected pong after ReadDeadline renewal, got %q err=%v", string(rawPong), err)
+		}
+	})
+
+	// Verify enqueueNonBlocking never blocks and never evicts queued snapshots when full.
+	t.Run("enqueueNonBlocking drops pong without evicting snapshots when send queue is full", func(t *testing.T) {
+		c := &hubClient{
+			send: make(chan hubMessage, wsSendQueueSize),
+			done: make(chan struct{}),
+		}
+		for i := 0; i < wsSendQueueSize; i++ {
+			c.send <- hubMessage{payload: []byte(`{"type":"snapshot"}`)}
+		}
+		if ok := c.enqueueNonBlocking([]byte(`{"type":"pong","ts":1}`)); ok {
+			t.Fatalf("expected enqueueNonBlocking to return false when send queue is full")
+		}
+		if len(c.send) != wsSendQueueSize {
+			t.Fatalf("expected send queue length preserved at %d, got %d", wsSendQueueSize, len(c.send))
+		}
+		first := <-c.send
+		if string(first.payload) != `{"type":"snapshot"}` {
+			t.Fatalf("expected queued snapshot preserved, got %q", string(first.payload))
+		}
+	})
+}
+
+func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
+	store := newTestStore(t)
+	store.settings.AdminPath = "/admin"
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub failed: %v", err)
+	}
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	publicMux, _, err := newRouteMuxes(routeDeps{
+		cfg:     Config{JWTSecret: "cache-test-secret"},
+		store:   store,
+		hub:     hub,
+		webRoot: webRoot,
+	})
+	if err != nil {
+		t.Fatalf("newRouteMuxes failed: %v", err)
+	}
+	handler := withGzip(publicMux)
+
+	// Find an actual content-hashed Vite JS asset in embedded dist/admin/assets.
+	adminAssets, err := fs.ReadDir(webRoot, "dist/admin/assets")
+	if err != nil {
+		t.Fatalf("read dist/admin/assets failed: %v", err)
+	}
+	hashedJS := ""
+	for _, entry := range adminAssets {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "index-") && strings.HasSuffix(entry.Name(), ".js") {
+			hashedJS = entry.Name()
+			break
+		}
+	}
+	if hashedJS == "" {
+		t.Fatalf("expected content-hashed index-*.js in dist/admin/assets")
+	}
+
+	// 1. Dynamic HTML & public API endpoints stay strictly no-store.
+	for _, path := range []string{"/", "/admin/", "/api/v1/public/snapshot"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", path, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET %s expected Cache-Control=no-store, got %q", path, cc)
+		}
+	}
+
+	// 2. Public unhashed JS/CSS: no-cache + weak ETag -> 304 Not Modified on If-None-Match (even with gzip).
+	for _, assetPath := range []string{"/assets/monitor.js", "/assets/styles.css", "/assets/theme.js"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, assetPath, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", assetPath, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("GET %s expected Cache-Control=no-cache, got %q", assetPath, cc)
+		}
+		etag := rec.Header().Get("ETag")
+		if !strings.HasPrefix(etag, `W/"`) {
+			t.Fatalf("GET %s expected weak ETag, got %q", assetPath, etag)
+		}
+
+		rec304 := httptest.NewRecorder()
+		req304 := httptest.NewRequest(http.MethodGet, assetPath, nil)
+		req304.Header.Set("Accept-Encoding", "gzip")
+		req304.Header.Set("If-None-Match", etag)
+		handler.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("conditional GET %s expected 304, got %d", assetPath, rec304.Code)
+		}
+		if rec304.Body.Len() != 0 {
+			t.Fatalf("304 response for %s must have empty body, got %d bytes", assetPath, rec304.Body.Len())
+		}
+		if enc := rec304.Header().Get("Content-Encoding"); enc != "" {
+			t.Fatalf("304 response for %s must not set Content-Encoding, got %q", assetPath, enc)
+		}
+
+		// Mismatched ETag returns 200 with full content.
+		recMiss := httptest.NewRecorder()
+		reqMiss := httptest.NewRequest(http.MethodGet, assetPath, nil)
+		reqMiss.Header.Set("If-None-Match", `W/"0000000000000000"`)
+		handler.ServeHTTP(recMiss, reqMiss)
+		if recMiss.Code != http.StatusOK || recMiss.Body.Len() == 0 {
+			t.Fatalf("mismatched ETag GET %s expected 200 with body, got code=%d len=%d", assetPath, recMiss.Code, recMiss.Body.Len())
+		}
+	}
+
+	// 3. Public woff2 font: public, max-age=604800 + ETag -> 304.
+	recFont := httptest.NewRecorder()
+	handler.ServeHTTP(recFont, httptest.NewRequest(http.MethodGet, "/assets/inter-latin.woff2", nil))
+	if recFont.Code != http.StatusOK {
+		t.Fatalf("GET font expected 200, got %d", recFont.Code)
+	}
+	if cc := recFont.Header().Get("Cache-Control"); cc != "public, max-age=604800" {
+		t.Fatalf("GET font expected Cache-Control='public, max-age=604800', got %q", cc)
+	}
+	if etag := recFont.Header().Get("ETag"); !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("GET font expected weak ETag, got %q", etag)
+	} else {
+		recFont304 := httptest.NewRecorder()
+		reqFont304 := httptest.NewRequest(http.MethodHead, "/assets/inter-latin.woff2", nil)
+		reqFont304.Header.Set("If-None-Match", etag)
+		handler.ServeHTTP(recFont304, reqFont304)
+		if recFont304.Code != http.StatusNotModified {
+			t.Fatalf("HEAD font with matching ETag expected 304, got %d", recFont304.Code)
+		}
+	}
+
+	// 4. Admin content-hashed Vite asset: private, max-age=31536000, immutable + ETag -> 304.
+	adminAssetURL := "/admin/assets/" + hashedJS
+	recAdminAsset := httptest.NewRecorder()
+	reqAdminAsset := httptest.NewRequest(http.MethodGet, adminAssetURL, nil)
+	reqAdminAsset.Header.Set("Accept-Encoding", "gzip")
+	handler.ServeHTTP(recAdminAsset, reqAdminAsset)
+	if recAdminAsset.Code != http.StatusOK {
+		t.Fatalf("GET %s expected 200, got %d", adminAssetURL, recAdminAsset.Code)
+	}
+	if cc := recAdminAsset.Header().Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
+		t.Fatalf("GET %s expected immutable private cache header, got %q", adminAssetURL, cc)
+	}
+	if etag := recAdminAsset.Header().Get("ETag"); !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("GET %s expected weak ETag, got %q", adminAssetURL, etag)
+	} else {
+		recAdmin304 := httptest.NewRecorder()
+		reqAdmin304 := httptest.NewRequest(http.MethodGet, adminAssetURL, nil)
+		reqAdmin304.Header.Set("If-None-Match", strings.TrimPrefix(etag, "W/"))
+		handler.ServeHTTP(recAdmin304, reqAdmin304)
+		if recAdmin304.Code != http.StatusNotModified {
+			t.Fatalf("weak comparison ETag match on %s expected 304, got %d", adminAssetURL, recAdmin304.Code)
+		}
+	}
+
+	// 5. Admin non-hashed text file stays no-cache + ETag; /admin/index.html stays no-store; 404 stays no-store without ETag.
+	recLicense := httptest.NewRecorder()
+	handler.ServeHTTP(recLicense, httptest.NewRequest(http.MethodGet, "/admin/geist-OFL.txt", nil))
+	if recLicense.Code != http.StatusOK || recLicense.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("GET /admin/geist-OFL.txt expected 200 no-cache, got %d cc=%q", recLicense.Code, recLicense.Header().Get("Cache-Control"))
+	}
+
+	recAdminIndex := httptest.NewRecorder()
+	handler.ServeHTTP(recAdminIndex, httptest.NewRequest(http.MethodGet, "/admin/index.html", nil))
+	if recAdminIndex.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /admin/index.html expected Cache-Control=no-store, got %q", recAdminIndex.Header().Get("Cache-Control"))
+	}
+
+	for _, missing := range []string{"/assets/not-found.js", "/admin/assets/not-found.js"} {
+		rec404 := httptest.NewRecorder()
+		handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, missing, nil))
+		if rec404.Code != http.StatusNotFound {
+			t.Fatalf("GET %s expected 404, got %d", missing, rec404.Code)
+		}
+		if rec404.Header().Get("Cache-Control") != "no-store" || rec404.Header().Get("ETag") != "" {
+			t.Fatalf("404 %s must be no-store with no ETag, got cc=%q etag=%q", missing, rec404.Header().Get("Cache-Control"), rec404.Header().Get("ETag"))
+		}
+	}
+}
+
+func TestStoreReconcileFastPathsMutateWhenDue(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now().Truncate(time.Second)
+
+	// 1. Steady-state reconcileProfiles returns false without mutating.
+	store.nodes["n1"] = NodeState{
+		Stats:    metrics.NodeStats{NodeID: "n1"},
+		LastSeen: now,
+	}
+	store.profiles["n1"] = &NodeProfile{
+		Alias:            "Node 1",
+		AutoRenew:        true,
+		ExpireAt:         now.Add(24 * time.Hour).Unix(),
+		RenewIntervalSec: 30 * 86400,
+	}
+	if store.reconcileProfiles(now) {
+		t.Fatalf("expected steady-state reconcileProfiles to return false")
+	}
+
+	// 2. Due auto-renew triggers write path and advances ExpireAt.
+	if !store.reconcileProfiles(now.Add(25 * time.Hour)) {
+		t.Fatalf("expected reconcileProfiles to renew expired profile")
+	}
+	if store.profiles["n1"].ExpireAt <= now.Add(25*time.Hour).Unix() {
+		t.Fatalf("expected ExpireAt advanced past now+25h, got %d", store.profiles["n1"].ExpireAt)
+	}
+
+	// 3. Stale agent update expires via reconcileProfiles.
+	store.profiles["n1"].AgentUpdate = &AgentUpdateInstruction{
+		ID:          "upd-1",
+		Version:     "v9.9.9",
+		RequestedAt: now.Add(-2 * time.Hour).Unix(),
+	}
+	store.profiles["n1"].AgentUpdateState = agentUpdateStatePending
+	if !store.reconcileProfiles(now) {
+		t.Fatalf("expected reconcileProfiles to expire stale agent update")
+	}
+	if store.profiles["n1"].AgentUpdate != nil || store.profiles["n1"].AgentUpdateState != agentUpdateStateFailed {
+		t.Fatalf("expected stale update closed as failed, got state=%q inst=%v", store.profiles["n1"].AgentUpdateState, store.profiles["n1"].AgentUpdate)
+	}
+
+	// 4. ReconcileOfflineTracker fast path skips online nodes, records offline session when threshold exceeded.
+	store.ReconcileOfflineTracker(now)
+	if len(store.offlineSessions) != 0 {
+		t.Fatalf("expected 0 offline sessions when node is online, got %d", len(store.offlineSessions))
+	}
+	offlineAt := now.Add(store.offlineAlertThreshold() + time.Second)
+	store.ReconcileOfflineTracker(offlineAt)
+	if _, ok := store.offlineSessions["n1"]; !ok {
+		t.Fatalf("expected offline session recorded once threshold exceeded")
+	}
+}

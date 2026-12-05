@@ -1741,3 +1741,132 @@ func TestAgentRunnerReconnectReregistersAndPersistsToken(t *testing.T) {
 		}
 	})
 }
+
+type coldBootControlPlane struct {
+	mu              sync.Mutex
+	serverUp        bool
+	registerErr     error
+	registerCalls   int
+	fetchCalls      int
+	reportCalls     int
+	issuedToken     string
+	activeToken     string
+	expectedNodeID  string
+	remoteAlias     string
+}
+
+func (c *coldBootControlPlane) RegisterNodeToken(_ context.Context, nodeID, _ string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.registerCalls++
+	if c.registerErr != nil {
+		return "", c.registerErr
+	}
+	if !c.serverUp {
+		return "", status.Error(codes.Unavailable, "connection refused")
+	}
+	c.activeToken = c.issuedToken
+	return c.issuedToken, nil
+}
+
+func (c *coldBootControlPlane) FetchConfig(_ context.Context, nodeID, token string) (RemoteConfig, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fetchCalls++
+	if !c.serverUp {
+		return RemoteConfig{}, status.Error(codes.Unavailable, "connection refused")
+	}
+	if nodeID != c.expectedNodeID || token != c.activeToken {
+		return RemoteConfig{}, status.Error(codes.Unauthenticated, "invalid agent token")
+	}
+	return RemoteConfig{Alias: c.remoteAlias}, nil
+}
+
+func (c *coldBootControlPlane) ReportStats(_ context.Context, stats metrics.NodeStats, token string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reportCalls++
+	if !c.serverUp {
+		return false, status.Error(codes.Unavailable, "connection refused")
+	}
+	if stats.NodeID != c.expectedNodeID || token != c.activeToken {
+		return false, status.Error(codes.Unauthenticated, "invalid agent token")
+	}
+	return false, nil
+}
+
+func (c *coldBootControlPlane) ReportUpdate(context.Context, string, string, string, string, string, string) error {
+	return nil
+}
+
+func (c *coldBootControlPlane) Close() error { return nil }
+
+func TestAgentColdBootTransientRegisterBackoffAndConfigRecovery(t *testing.T) {
+	const nodeID = "cold-boot-node-1"
+	tokenFile := filepath.Join(t.TempDir(), "agent-token")
+	cp := &coldBootControlPlane{
+		serverUp:       false,
+		issuedToken:    "dedicated-cold-boot-token",
+		expectedNodeID: nodeID,
+		remoteAlias:    "Synced After Boot",
+	}
+	cfg := Config{
+		ServerURL:  "http://127.0.0.1:25012",
+		NodeID:     nodeID,
+		NodeName:   nodeID,
+		AgentToken: "bootstrap-secret",
+		TokenFile:  tokenFile,
+	}
+	runner := newAgentRunner(cfg, cp, metrics.NewCollector(nodeID, nodeID, "", nil))
+	runner.collectDiskDetails = nil
+	ctx := context.Background()
+
+	// 1. Server unreachable during cold boot -> short 2s transient backoff, configSyncNeeded marked true.
+	runner.bootstrapToken(ctx)
+	if runner.registerBackoff != agentTokenRegisterMinRetryInterval {
+		t.Fatalf("expected transient register backoff=%s, got %s", agentTokenRegisterMinRetryInterval, runner.registerBackoff)
+	}
+	runner.syncRemoteConfig(ctx)
+	if !runner.configSyncNeeded {
+		t.Fatalf("expected configSyncNeeded=true after failed initial syncRemoteConfig")
+	}
+
+	// 2. Repeated transient failure doubles backoff (2s -> 4s), still << 30s.
+	runner.nextRegisterAttempt = time.Now().Add(-time.Second)
+	if runner.registerAgentToken(ctx, "retry") {
+		t.Fatalf("expected register to fail while server is down")
+	}
+	if runner.registerBackoff != 2*agentTokenRegisterMinRetryInterval {
+		t.Fatalf("expected doubled transient register backoff=%s, got %s", 2*agentTokenRegisterMinRetryInterval, runner.registerBackoff)
+	}
+
+	// 3. Explicit 401 / 429 rejection enforces full 30s cooldown to protect server rate limits.
+	cp.registerErr = &agentAPIStatusError{statusCode: http.StatusTooManyRequests, operation: "register", message: "rate limit exceeded"}
+	runner.nextRegisterAttempt = time.Now().Add(-time.Second)
+	if runner.registerAgentToken(ctx, "rate-limited") {
+		t.Fatalf("expected register to fail on 429")
+	}
+	if runner.registerBackoff != agentTokenRegisterRetryInterval {
+		t.Fatalf("expected full %s cooldown on 429, got %s", agentTokenRegisterRetryInterval, runner.registerBackoff)
+	}
+
+	// 4. Server comes up -> collectAndReport re-registers, reports stats, and immediately recovers remote config.
+	cp.registerErr = nil
+	cp.serverUp = true
+	runner.nextRegisterAttempt = time.Now().Add(-time.Second)
+	runner.collectAndReport(ctx)
+
+	if runner.agentToken != "dedicated-cold-boot-token" || !runner.agentTokenDurable {
+		t.Fatalf("expected token registered and persisted, got token=%q durable=%v", runner.agentToken, runner.agentTokenDurable)
+	}
+	if runner.registerBackoff != 0 {
+		t.Fatalf("expected registerBackoff reset to 0 after success, got %s", runner.registerBackoff)
+	}
+	if runner.configSyncNeeded {
+		t.Fatalf("expected configSyncNeeded cleared after automatic recovery")
+	}
+	alias, _, _, _ := runner.runtimeCfg.Snapshot()
+	if alias != "Synced After Boot" {
+		t.Fatalf("expected remote alias applied immediately on recovery, got %q", alias)
+	}
+}

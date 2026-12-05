@@ -48,6 +48,9 @@ type agentRunner struct {
 	agentToken           string
 	agentTokenDurable    bool
 	nextRegisterAttempt  time.Time
+	registerBackoff      time.Duration
+	configSyncNeeded     bool
+	nextConfigSyncRetry  time.Time
 	updates              remoteUpdateTracker
 	updateWG             sync.WaitGroup
 	errMu                sync.Mutex
@@ -78,7 +81,9 @@ type remoteUpdateTracker struct {
 const (
 	remoteUpdateDuplicateSuppressWindow = 2 * time.Minute
 	remoteUpdateFailureMaxBackoff       = time.Hour
+	agentTokenRegisterMinRetryInterval  = 2 * time.Second
 	agentTokenRegisterRetryInterval     = 30 * time.Second
+	agentConfigRecoveryRetryCooldown    = 10 * time.Second
 	repeatedErrorLogInterval            = 5 * time.Minute
 )
 
@@ -223,9 +228,12 @@ func (r *agentRunner) syncRemoteConfig(ctx context.Context) {
 		return r.transport.FetchConfig(ctx, r.cfg.NodeID, r.agentToken)
 	})
 	if err != nil {
+		r.configSyncNeeded = true
 		r.logControlPlaneError("拉取远程配置失败", err.Error(), err)
 		return
 	}
+	r.configSyncNeeded = false
+	r.nextConfigSyncRetry = time.Time{}
 	r.logControlPlaneError("拉取远程配置失败", "", nil)
 
 	r.applyRemoteConfig(ctx, remote)
@@ -257,15 +265,27 @@ func (r *agentRunner) registerAgentToken(ctx context.Context, label string) bool
 	if !r.nextRegisterAttempt.IsZero() && now.Before(r.nextRegisterAttempt) {
 		return false
 	}
-	r.nextRegisterAttempt = now.Add(agentTokenRegisterRetryInterval)
 	issuedToken, err := r.transport.RegisterNodeToken(ctx, r.cfg.NodeID, bootstrapToken)
 	if err == nil && strings.TrimSpace(issuedToken) != "" {
 		r.nextRegisterAttempt = time.Time{}
+		r.registerBackoff = 0
 		if err := r.updateAgentToken(issuedToken); err != nil {
 			log.Printf("持久化 Agent 专属凭据失败: %v", err)
 		}
 		return true
 	}
+	delay := agentTokenRegisterRetryInterval
+	if err != nil && !isUnauthorizedStatusError(err) && !isRateLimitedStatusError(err) {
+		if r.registerBackoff <= 0 {
+			delay = agentTokenRegisterMinRetryInterval
+		} else {
+			delay = min(r.registerBackoff*2, agentTokenRegisterRetryInterval)
+		}
+		r.registerBackoff = delay
+	} else {
+		r.registerBackoff = agentTokenRegisterRetryInterval
+	}
+	r.nextRegisterAttempt = time.Now().Add(delay)
 	if err != nil {
 		action := strings.TrimSpace(label)
 		if action == "" {
@@ -687,6 +707,9 @@ func (r *agentRunner) reportStats(ctx context.Context, sample metrics.NodeStats)
 	}
 	if refreshConfig {
 		r.syncRemoteConfig(ctx)
+	} else if r.configSyncNeeded && (r.nextConfigSyncRetry.IsZero() || !time.Now().Before(r.nextConfigSyncRetry)) {
+		r.nextConfigSyncRetry = time.Now().Add(agentConfigRecoveryRetryCooldown)
+		r.syncRemoteConfig(ctx)
 	}
 	return nil
 }
@@ -748,4 +771,15 @@ func isUnauthorizedStatusError(err error) bool {
 	}
 	var apiErr *agentAPIStatusError
 	return errors.As(err, &apiErr) && apiErr.statusCode == http.StatusUnauthorized
+}
+
+func isRateLimitedStatusError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) == codes.ResourceExhausted {
+		return true
+	}
+	var apiErr *agentAPIStatusError
+	return errors.As(err, &apiErr) && apiErr.statusCode == http.StatusTooManyRequests
 }

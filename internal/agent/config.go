@@ -256,7 +256,10 @@ func performAgentRequest(
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAgentAPIErrorBodyBytes))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		return readAgentAPIStatusError(resp, statusLabel)
 	}
