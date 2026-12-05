@@ -1,7 +1,8 @@
-export function buildAgentInstallCommand(endpoint: string, token: string) {
+export function buildAgentInstallCommand(endpoint: string, token: string, nodeId?: string) {
   const normalizedEndpoint = endpoint.trim();
   if (!normalizedEndpoint) return "";
   const normalizedToken = token.trim() || "<YOUR_AGENT_TOKEN>";
+  const normalizedNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
 
   // POSIX 单引号转义：把内部的 ' 变成 '\'' （先闭合、插入转义后的引号、再重开）。
   // 注意必须用普通字符串字面量，模板字面量里的 \' 会被 JS 当成转义的引号，
@@ -9,9 +10,10 @@ export function buildAgentInstallCommand(endpoint: string, token: string) {
   const escapeShell = (value: string) => `'${String(value).replace(/'/g, "'\\''")}'`;
   const safeEndpoint = escapeShell(normalizedEndpoint);
   const safeToken = escapeShell(normalizedToken);
+  const nodeIdFlag = normalizedNodeId ? ` --node-id ${escapeShell(normalizedNodeId)}` : "";
   // one-click.sh 在 Linux 上本来就要求 root；很多最小化 VPS 以 root 登录且没装
   // sudo，固定加 sudo 会在 `sudo: command not found` 处直接失败（set -e）。
-  const install = `bash "$tmp/one-click.sh" install-agent --server-url ${safeEndpoint} --agent-token ${safeToken}`;
+  const install = `bash "$tmp/one-click.sh" install-agent --server-url ${safeEndpoint} --agent-token ${safeToken}${nodeIdFlag}`;
   return [
     `set -e`,
     `tmp="$(mktemp -d)"`,
@@ -49,20 +51,22 @@ export function isLoopbackAgentHost(endpoint: string): boolean {
   return ipv4.slice(1).every((part) => Number(part) <= 255);
 }
 
-export function buildAgentWindowsInstallCommand(endpoint: string, token: string) {
+export function buildAgentWindowsInstallCommand(endpoint: string, token: string, nodeId?: string) {
   const normalizedEndpoint = endpoint.trim();
   if (!normalizedEndpoint) return "";
   const normalizedToken = token.trim() || "<YOUR_AGENT_TOKEN>";
+  const normalizedNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
 
   const escapePwsh = (value: string) => String(value).replace(/'/g, "''");
   const safeEndpoint = escapePwsh(normalizedEndpoint);
   const safeToken = escapePwsh(normalizedToken);
+  const nodeIdFlag = normalizedNodeId ? ` -NodeId '${escapePwsh(normalizedNodeId)}'` : "";
   return [
     `$ErrorActionPreference = 'Stop'`,
     `$script = Join-Path $env:TEMP ("cybermonitor-one-click-" + [guid]::NewGuid().ToString() + ".ps1")`,
     `try {`,
     `  Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1' -OutFile $script -ErrorAction Stop`,
-    `  & $script install-agent -ServerUrl '${safeEndpoint}' -AgentToken '${safeToken}'`,
+    `  & $script install-agent -ServerUrl '${safeEndpoint}' -AgentToken '${safeToken}'${nodeIdFlag}`,
     `} finally {`,
     `  Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue`,
     `}`,

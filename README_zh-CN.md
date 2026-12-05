@@ -90,6 +90,25 @@ docker run -d --name cyber-monitor-agent --restart=always \
 
 部署完成后数秒内即可在公开状态页与管理后台查看该节点。Compose 完整配置（含持久化状态卷与可选 SMART 权限配置）见 [agent-example.yml](./agent-example.yml)。Linux 安装脚本需 root 权限，若当前已为 root 用户可省略 `sudo`。
 
+#### 重装系统 / 重连已有节点
+
+若服务器重装系统或需要重新绑定到已注册节点（保留原有节点配置、分组、告警、流量配额与历史趋势），可直接复用该节点的 `Node ID`：
+
+- **管理后台一键复制（推荐）**：在 **节点管理 → Agent 快速接入** 中选择目标已有节点，或打开对应离线节点的 **节点详情抽屉** 复制重装恢复命令（自动附带原 `Node ID`）。
+- **Linux / macOS**：
+  ```bash
+  # 重装后全新安装并绑定原 Node ID
+  sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN --node-id YOUR_NODE_ID
+  # 已有 Agent 切换/重绑 Node ID（已安装时可省略 --server-url；未安装时自动执行安装）
+  sudo bash one-click.sh reconnect-agent --node-id YOUR_NODE_ID --agent-token YOUR_TOKEN [--server-url http://YOUR_SERVER:25012]
+  ```
+- **Windows（以管理员身份运行 PowerShell）**：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN -NodeId YOUR_NODE_ID
+  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 reconnect-agent -NodeId YOUR_NODE_ID -AgentToken YOUR_TOKEN [-ServerUrl http://YOUR_SERVER:25012]
+  ```
+- **Docker / 二进制**：Docker 传入 `-e CM_NODE_ID=YOUR_NODE_ID`（配合 `CM_NODE_ID_FILE` 会持久化写入状态文件）；直接运行二进制时传入 `-node-id YOUR_NODE_ID`。
+
 ## 升级与卸载
 
 ### 升级
@@ -179,7 +198,7 @@ powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-server -KeepD
 | `-server-url` | `CM_SERVER_URL` | *（必填）* | 主控服务端公开接入地址（优先 gRPC，失败自动回退 HTTP 并周期性探测恢复） |
 | `-agent-token` | `CM_AGENT_TOKEN` | — | 引导注册 Token（首次注册后自动换取并持久化节点专属 Token） |
 | `-agent-token-file` | `CM_AGENT_TOKEN_FILE` | `~/.cybermonitor-agent-token` | 节点专属 Token 持久化文件路径（`0600`） |
-| `-node-id` | `CM_NODE_ID` | 自动生成 | 显式指定固定节点 ID（优先级高于 `-node-id-file` 与宿主机指纹） |
+| `-node-id` | `CM_NODE_ID` | 自动生成 | 显式指定固定节点 ID（优先级高于 `-node-id-file` 与宿主机指纹；配合 `-node-id-file` 使用时会同步落盘，便于重装恢复） |
 | `-node-id-file` | `CM_NODE_ID_FILE` | `~/.cybermonitor-node-id` | 节点 ID 持久化文件路径（`0600`） |
 | `-node-name` | `CM_NODE_NAME` | 宿主机名 | 上报给服务端的节点名称 |
 | `-node-alias` | `CM_NODE_ALIAS` | — | 初始节点显示名称（首次上报时写入，后续由管理后台维护） |
@@ -259,6 +278,9 @@ server {
 
 10. **Q：节点接入命令中的地址显示为 `localhost` 或 `127.0.0.1` 怎么办？**<br>
     **A：** 未配置 **Agent 对接地址** 时，后台会临时借用当前浏览器的访问地址生成接入命令（不落盘）。若通过反代、本机回环或内网地址访问后台导致被控节点无法连通，请在 **基础设置 → 接入配置** 中填写节点可达的 **Agent 对接地址**。启用分端口模式（`-public-listen`）时，建议地址自动采用状态页端口。
+
+11. **Q：服务器重装系统后，如何用原 Node ID 重新连接已有节点而不丢失历史与配置？**<br>
+    **A：** 在管理后台 **节点管理 → Agent 快速接入** 中选择目标已有节点，或打开该离线节点的 **节点详情抽屉** 一键复制重装恢复命令执行即可；也可手动指定原 `Node ID`：Linux/macOS 使用 `one-click.sh install-agent ... --node-id <ID>` 或 `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>`（交互菜单选项 `2` / `7` 均支持），Windows 使用 `one-click.ps1 install-agent ... -NodeId <ID>` 或 `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`，Docker 传入 `-e CM_NODE_ID=<ID>`，二进制直接运行传入 `-node-id <ID>`。
 
 ## 从源码构建
 

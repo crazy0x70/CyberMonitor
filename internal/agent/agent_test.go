@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -571,6 +573,113 @@ func TestRemoteUpdateCapableRespectsCanCurrentDeployUpdate(t *testing.T) {
 	runner2 := newAgentRunner(cfg, &fakeControlPlane{}, nil)
 	if !runner2.updateCapable {
 		t.Fatalf("expected runner.updateCapable=true when deployment can update")
+	}
+}
+
+func TestRemoteUpdateAllowedOverHTTPControlPlane(t *testing.T) {
+	origCanCurrentDeploy := canCurrentDeployUpdate
+	origCanDockerManaged := canDockerManagedUpdate
+	origCanSelfUpdate := canSelfUpdate
+	origApplyAsset := applyBinaryReleaseAsset
+	origRestart := restartSelf
+	defer func() {
+		canCurrentDeployUpdate = origCanCurrentDeploy
+		canDockerManagedUpdate = origCanDockerManaged
+		canSelfUpdate = origCanSelfUpdate
+		applyBinaryReleaseAsset = origApplyAsset
+		restartSelf = origRestart
+	}()
+
+	canCurrentDeployUpdate = func() bool { return true }
+	canDockerManagedUpdate = func() bool { return false }
+	canSelfUpdate = func() bool { return true }
+
+	httpCfg := Config{
+		ServerURL:    "http://127.0.0.1:25012",
+		NodeID:       "node-http-update",
+		NodeName:     "node-http-update",
+		AgentVersion: "v1.0.0",
+	}
+
+	if !remoteUpdateCapableForConfig(httpCfg) {
+		t.Fatalf("expected remoteUpdateCapableForConfig=true for http:// ServerURL when DisableUpdate=false")
+	}
+
+	disabledCfg := httpCfg
+	disabledCfg.DisableUpdate = true
+	if remoteUpdateCapableForConfig(disabledCfg) {
+		t.Fatalf("expected remoteUpdateCapableForConfig=false when DisableUpdate=true")
+	}
+
+	transport := &fakeControlPlane{}
+	runner := newAgentRunner(httpCfg, transport, metrics.NewCollector(httpCfg.NodeID, httpCfg.NodeName, "", nil))
+	runner.collectDiskDetails = nil
+	if !runner.updateCapable {
+		t.Fatalf("expected runner.updateCapable=true for http:// ServerURL")
+	}
+	runner.collectAndReport(context.Background())
+
+	transport.mu.Lock()
+	if len(transport.reportedStats) != 1 {
+		transport.mu.Unlock()
+		t.Fatalf("expected 1 reported stats sample, got %d", len(transport.reportedStats))
+	}
+	reported := transport.reportedStats[0]
+	transport.mu.Unlock()
+	if !reported.AgentRemoteUpdate || reported.AgentUpdateInsecure {
+		t.Fatalf("expected AgentRemoteUpdate=true and AgentUpdateInsecure=false over http://, got remote=%v insecure=%v", reported.AgentRemoteUpdate, reported.AgentUpdateInsecure)
+	}
+
+	applied := 0
+	restarted := 0
+	applyBinaryReleaseAsset = func(_ context.Context, currentVersion, targetVersion, downloadURL, checksumURL string) error {
+		applied++
+		return nil
+	}
+	restartSelf = func() error {
+		restarted++
+		return nil
+	}
+
+	var states []string
+	report := func(_ context.Context, _ string, state, version, message string) error {
+		states = append(states, state)
+		return nil
+	}
+
+	err := maybeApplyRemoteUpdate(
+		context.Background(),
+		report,
+		httpCfg,
+		&RemoteUpdateInstruction{
+			ID:          "upd-http-1",
+			Version:     "v1.0.1",
+			DownloadURL: "https://github.com/example/repo/releases/download/v1.0.1/agent",
+			ChecksumURL: "https://github.com/example/repo/releases/download/v1.0.1/SHA256SUMS",
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected maybeApplyRemoteUpdate to succeed over http://, got %v", err)
+	}
+	if applied != 1 || restarted != 1 {
+		t.Fatalf("expected apply=1 restart=1 over http://, got apply=%d restart=%d", applied, restarted)
+	}
+	if !slices.Equal(states, []string{"updating", "restarting"}) {
+		t.Fatalf("expected [updating restarting] states, got %v", states)
+	}
+
+	// DisableUpdate must still reject remote updates over http://.
+	states = nil
+	if err := maybeApplyRemoteUpdate(
+		context.Background(),
+		report,
+		disabledCfg,
+		&RemoteUpdateInstruction{ID: "upd-http-disabled", Version: "v1.0.2"},
+	); err != nil {
+		t.Fatalf("unexpected error reporting disabled update: %v", err)
+	}
+	if !slices.Equal(states, []string{"failed"}) {
+		t.Fatalf("expected [failed] state when DisableUpdate=true, got %v", states)
 	}
 }
 
@@ -1201,4 +1310,434 @@ func TestProbeCandidatesStopOnExpiredBudgetAndValidateSSRFEdges(t *testing.T) {
 	if badType.Status != "error" || badType.Error == "" {
 		t.Fatalf("expected unsupported probe type rejected, got %+v", badType)
 	}
+}
+
+func TestResolveOrCreateNodeIDExplicitPersistsToExplicitFile(t *testing.T) {
+	const (
+		explicitUUID = "550e8400-e29b-41d4-a716-446655440000"
+		staleUUID    = "11111111-2222-3333-4444-555555555555"
+	)
+
+	t.Run("writes explicit UUID into new ExplicitFile and subsequent call reads it back", func(t *testing.T) {
+		idFile := filepath.Join(t.TempDir(), "sub", "node-id")
+		got, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+			Explicit:     "  " + explicitUUID + "  ",
+			ExplicitFile: idFile,
+		})
+		if err != nil {
+			t.Fatalf("ResolveOrCreateNodeIDWithOptions failed: %v", err)
+		}
+		if got != explicitUUID {
+			t.Fatalf("expected %q, got %q", explicitUUID, got)
+		}
+
+		persisted, err := readTrimmedFile(idFile)
+		if err != nil || persisted != explicitUUID {
+			t.Fatalf("expected persisted UUID %q in %s, got %q err=%v", explicitUUID, idFile, persisted, err)
+		}
+
+		// Subsequent startup without explicit -node-id must reuse the persisted UUID.
+		reloaded, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+			Explicit:     "",
+			ExplicitFile: idFile,
+		})
+		if err != nil {
+			t.Fatalf("subsequent ResolveOrCreateNodeIDWithOptions failed: %v", err)
+		}
+		if reloaded != explicitUUID {
+			t.Fatalf("expected reloaded UUID %q, got %q", explicitUUID, reloaded)
+		}
+	})
+
+	t.Run("overwrites stale ID in ExplicitFile", func(t *testing.T) {
+		idFile := filepath.Join(t.TempDir(), "node-id")
+		if err := writeTrimmedFile(idFile, staleUUID); err != nil {
+			t.Fatalf("seed stale node-id file: %v", err)
+		}
+
+		got, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+			Explicit:     explicitUUID,
+			ExplicitFile: idFile,
+		})
+		if err != nil {
+			t.Fatalf("ResolveOrCreateNodeIDWithOptions failed: %v", err)
+		}
+		if got != explicitUUID {
+			t.Fatalf("expected %q, got %q", explicitUUID, got)
+		}
+
+		persisted, err := readTrimmedFile(idFile)
+		if err != nil || persisted != explicitUUID {
+			t.Fatalf("expected stale ID overwritten with %q, got %q err=%v", explicitUUID, persisted, err)
+		}
+
+		reloaded, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+			Explicit:     "",
+			ExplicitFile: idFile,
+		})
+		if err != nil || reloaded != explicitUUID {
+			t.Fatalf("expected subsequent reload to return %q, got %q err=%v", explicitUUID, reloaded, err)
+		}
+	})
+
+	t.Run("warns and still returns explicit UUID when ExplicitFile is not writable", func(t *testing.T) {
+		// Using a regular file as the parent directory makes writeTrimmedFile fail
+		// deterministically across root, non-root, and all operating systems.
+		blockingFile := filepath.Join(t.TempDir(), "read-only-parent")
+		if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+			t.Fatalf("create blocking file: %v", err)
+		}
+		unwritableFile := filepath.Join(blockingFile, "node-id")
+
+		var logBuf bytes.Buffer
+		origWriter := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origWriter)
+
+		got, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+			Explicit:     explicitUUID,
+			ExplicitFile: unwritableFile,
+		})
+		if err != nil {
+			t.Fatalf("expected nil error on unwritable ExplicitFile, got %v", err)
+		}
+		if got != explicitUUID {
+			t.Fatalf("expected %q, got %q", explicitUUID, got)
+		}
+		if !strings.Contains(logBuf.String(), "警告: 无法将显式节点 ID 写入") {
+			t.Fatalf("expected warning log for failed ExplicitFile write, got %q", logBuf.String())
+		}
+	})
+}
+
+func TestResolveOrCreateNodeIDValidationAndDefaultHomeSelfHeal(t *testing.T) {
+	invalidIDs := []struct {
+		name string
+		val  string
+	}{
+		{name: "parent traversal", val: "../bad"},
+		{name: "forward slash", val: "a/b"},
+		{name: "backslash", val: `a\b`},
+		{name: "dot", val: "."},
+		{name: "dotdot", val: ".."},
+		{name: "leading slash", val: "/abs-node"},
+		{name: "leading backslash", val: `\abs-node`},
+		{name: "null control char", val: "bad\x00id"},
+		{name: "newline control char", val: "bad\nid"},
+		{name: "tab control char", val: "bad\tid"},
+		{name: "del control char", val: "bad\x7fid"},
+		{name: "over 128 bytes ascii", val: strings.Repeat("a", 129)},
+		{name: "over 128 bytes utf8", val: strings.Repeat("中", 43)},
+	}
+
+	t.Run("validateNodeID accepts valid IDs and rejects empty", func(t *testing.T) {
+		for _, valid := range []struct {
+			raw  string
+			want string
+		}{
+			{raw: "550e8400-e29b-41d4-a716-446655440000", want: "550e8400-e29b-41d4-a716-446655440000"},
+			{raw: "  prod-web-01.example.com  ", want: "prod-web-01.example.com"},
+			{raw: strings.Repeat("a", 128), want: strings.Repeat("a", 128)},
+			{raw: "节点-01", want: "节点-01"},
+		} {
+			got, err := validateNodeID(valid.raw)
+			if err != nil || got != valid.want {
+				t.Fatalf("validateNodeID(%q) = (%q, %v), want (%q, nil)", valid.raw, got, err, valid.want)
+			}
+		}
+		for _, empty := range []string{"", "   \t\r\n"} {
+			if _, err := validateNodeID(empty); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("validateNodeID(%q) expected os.ErrInvalid, got %v", empty, err)
+			}
+		}
+	})
+
+	t.Run("invalid Explicit fails fast without writing ExplicitFile", func(t *testing.T) {
+		for _, tc := range invalidIDs {
+			t.Run(tc.name, func(t *testing.T) {
+				idFile := filepath.Join(t.TempDir(), "node-id")
+				if _, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+					Explicit:     tc.val,
+					ExplicitFile: idFile,
+				}); !errors.Is(err, os.ErrInvalid) {
+					t.Fatalf("Explicit=%q expected os.ErrInvalid, got %v", tc.val, err)
+				}
+				if _, statErr := os.Stat(idFile); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected ExplicitFile not created on invalid Explicit=%q, statErr=%v", tc.val, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid ExplicitFile fails fast", func(t *testing.T) {
+		for _, tc := range invalidIDs {
+			t.Run(tc.name, func(t *testing.T) {
+				idFile := filepath.Join(t.TempDir(), "node-id")
+				if err := os.WriteFile(idFile, []byte(tc.val+"\n"), 0o600); err != nil {
+					t.Fatalf("write invalid ExplicitFile: %v", err)
+				}
+				if _, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{
+					ExplicitFile: idFile,
+				}); !errors.Is(err, os.ErrInvalid) {
+					t.Fatalf("ExplicitFile content=%q expected os.ErrInvalid, got %v", tc.val, err)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid default home file self-heals", func(t *testing.T) {
+		for _, corrupted := range []string{"../bad", "a/b", "bad\x00id", strings.Repeat("z", 129)} {
+			tempHome := t.TempDir()
+			t.Setenv("HOME", tempHome)
+			t.Setenv("USERPROFILE", tempHome)
+
+			homeFile := filepath.Join(tempHome, defaultNodeIDFileName)
+			if err := os.WriteFile(homeFile, []byte(corrupted+"\n"), 0o600); err != nil {
+				t.Fatalf("write corrupted home node-id: %v", err)
+			}
+
+			healed, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{})
+			if err != nil {
+				t.Fatalf("expected self-heal for corrupted home file %q, got err=%v", corrupted, err)
+			}
+			if healed == "" || healed == corrupted {
+				t.Fatalf("expected fresh valid UUID replacing %q, got %q", corrupted, healed)
+			}
+			if _, valErr := validateNodeID(healed); valErr != nil {
+				t.Fatalf("self-healed node ID %q failed validation: %v", healed, valErr)
+			}
+
+			persisted, err := readTrimmedFile(homeFile)
+			if err != nil || persisted != healed {
+				t.Fatalf("expected healed node ID %q written to %s, got %q err=%v", healed, homeFile, persisted, err)
+			}
+
+			reloaded, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{})
+			if err != nil || reloaded != healed {
+				t.Fatalf("expected subsequent call to keep healed ID %q, got %q err=%v", healed, reloaded, err)
+			}
+		}
+	})
+}
+
+type reconnectRegisterCall struct {
+	nodeID         string
+	bootstrapToken string
+}
+
+type reconnectControlPlane struct {
+	mu                     sync.Mutex
+	expectedNodeID         string
+	expectedBootstrapToken string
+	activeToken            string
+	issuedToken            string
+	useHTTP401             bool
+	registerCalls          []reconnectRegisterCall
+	fetchTokens            []string
+	reportTokens           []string
+	reportedStats          []metrics.NodeStats
+}
+
+func (c *reconnectControlPlane) unauthorizedErr() error {
+	if c.useHTTP401 {
+		return &agentAPIStatusError{
+			operation:  "ingest",
+			statusCode: http.StatusUnauthorized,
+			message:    "invalid agent token",
+		}
+	}
+	return status.Error(codes.Unauthenticated, "invalid agent token")
+}
+
+func (c *reconnectControlPlane) RegisterNodeToken(_ context.Context, nodeID, bootstrapToken string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.registerCalls = append(c.registerCalls, reconnectRegisterCall{
+		nodeID:         nodeID,
+		bootstrapToken: bootstrapToken,
+	})
+	if nodeID != c.expectedNodeID || bootstrapToken != c.expectedBootstrapToken {
+		return "", c.unauthorizedErr()
+	}
+	c.activeToken = c.issuedToken
+	return c.issuedToken, nil
+}
+
+func (c *reconnectControlPlane) FetchConfig(_ context.Context, nodeID, token string) (RemoteConfig, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fetchTokens = append(c.fetchTokens, token)
+	if nodeID != c.expectedNodeID || token != c.activeToken {
+		return RemoteConfig{}, c.unauthorizedErr()
+	}
+	return RemoteConfig{Alias: "reconnected-node"}, nil
+}
+
+func (c *reconnectControlPlane) ReportStats(_ context.Context, stats metrics.NodeStats, token string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reportTokens = append(c.reportTokens, token)
+	if stats.NodeID != c.expectedNodeID || token != c.activeToken {
+		return false, c.unauthorizedErr()
+	}
+	c.reportedStats = append(c.reportedStats, stats)
+	return false, nil
+}
+
+func (c *reconnectControlPlane) ReportUpdate(context.Context, string, string, string, string, string, string) error {
+	return nil
+}
+
+func (c *reconnectControlPlane) Close() error { return nil }
+
+func TestAgentRunnerReconnectReregistersAndPersistsToken(t *testing.T) {
+	const (
+		existingNodeID = "550e8400-e29b-41d4-a716-446655440000"
+		bootstrapToken = "bootstrap-cluster-secret"
+	)
+
+	t.Run("missing TokenFile registers on bootstrap and persists dedicated token", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "agent-token")
+		cp := &reconnectControlPlane{
+			expectedNodeID:         existingNodeID,
+			expectedBootstrapToken: bootstrapToken,
+			issuedToken:            "dedicated-token-fresh-1",
+		}
+		cfg := Config{
+			ServerURL:  "https://monitor.example.com",
+			NodeID:     existingNodeID,
+			NodeName:   "reinstalled-host",
+			AgentToken: bootstrapToken,
+			TokenFile:  tokenFile,
+		}
+		runner := newAgentRunner(cfg, cp, metrics.NewCollector(existingNodeID, "reinstalled-host", "", nil))
+		runner.collectDiskDetails = nil
+		ctx := context.Background()
+
+		runner.bootstrapToken(ctx)
+		if runner.agentToken != "dedicated-token-fresh-1" || !runner.agentTokenDurable {
+			t.Fatalf("expected dedicated token persisted on bootstrap, got token=%q durable=%v", runner.agentToken, runner.agentTokenDurable)
+		}
+
+		persisted, err := readTrimmedFile(tokenFile)
+		if err != nil || persisted != "dedicated-token-fresh-1" {
+			t.Fatalf("expected persisted token %q in %s, got %q err=%v", "dedicated-token-fresh-1", tokenFile, persisted, err)
+		}
+
+		runner.syncRemoteConfig(ctx)
+		runner.collectAndReport(ctx)
+
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if len(cp.registerCalls) != 1 || cp.registerCalls[0].nodeID != existingNodeID || cp.registerCalls[0].bootstrapToken != bootstrapToken {
+			t.Fatalf("unexpected register calls: %+v", cp.registerCalls)
+		}
+		if len(cp.fetchTokens) != 1 || cp.fetchTokens[0] != "dedicated-token-fresh-1" {
+			t.Fatalf("expected FetchConfig with dedicated token, got %+v", cp.fetchTokens)
+		}
+		if len(cp.reportedStats) != 1 || cp.reportedStats[0].NodeID != existingNodeID {
+			t.Fatalf("expected stats reported under existing NodeID %q, got %+v", existingNodeID, cp.reportedStats)
+		}
+	})
+
+	t.Run("stale TokenFile re-registers on unauthorized FetchConfig and overwrites persisted token", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "agent-token")
+		if err := persistAgentToken(tokenFile, "stale-dedicated-token"); err != nil {
+			t.Fatalf("seed stale token file: %v", err)
+		}
+
+		cp := &reconnectControlPlane{
+			expectedNodeID:         existingNodeID,
+			expectedBootstrapToken: bootstrapToken,
+			activeToken:            "server-previous-rotated-token",
+			issuedToken:            "dedicated-token-fresh-2",
+		}
+		cfg := Config{
+			ServerURL:  "https://monitor.example.com",
+			NodeID:     existingNodeID,
+			NodeName:   "reinstalled-host",
+			AgentToken: bootstrapToken,
+			TokenFile:  tokenFile,
+		}
+		runner := newAgentRunner(cfg, cp, metrics.NewCollector(existingNodeID, "reinstalled-host", "", nil))
+		runner.collectDiskDetails = nil
+		ctx := context.Background()
+
+		runner.bootstrapToken(ctx)
+		if runner.agentToken != "stale-dedicated-token" {
+			t.Fatalf("expected stale token loaded from TokenFile first, got %q", runner.agentToken)
+		}
+
+		runner.syncRemoteConfig(ctx)
+		if runner.agentToken != "dedicated-token-fresh-2" || !runner.agentTokenDurable {
+			t.Fatalf("expected re-registered dedicated token after unauthorized FetchConfig, got token=%q durable=%v", runner.agentToken, runner.agentTokenDurable)
+		}
+
+		persisted, err := readTrimmedFile(tokenFile)
+		if err != nil || persisted != "dedicated-token-fresh-2" {
+			t.Fatalf("expected TokenFile overwritten with %q, got %q err=%v", "dedicated-token-fresh-2", persisted, err)
+		}
+
+		runner.collectAndReport(ctx)
+
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if len(cp.registerCalls) != 1 || cp.registerCalls[0].nodeID != existingNodeID || cp.registerCalls[0].bootstrapToken != bootstrapToken {
+			t.Fatalf("unexpected register calls: %+v", cp.registerCalls)
+		}
+		if !slices.Equal(cp.fetchTokens, []string{"stale-dedicated-token", "dedicated-token-fresh-2"}) {
+			t.Fatalf("expected FetchConfig retry after re-register, got tokens=%+v", cp.fetchTokens)
+		}
+		if len(cp.reportedStats) != 1 || cp.reportedStats[0].NodeID != existingNodeID {
+			t.Fatalf("expected ReportStats under existing NodeID %q, got %+v", existingNodeID, cp.reportedStats)
+		}
+	})
+
+	t.Run("stale TokenFile re-registers on HTTP 401 ReportStats and persists dedicated token", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "agent-token")
+		if err := persistAgentToken(tokenFile, "stale-dedicated-token"); err != nil {
+			t.Fatalf("seed stale token file: %v", err)
+		}
+
+		cp := &reconnectControlPlane{
+			expectedNodeID:         existingNodeID,
+			expectedBootstrapToken: bootstrapToken,
+			activeToken:            "server-previous-rotated-token",
+			issuedToken:            "dedicated-token-fresh-3",
+			useHTTP401:             true,
+		}
+		cfg := Config{
+			ServerURL:  "https://monitor.example.com",
+			NodeID:     existingNodeID,
+			NodeName:   "reinstalled-host",
+			AgentToken: bootstrapToken,
+			TokenFile:  tokenFile,
+		}
+		runner := newAgentRunner(cfg, cp, metrics.NewCollector(existingNodeID, "reinstalled-host", "", nil))
+		runner.collectDiskDetails = nil
+		ctx := context.Background()
+
+		runner.bootstrapToken(ctx)
+		runner.collectAndReport(ctx)
+
+		if runner.agentToken != "dedicated-token-fresh-3" || !runner.agentTokenDurable {
+			t.Fatalf("expected re-registered dedicated token after HTTP 401 ReportStats, got token=%q durable=%v", runner.agentToken, runner.agentTokenDurable)
+		}
+		persisted, err := readTrimmedFile(tokenFile)
+		if err != nil || persisted != "dedicated-token-fresh-3" {
+			t.Fatalf("expected TokenFile overwritten with %q, got %q err=%v", "dedicated-token-fresh-3", persisted, err)
+		}
+
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if len(cp.registerCalls) != 1 || cp.registerCalls[0].nodeID != existingNodeID || cp.registerCalls[0].bootstrapToken != bootstrapToken {
+			t.Fatalf("unexpected register calls: %+v", cp.registerCalls)
+		}
+		if !slices.Equal(cp.reportTokens, []string{"stale-dedicated-token", "dedicated-token-fresh-3"}) {
+			t.Fatalf("expected ReportStats retry after re-register, got tokens=%+v", cp.reportTokens)
+		}
+		if len(cp.reportedStats) != 1 || cp.reportedStats[0].NodeID != existingNodeID {
+			t.Fatalf("expected ReportStats under existing NodeID %q, got %+v", existingNodeID, cp.reportedStats)
+		}
+	})
 }

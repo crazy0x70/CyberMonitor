@@ -52,10 +52,9 @@ type agentRunner struct {
 	updateWG             sync.WaitGroup
 	errMu                sync.Mutex
 	errState             map[string]errorLogState
-	// 一次性预计算（部署模式探测、docker.sock 拨号、ServerURL 解析），tick 只读。
+	// 一次性预计算（部署模式探测、docker.sock 拨号），tick 只读。
 	deployMode          string
 	dockerManagedUpdate bool
-	updateInsecure      bool
 	updateCapable       bool
 }
 
@@ -186,7 +185,6 @@ func (t *remoteUpdateTracker) recordReport(updateID, state, version string) {
 var remoteUpdateNow = time.Now
 
 func newAgentRunner(cfg Config, transport agentControlPlane, collector *metrics.Collector) *agentRunner {
-	secureControlPlane := remoteUpdateControlPlaneSecure(cfg.ServerURL)
 	var collectDisks func(context.Context) ([]metrics.DiskDevice, string)
 	if collector != nil {
 		collectDisks = collector.CollectDiskDetails
@@ -202,7 +200,6 @@ func newAgentRunner(cfg Config, transport agentControlPlane, collector *metrics.
 		errState:            make(map[string]errorLogState),
 		deployMode:          string(updater.DetectDeployMode()),
 		dockerManagedUpdate: canDockerManagedUpdate(),
-		updateInsecure:      !secureControlPlane,
 		updateCapable:       remoteUpdateCapableForConfig(cfg),
 	}
 }
@@ -377,7 +374,6 @@ func (r *agentRunner) collectAndReport(ctx context.Context) {
 	sample.DeployMode = r.deployMode
 	sample.DockerManagedUpdate = r.dockerManagedUpdate
 	sample.AgentUpdateDisabled = r.cfg.DisableUpdate
-	sample.AgentUpdateInsecure = r.updateInsecure
 	sample.AgentRemoteUpdate = r.updateCapable
 
 	alias, group, tests, interval := r.runtimeCfg.Snapshot()

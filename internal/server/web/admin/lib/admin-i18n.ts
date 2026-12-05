@@ -1146,6 +1146,24 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["探测目标有未保存修改，请点击「完成」或「取消」。", "Probe target has unsaved changes. Click Done or Cancel."],
   ["服务商配置有未保存修改，请点击「完成」或「取消」。", "Provider settings have unsaved changes. Click Done or Cancel."],
   ["服务商类型：", "Provider type:"],
+  // Agent 按既有 Node ID 重装重连（节点管理快速接入与节点详情抽屉）
+  ["接入目标", "Onboarding target"],
+  ["作为新节点接入（默认）", "Connect as new node (default)"],
+  ["（离线）", " (offline)"],
+  [
+    "选择已有节点将绑定其 Node ID，重装系统后可恢复原配置与历史数据，避免重复注册新节点。",
+    "Selecting an existing node binds its Node ID so a reinstalled server restores its configuration and history instead of registering as a new node.",
+  ],
+  ["重装恢复命令", "Reinstall recovery command"],
+  ["复制", "Copy"],
+  ["复制 Linux/macOS 重连命令", "Copy Linux/macOS reconnect command"],
+  ["复制 Windows 重连命令", "Copy Windows reconnect command"],
+  [
+    "服务器重装系统后执行此命令，可复用当前 Node ID、配置与历史数据重新连接。",
+    "Run this command after reinstalling the OS to reconnect with the current Node ID, configuration, and history.",
+  ],
+  ["当前", "Current"],
+  ["最新", "Latest"],
 ] as const;
 
 const zhToEn = new Map<string, string>(ADMIN_ZH_TO_EN_ENTRIES);

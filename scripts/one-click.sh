@@ -5,6 +5,8 @@
 #   bash one-click.sh install-server   [--listen :25012] [--data-dir DIR] [--version V]
 #   bash one-click.sh install-agent    --server-url URL --agent-token TOKEN
 #                                      [--node-id ID] [--net-iface IFACE] [--disable-update] [--version V]
+#   bash one-click.sh reconnect-agent  --node-id ID --agent-token TOKEN
+#                                      [--server-url URL] [--net-iface IFACE] [--disable-update] [--version V]
 #   bash one-click.sh upgrade-server   [--version V]
 #   bash one-click.sh upgrade-agent    [--version V]
 #   bash one-click.sh uninstall-server [--keep-data]
@@ -32,7 +34,7 @@ die() {
 }
 
 usage() {
-  sed -n '3,14p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+  sed -n '3,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
 }
 
 init_platform() {
@@ -420,8 +422,48 @@ ensure_smartmontools() {
   return 0
 }
 
+validate_node_id() {
+  local id="$1"
+  local ws=$' \t\r\n\v\f'
+  while [[ -n "${id}" && "${ws}" == *"${id:0:1}"* ]]; do
+    id="${id:1}"
+  done
+  while [[ -n "${id}" && "${ws}" == *"${id:${#id}-1:1}"* ]]; do
+    id="${id:0:${#id}-1}"
+  done
+  [[ -n "${id}" ]] || die "无效的节点 ID: 不能为空"
+  if [[ "${id}" == "." || "${id}" == ".." ]]; then
+    die "无效的节点 ID: 不能为 . 或 .."
+  fi
+  if [[ "${id}" == */* || "${id}" == *\\* ]]; then
+    die "无效的节点 ID: 不能包含路径分隔符 / 或 \\"
+  fi
+  local byte_len stripped_len
+  byte_len="$(printf '%s' "${id}" | wc -c | tr -d '[:space:]')"
+  stripped_len="$(printf '%s' "${id}" | LC_ALL=C tr -d '\000-\037\177' | wc -c | tr -d '[:space:]')"
+  if [[ "${stripped_len}" -ne "${byte_len}" ]]; then
+    die "无效的节点 ID: 不能包含控制字符"
+  fi
+  if [[ "${byte_len}" -gt 128 ]]; then
+    die "无效的节点 ID: 长度不能超过 128 字节"
+  fi
+  printf '%s\n' "${id}"
+}
+
+request_node_token() {
+  local server_url="$1" token="$2" node_id="$3" response node_token
+  response="$(curl -fsS -G -X POST -H "X-AGENT-TOKEN: ${token}" \
+    --data-urlencode "node_id=${node_id}" \
+    "${server_url}/api/v1/agent/register")" ||
+    die "注册失败，请检查 Server 地址与 Agent Token"
+  node_token="$(printf '%s' "${response}" | sed -n 's/.*"agent_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [[ -n "${node_token}" ]] || die "注册失败：服务端未返回节点凭据"
+  printf '%s\n' "${node_token}"
+}
+
 install_agent() {
   local server_url="$1" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version
+  [[ -n "${server_url}" ]] || server_url="$(read_conf "${CONF_DIR}/agent.conf" CM_SERVER_URL)"
   while [[ "${server_url}" == */ ]]; do
     server_url="${server_url%/}"
   done
@@ -429,12 +471,17 @@ install_agent() {
   [[ -n "${token}" ]] || die "缺少 --agent-token"
   local id_file="${INSTALL_DIR}/.cybermonitor-node-id"
   local token_file="${INSTALL_DIR}/.cybermonitor-agent-token"
-  if [[ -z "${node_id}" && -f "${id_file}" ]]; then
+  if [[ -n "${node_id}" ]]; then
+    node_id="$(validate_node_id "${node_id}")"
+  elif [[ -f "${id_file}" ]]; then
     local bom
     bom="$(printf '\357\273\277')"
     node_id="$(awk 'NR == 1 { gsub(/\r/, ""); print; exit }' "${id_file}")"
     node_id="${node_id#${bom}}"
     node_id="$(printf '%s\n' "${node_id}" | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }')"
+    if [[ -n "${node_id}" ]]; then
+      node_id="$(validate_node_id "${node_id}")"
+    fi
   fi
   if [[ -z "${node_id}" ]]; then
     node_id="node-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
@@ -442,13 +489,8 @@ install_agent() {
   version="$(resolve_version "$6")"
 
   # 用接入 Token 换取本节点专属凭据。
-  local response node_token
-  response="$(curl -fsS -G -X POST -H "X-AGENT-TOKEN: ${token}" \
-    --data-urlencode "node_id=${node_id}" \
-    "${server_url}/api/v1/agent/register")" ||
-    die "注册失败，请检查 Server 地址与 Agent Token"
-  node_token="$(printf '%s' "${response}" | sed -n 's/.*"agent_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  [[ -n "${node_token}" ]] || die "注册失败：服务端未返回节点凭据"
+  local node_token
+  node_token="$(request_node_token "${server_url}" "${token}" "${node_id}")"
 
   download_binary agent "${version}"
   ensure_smartmontools
@@ -460,6 +502,76 @@ install_agent() {
   write_service agent "${env[@]}"
   echo
   echo "CyberMonitor Agent ${version} 已安装并启动"
+  echo "  Node ID: ${node_id}"
+}
+
+reconnect_agent() {
+  local server_url="$1" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version="$6"
+  [[ -n "${node_id}" ]] || die "缺少 --node-id"
+  node_id="$(validate_node_id "${node_id}")"
+  [[ -n "${token}" ]] || die "缺少 --agent-token"
+
+  local conf="${CONF_DIR}/agent.conf"
+  [[ -n "${server_url}" ]] || server_url="$(read_conf "${conf}" CM_SERVER_URL)"
+  while [[ "${server_url}" == */ ]]; do
+    server_url="${server_url%/}"
+  done
+  [[ -n "${server_url}" ]] || die "缺少 --server-url（未检测到已安装的 Agent 配置）"
+
+  if [[ ! -x "${INSTALL_DIR}/cyber-monitor-agent" ]]; then
+    install_agent "${server_url}" "${token}" "${node_id}" "${net_iface}" "${disable_update}" "${version}"
+    return
+  fi
+
+  local id_file="${INSTALL_DIR}/.cybermonitor-node-id"
+  local token_file="${INSTALL_DIR}/.cybermonitor-agent-token"
+  local node_token
+  node_token="$(request_node_token "${server_url}" "${token}" "${node_id}")"
+
+  write_secret_file "${id_file}" "${node_id}"
+  write_secret_file "${token_file}" "${node_token}"
+
+  local cur_server_url="" cur_net_iface="" cur_disable_update="" cur_id_file="" cur_token_file="" cur_explicit_id=""
+  local need_rewrite="0"
+  if [[ ! -f "${conf}" ]]; then
+    need_rewrite="1"
+  else
+    cur_server_url="$(read_conf "${conf}" CM_SERVER_URL)"
+    cur_net_iface="$(read_conf "${conf}" CM_NET_IFACE)"
+    cur_disable_update="$(read_conf "${conf}" CM_DISABLE_UPDATE)"
+    cur_id_file="$(read_conf "${conf}" CM_NODE_ID_FILE)"
+    cur_token_file="$(read_conf "${conf}" CM_AGENT_TOKEN_FILE)"
+    cur_explicit_id="$(read_conf "${conf}" CM_NODE_ID)"
+    if [[ "${server_url}" != "${cur_server_url}" ]] ||
+      [[ -n "${net_iface}" && "${net_iface}" != "${cur_net_iface}" ]] ||
+      [[ "${disable_update}" == "1" && "${cur_disable_update}" != "1" ]] ||
+      [[ "${cur_id_file}" != "${id_file}" ]] ||
+      [[ "${cur_token_file}" != "${token_file}" ]] ||
+      [[ -n "${cur_explicit_id}" ]]; then
+      need_rewrite="1"
+    fi
+  fi
+  if [[ "${OS}" == "linux" && ! -f "${SYSTEMD_DIR}/cyber-monitor-agent.service" ]]; then
+    need_rewrite="1"
+  elif [[ "${OS}" == "darwin" && ! -f "${LAUNCHD_DIR}/${LABEL_PREFIX}-agent.plist" ]]; then
+    need_rewrite="1"
+  fi
+
+  if [[ "${need_rewrite}" == "1" ]]; then
+    local effective_net_iface="${net_iface:-${cur_net_iface}}"
+    local effective_disable_update="${cur_disable_update}"
+    if [[ "${disable_update}" == "1" ]]; then
+      effective_disable_update="1"
+    fi
+    local env=("CM_SERVER_URL=${server_url}" "CM_NODE_ID_FILE=${id_file}" "CM_AGENT_TOKEN_FILE=${token_file}")
+    [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
+    [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
+    write_service agent "${env[@]}"
+  else
+    restart_service agent
+  fi
+  echo
+  echo "CyberMonitor Agent 已重新绑定并重启"
   echo "  Node ID: ${node_id}"
 }
 
@@ -499,16 +611,18 @@ menu() {
   echo "  1) 安装 Server        2) 安装 Agent"
   echo "  3) 升级 Server        4) 升级 Agent"
   echo "  5) 卸载 Server        6) 卸载 Agent"
+  echo "  7) 重连已有节点（切换 Node ID）"
   echo "  0) 退出"
   case "$(ask '请选择: ')" in
     1)
       install_server "$(ask "监听地址 [${DEFAULT_LISTEN}]: ")" "$(ask "数据目录 [$(default_data_dir)]: ")" ""
       ;;
     2)
-      local url token
+      local url token node_id_input
       url="$(ask 'Server 地址（例如 http://1.2.3.4:25012）: ')"
       token="$(ask 'Agent Token: ')"
-      install_agent "${url}" "${token}" "" "" "0" ""
+      node_id_input="$(ask '节点 ID（可选，重装恢复请填原 Node ID，留空自动生成）: ')"
+      install_agent "${url}" "${token}" "${node_id_input}" "" "0" ""
       ;;
     3) upgrade server "" ;;
     4) upgrade agent "" ;;
@@ -518,6 +632,18 @@ menu() {
       uninstall_server "${keep}"
       ;;
     6) uninstall_agent ;;
+    7)
+      local default_url url token node_id_input
+      default_url="$(read_conf "${CONF_DIR}/agent.conf" CM_SERVER_URL)"
+      if [[ -n "${default_url}" ]]; then
+        url="$(ask "Server 地址 [${default_url}]: " "${default_url}")"
+      else
+        url="$(ask 'Server 地址（例如 http://1.2.3.4:25012）: ')"
+      fi
+      token="$(ask 'Agent Token: ')"
+      node_id_input="$(ask '原节点 Node ID: ')"
+      reconnect_agent "${url}" "${token}" "${node_id_input}" "" "0" ""
+      ;;
     0) exit 0 ;;
     *) die "无效选项" ;;
   esac
@@ -558,6 +684,7 @@ main() {
     "" | install | remove | uninstall) menu ;;
     install-server) install_server "${listen}" "${data_dir}" "${version}" ;;
     install-agent) install_agent "${server_url}" "${token}" "${node_id}" "${net_iface}" "${disable_update}" "${version}" ;;
+    reconnect-agent) reconnect_agent "${server_url}" "${token}" "${node_id}" "${net_iface}" "${disable_update}" "${version}" ;;
     upgrade-server) upgrade server "${version}" ;;
     upgrade-agent) upgrade agent "${version}" ;;
     uninstall-server) uninstall_server "${keep_data}" ;;

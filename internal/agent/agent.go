@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -156,10 +155,6 @@ func maybeApplyRemoteUpdate(
 		log.Printf("拒绝远程更新: 当前 Agent 已禁用远程更新，目标版本=%s", targetVersion)
 		return reportUpdateState(report, update, "failed", targetVersion, "当前 Agent 已禁用远程更新")
 	}
-	if !remoteUpdateControlPlaneSecure(cfg.ServerURL) {
-		log.Printf("拒绝远程更新: Agent 控制面未使用 HTTPS，目标版本=%s", targetVersion)
-		return reportUpdateState(report, update, "failed", targetVersion, "控制面未使用 HTTPS，拒绝远程更新")
-	}
 	if canDockerManagedUpdate() {
 		return applyDockerManagedUpdate(ctx, report, cfg, update, currentVersion, targetVersion)
 	}
@@ -247,14 +242,6 @@ func applyBinarySelfUpdate(
 		return err
 	}
 	return nil
-}
-
-func remoteUpdateControlPlaneSecure(serverURL string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(serverURL))
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(parsed.Scheme, "https") && strings.TrimSpace(parsed.Host) != ""
 }
 
 func reportUpdateState(report updateReporter, update *RemoteUpdateInstruction, state, version, message string) error {

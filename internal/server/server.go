@@ -2660,9 +2660,6 @@ func resolveAgentUpdateUnsupportedReason(stats metrics.NodeStats) string {
 	if stats.AgentUpdateDisabled {
 		return "当前 Agent 已禁用远程更新"
 	}
-	if stats.AgentUpdateInsecure {
-		return "远程更新要求 Agent 使用 HTTPS 控制面"
-	}
 	if !stats.AgentRemoteUpdate {
 		return "当前 Agent 未上报远程更新能力"
 	}

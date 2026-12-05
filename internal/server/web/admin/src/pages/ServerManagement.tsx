@@ -9,6 +9,7 @@ import {
   InlineCopyText,
   Input,
   InputGroup,
+  Label,
   Meter,
   Select,
   Switch,
@@ -24,9 +25,11 @@ import {
   MagnifyingGlassIcon,
   PlusIcon,
   RocketLaunchIcon,
+  TerminalWindowIcon,
   TrashIcon,
   TreeStructureIcon,
   WarningIcon,
+  WindowsLogoIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
@@ -128,6 +131,18 @@ function normalizeRegionInput(value: string): string {
 const agentInstallLinuxId = "server-management-agent-install-linux";
 
 const agentInstallWindowsId = "server-management-agent-install-windows";
+
+const agentInstallTargetId = "server-management-agent-install-target";
+
+const NEW_NODE_INSTALL_VALUE = "__new__/auto";
+
+function resolveNodeInstallPlatform(osLabel?: string): "unix" | "windows" | null {
+  const normalized = String(osLabel || "").trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+  return normalized.includes("windows") ? "windows" : "unix";
+}
 
 type RenewPlan = "none" | "month" | "quarter" | "half" | "year";
 
@@ -968,11 +983,13 @@ export default function ServerManagement({
   const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
   const [batchUpdateProgress, setBatchUpdateProgress] = useState<{ done: number; total: number } | null>(null);
   const [copiedCommand, setCopiedCommand] = useState(false);
+  const [copiedDrawerCommand, setCopiedDrawerCommand] = useState<"unix" | "windows" | null>(null);
   const [refreshingAgentUpdate, setRefreshingAgentUpdate] = useState(false);
   const [agentUpdateInfo, setAgentUpdateInfo] = useState<AgentUpdateInfo | null>(null);
   const [updatingAgent, setUpdatingAgent] = useState(false);
   const [sourceConflict, setSourceConflict] = useState(false);
   const [installPlatform, setInstallPlatform] = useState<"unix" | "windows">("unix");
+  const [reconnectNodeId, setReconnectNodeId] = useState("");
   // A-01 步骤 3（D-08）：节点抽屉的规则草稿（完整列表，AlertRuleDraft 形态）与
   // 打开抽屉时的基线（settings.alert_rules 的原始存储形态）。抽屉内的全部规则
   // 操作只改草稿，随「保存配置」一次提交；「取消」放弃。
@@ -987,6 +1004,8 @@ export default function ServerManagement({
   const lastOpenedNodeCardRef = useRef("");
   const restoreFocusTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
+  const drawerCopyFeedbackTimerRef = useRef<number | null>(null);
+  const drawerCopySessionRef = useRef(0);
   const nodeDrawerBodyRef = useRef<HTMLDivElement>(null);
   const nodeRuleDrawerReturnRef = useRef<{ scrollTop: number; trigger: HTMLElement | null }>({
     scrollTop: 0,
@@ -1110,6 +1129,19 @@ export default function ServerManagement({
     [nodeListEntries],
   );
 
+  const reconnectNodeOptions = useMemo(
+    () => [
+      ...sortedNodeListEntries.filter((entry) => entry.nodeId && entry.node.status !== "online"),
+      ...sortedNodeListEntries.filter((entry) => entry.nodeId && entry.node.status === "online"),
+    ],
+    [sortedNodeListEntries],
+  );
+
+  const reconnectNodeEntryMap = useMemo(
+    () => new Map(reconnectNodeOptions.map((entry) => [entry.nodeId, entry])),
+    [reconnectNodeOptions],
+  );
+
   const toggleStatusFilter = (target: NodeStatusFilter) => {
     setStatusFilter((current) => (current === target && target !== "all" ? "all" : target));
   };
@@ -1170,21 +1202,31 @@ export default function ServerManagement({
   const agentEndpoint = configuredAgentEndpoint || agentEndpointSuggestion;
   const usingSuggestedEndpoint = !configuredAgentEndpoint && Boolean(agentEndpointSuggestion);
   const agentToken = settings?.agent_token?.trim() || "";
+  const effectiveReconnectNodeId =
+    reconnectNodeId && nodeLookup.has(reconnectNodeId) ? reconnectNodeId : "";
   const linuxInstallCommand = useMemo(
-    () => buildAgentInstallCommand(agentEndpoint, agentToken),
-    [agentEndpoint, agentToken],
+    () => buildAgentInstallCommand(agentEndpoint, agentToken, effectiveReconnectNodeId),
+    [agentEndpoint, agentToken, effectiveReconnectNodeId],
   );
   const windowsInstallCommand = useMemo(
-    () => buildAgentWindowsInstallCommand(agentEndpoint, agentToken),
-    [agentEndpoint, agentToken],
+    () => buildAgentWindowsInstallCommand(agentEndpoint, agentToken, effectiveReconnectNodeId),
+    [agentEndpoint, agentToken, effectiveReconnectNodeId],
   );
   const installReady = Boolean(linuxInstallCommand && windowsInstallCommand);
   const activeInstallCommand = installPlatform === "windows" ? windowsInstallCommand : linuxInstallCommand;
+
+  useEffect(() => {
+    if (reconnectNodeId && !nodeLookup.has(reconnectNodeId)) {
+      setReconnectNodeId("");
+    }
+  }, [nodeLookup, reconnectNodeId]);
 
   const editingNode = useMemo(
     () => nodeLookup.get(editingNodeId) || null,
     [editingNodeId, nodeLookup],
   );
+  const editingNodePresent = Boolean(editingNode);
+  const editingNodeIdValue = editingNode ? resolveNodeId(editingNode).trim() : "";
   const currentFormSignature = form ? formDraftSignature(form) : "";
   // A-01 步骤 3（D-08）：规则草稿签名与基线（makeRuleDraft→buildRulePayload 往返形态，
   // 与保存载荷同源）比较，规则草稿有变化同样激活「保存配置」。
@@ -1210,15 +1252,28 @@ export default function ServerManagement({
 
   useEffect(
     () => () => {
+      drawerCopySessionRef.current += 1;
       if (restoreFocusTimerRef.current !== null) {
         window.clearTimeout(restoreFocusTimerRef.current);
       }
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
       }
+      if (drawerCopyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(drawerCopyFeedbackTimerRef.current);
+      }
     },
     [],
   );
+
+  useEffect(() => {
+    drawerCopySessionRef.current += 1;
+    if (drawerCopyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(drawerCopyFeedbackTimerRef.current);
+      drawerCopyFeedbackTimerRef.current = null;
+    }
+    setCopiedDrawerCommand(null);
+  }, [editingNodeId, editingNodePresent]);
 
   useEffect(() => {
     if (!editingNode) {
@@ -1794,6 +1849,38 @@ export default function ServerManagement({
     });
   };
 
+  const copyDrawerReconnectCommand = (platform: "unix" | "windows", nodeId: string) => {
+    const command =
+      platform === "windows"
+        ? buildAgentWindowsInstallCommand(agentEndpoint, agentToken, nodeId)
+        : buildAgentInstallCommand(agentEndpoint, agentToken, nodeId);
+    if (!command) {
+      return;
+    }
+    const session = drawerCopySessionRef.current;
+    void runAction({
+      action: () => copyTextToClipboard(command),
+      fallbackError: "复制失败，请手动选择命令后复制",
+      fixedErrorText: true,
+      successToast: "命令已复制",
+      onSuccess: () => {
+        if (drawerCopySessionRef.current !== session) {
+          return;
+        }
+        setCopiedDrawerCommand(platform);
+        if (drawerCopyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(drawerCopyFeedbackTimerRef.current);
+        }
+        drawerCopyFeedbackTimerRef.current = window.setTimeout(() => {
+          drawerCopyFeedbackTimerRef.current = null;
+          if (drawerCopySessionRef.current === session) {
+            setCopiedDrawerCommand(null);
+          }
+        }, 1800);
+      },
+    });
+  };
+
   const handleCheckAgentUpdate = async () => {
     if (!editingNode || editorInputDisabled) {
       return;
@@ -2009,6 +2096,10 @@ export default function ServerManagement({
                 type="button"
                 variant="secondary"
                 size="base"
+                className={cn(
+                  copiedCommand &&
+                    "border-kumo-success/40 bg-kumo-success-tint text-kumo-success hover:bg-kumo-success-tint hover:text-kumo-success",
+                )}
                 icon={
                   copiedCommand ? (
                     <CheckIcon className="size-4 text-kumo-success" aria-hidden="true" />
@@ -2083,6 +2174,76 @@ export default function ServerManagement({
                   <span>中设置后直接复制使用。</span>
                 </p>
               </Banner>
+            ) : null}
+            {reconnectNodeOptions.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+                  <label
+                    htmlFor={agentInstallTargetId}
+                    className="shrink-0 text-[13px] font-medium text-kumo-subtle"
+                  >
+                    接入目标
+                  </label>
+                  <div className="w-full sm:max-w-[420px] sm:flex-1">
+                    <Select
+                      id={agentInstallTargetId}
+                      aria-label="接入目标"
+                      className="w-full text-sm"
+                      value={effectiveReconnectNodeId || NEW_NODE_INSTALL_VALUE}
+                      renderValue={(value) => {
+                        if (!value || value === NEW_NODE_INSTALL_VALUE) {
+                          return <span key={NEW_NODE_INSTALL_VALUE}>作为新节点接入（默认）</span>;
+                        }
+                        const entry = reconnectNodeEntryMap.get(String(value));
+                        if (!entry) {
+                          return <span key={NEW_NODE_INSTALL_VALUE}>作为新节点接入（默认）</span>;
+                        }
+                        return (
+                          <span key={entry.nodeId}>
+                            <span data-admin-i18n-skip="">
+                              {`${entry.nodeName} (${entry.nodeId})`}
+                            </span>
+                            {entry.node.status !== "online" ? <span>（离线）</span> : null}
+                          </span>
+                        );
+                      }}
+                      onValueChange={(value) => {
+                        if (value === null || value === NEW_NODE_INSTALL_VALUE) {
+                          setReconnectNodeId("");
+                          return;
+                        }
+                        const nextNodeId = String(value);
+                        setReconnectNodeId(nextNodeId);
+                        const detected = resolveNodeInstallPlatform(
+                          reconnectNodeEntryMap.get(nextNodeId)?.node.stats.os,
+                        );
+                        if (detected) {
+                          setInstallPlatform(detected);
+                        }
+                      }}
+                    >
+                      <Select.Option value={NEW_NODE_INSTALL_VALUE} className="text-sm">
+                        作为新节点接入（默认）
+                      </Select.Option>
+                      {reconnectNodeOptions.map((entry) => (
+                        <Select.Option
+                          key={entry.nodeId}
+                          value={entry.nodeId}
+                          className="text-sm"
+                        >
+                          <span data-admin-i18n-skip="">
+                            {`${entry.nodeName} (${entry.nodeId})`}
+                          </span>
+                          {entry.node.status !== "online" ? <span>（离线）</span> : null}
+                        </Select.Option>
+                      ))}
+                    </Select>
+                  </div>
+                </div>
+                <p className={adminHelpTextClass}>
+                  选择已有节点将绑定其 Node ID，重装系统后可恢复原配置与历史数据，避免重复注册新节点。
+                </p>
+              </div>
             ) : null}
             <code
               id={installPlatform === "windows" ? agentInstallWindowsId : agentInstallLinuxId}
@@ -2291,6 +2452,12 @@ export default function ServerManagement({
               const cpuCores = Number(cpu?.cores || 0);
               const cpuUsage =
                 isNodeOnline && Number.isFinite(cpu?.usage_percent) ? cpu.usage_percent : null;
+              const cpuMeta = [
+                cpuCores > 0 ? `${cpuCores}C` : "",
+                cpuUsage !== null ? `${cpuUsage.toFixed(1)}%` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
               const mem = editingNode.stats.memory;
               const memTotal = Number(mem?.total || 0);
               const memUsed = Number(mem?.used || 0);
@@ -2346,24 +2513,21 @@ export default function ServerManagement({
                     <div
                       className={cn(
                         adminGroupedCardRowClass,
-                        "flex min-h-0 flex-wrap items-start justify-between gap-x-4 gap-y-1 py-2.5",
+                        "flex min-h-0 items-baseline justify-between gap-x-4 py-2.5",
                       )}
                     >
                       <span className="shrink-0 text-[13px] font-medium text-kumo-subtle">处理器</span>
-                      <span className="min-w-0 text-right text-[13px] text-kumo-default">
+                      <span className="ml-auto flex min-w-0 flex-1 flex-wrap items-baseline justify-end gap-x-2 gap-y-0.5 text-right text-[13px] text-kumo-default">
                         {cpuModel ? (
-                          <span className="block truncate" data-admin-i18n-skip="" title={cpuModel}>
+                          <span className="max-w-full truncate" data-admin-i18n-skip="" title={cpuModel}>
                             {cpuModel}
                           </span>
                         ) : null}
-                        <span className="data-text text-xs text-kumo-subtle">
-                          {[
-                            cpuCores > 0 ? `${cpuCores}C` : "",
-                            cpuUsage !== null ? `${cpuUsage.toFixed(1)}%` : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" · ") || "--"}
-                        </span>
+                        {cpuMeta || !cpuModel ? (
+                          <span className="data-text shrink-0 whitespace-nowrap text-xs text-kumo-subtle">
+                            {cpuMeta || "--"}
+                          </span>
+                        ) : null}
                       </span>
                     </div>
                     <div
@@ -2555,81 +2719,99 @@ export default function ServerManagement({
               </h3>
               {editingNode.agent_update_supported ? (
                 <>
-                  <div className="space-y-3">
-                    <AdminKVField label="当前版本">
-                      <span className="data-text text-sm font-medium text-kumo-default">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-1 text-[13px]">
+                      <span className="text-kumo-subtle">当前</span>
+                      <span className="data-text font-semibold text-kumo-default">
                         {formatVersionLabel(editingAgentVersion)}
                       </span>
-                    </AdminKVField>
-                    <AdminKVField label="最新版本">
-                      <span
-                        className={cn(
-                          "text-sm font-medium text-kumo-default",
-                          agentLatestVersionIsValue && "data-text",
-                        )}
-                      >
-                        {agentLatestVersionLabel}
+                      <span className="text-kumo-subtle" aria-hidden="true">
+                        ·
                       </span>
-                    </AdminKVField>
-                    {(() => {
-                      const updateMeta = resolveAgentUpdateStateMeta(editingNode.agent_update_state);
-                      const updateMessage = editingNode.agent_update_message?.trim() || "";
-                      if (!updateMeta && !updateMessage) {
-                        return null;
-                      }
-                      return (
-                        <AdminKVField label="更新状态">
-                          <div className="space-y-1">
-                            {updateMeta ? (
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className={adminStatusBadgeClass(updateMeta.tone)}>
-                                  {updateMeta.label}
-                                </span>
-                                {editingNode.agent_update_target_version ? (
-                                  <span className="data-text text-xs text-kumo-subtle">
-                                    {formatVersionLabel(editingNode.agent_update_target_version)}
-                                  </span>
-                                ) : null}
-                              </div>
-                            ) : null}
-                            {updateMessage ? (
-                              <p
-                                className="break-words text-xs leading-relaxed text-kumo-subtle"
-                                data-admin-i18n-skip=""
-                              >
-                                {updateMessage}
-                              </p>
+                      {refreshingAgentUpdate && !agentUpdateInfo ? (
+                        <span key="checking" className="text-kumo-subtle">
+                          检查中…
+                        </span>
+                      ) : agentAlreadyLatest ? (
+                        <span key="latest-done" className="text-kumo-subtle">
+                          当前已为最新版
+                        </span>
+                      ) : (
+                        <span key="latest-value" className="inline-flex items-baseline gap-1.5">
+                          <span className="text-kumo-subtle">最新</span>
+                          <span
+                            className={cn(
+                              "font-medium",
+                              agentLatestVersionIsValue
+                                ? agentUpdateInfo?.available
+                                  ? "data-text text-kumo-link"
+                                  : "data-text text-kumo-default"
+                                : "text-kumo-subtle",
+                            )}
+                          >
+                            {agentLatestVersionLabel}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="ml-auto grid shrink-0 grid-cols-[repeat(2,minmax(max-content,1fr))] gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        className="h-8 w-full min-w-[84px] justify-center px-3 whitespace-nowrap"
+                        loading={refreshingAgentUpdate}
+                        onClick={handleCheckAgentUpdate}
+                        disabled={Boolean(agentUpdateDisabledReason) || editorInputDisabled}
+                        title={agentUpdateDisabledReason || undefined}
+                      >
+                        检查更新
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        className="h-8 w-full min-w-[84px] justify-center px-3 whitespace-nowrap"
+                        loading={updatingAgent}
+                        onClick={handleAgentUpdate}
+                        disabled={Boolean(agentUpdateActionDisabledReason) || editorInputDisabled}
+                        title={agentUpdateActionDisabledReason || undefined}
+                      >
+                        {updatingAgent ? "更新中" : "立即更新"}
+                      </Button>
+                    </div>
+                  </div>
+                  {(() => {
+                    const updateMeta = resolveAgentUpdateStateMeta(editingNode.agent_update_state);
+                    const updateMessage = editingNode.agent_update_message?.trim() || "";
+                    if (!updateMeta && !updateMessage) {
+                      return null;
+                    }
+                    return (
+                      <div className="space-y-1 pt-0.5">
+                        {updateMeta ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={adminStatusBadgeClass(updateMeta.tone)}>
+                              {updateMeta.label}
+                            </span>
+                            {editingNode.agent_update_target_version ? (
+                              <span className="data-text text-xs text-kumo-subtle">
+                                {formatVersionLabel(editingNode.agent_update_target_version)}
+                              </span>
                             ) : null}
                           </div>
-                        </AdminKVField>
-                      );
-                    })()}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      icon={ArrowsClockwiseIcon}
-                      loading={refreshingAgentUpdate}
-                      className="min-w-[104px] justify-center"
-                      onClick={handleCheckAgentUpdate}
-                      disabled={Boolean(agentUpdateDisabledReason) || editorInputDisabled}
-                      title={agentUpdateDisabledReason || undefined}
-                    >
-                      检查更新
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="primary"
-                      loading={updatingAgent}
-                      className="min-w-[104px] justify-center"
-                      onClick={handleAgentUpdate}
-                      disabled={Boolean(agentUpdateActionDisabledReason) || editorInputDisabled}
-                      title={agentUpdateActionDisabledReason || undefined}
-                    >
-                      {updatingAgent ? "更新中" : "立即更新"}
-                    </Button>
-                  </div>
+                        ) : null}
+                        {updateMessage ? (
+                          <p
+                            className="break-words text-xs leading-relaxed text-kumo-subtle"
+                            data-admin-i18n-skip=""
+                          >
+                            {updateMessage}
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <p className={adminHelpTextClass}>
@@ -2654,6 +2836,137 @@ export default function ServerManagement({
                     {resolveNodeId(editingNode)}
                   </InlineCopyText>
                 </AdminKVField>
+                {installReady && editingNodeIdValue && editingNode.status !== "online" ? (
+                  <AdminKVField label="重装恢复命令">
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          aria-label="复制 Linux/macOS 重连命令"
+                          className={cn(
+                            "group flex h-9 w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg border px-3 text-left shadow-xs outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:ring-offset-2 focus-visible:ring-offset-kumo-canvas",
+                            copiedDrawerCommand === "unix"
+                              ? "border-kumo-success/40 bg-kumo-success-tint text-kumo-success"
+                              : "border-kumo-line bg-kumo-base text-kumo-default hover:bg-kumo-tint hover:text-kumo-strong",
+                          )}
+                          onClick={() => copyDrawerReconnectCommand("unix", editingNodeIdValue)}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <TerminalWindowIcon
+                              className={cn(
+                                "size-4 shrink-0 transition-colors duration-150",
+                                copiedDrawerCommand === "unix"
+                                  ? "text-kumo-success"
+                                  : "text-kumo-subtle group-hover:text-kumo-default",
+                              )}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate text-[13px] font-medium" data-admin-i18n-skip="">
+                              Linux / macOS
+                            </span>
+                          </span>
+                          <span
+                            className={cn(
+                              "flex shrink-0 items-center gap-1 text-xs transition-opacity duration-150",
+                              copiedDrawerCommand === "unix"
+                                ? "opacity-100"
+                                : "pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100",
+                            )}
+                          >
+                            {copiedDrawerCommand === "unix" ? (
+                              <>
+                                <CheckIcon
+                                  weight="bold"
+                                  className="size-3.5 text-kumo-success"
+                                  aria-hidden="true"
+                                />
+                                <span key="copied" className="font-medium text-kumo-success">
+                                  已复制
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <CopyIcon
+                                  className="size-3.5 text-kumo-subtle transition-colors duration-150 group-hover:text-kumo-default"
+                                  aria-hidden="true"
+                                />
+                                <span
+                                  key="copy"
+                                  className="text-kumo-subtle transition-colors duration-150 group-hover:text-kumo-default"
+                                >
+                                  复制
+                                </span>
+                              </>
+                            )}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="复制 Windows 重连命令"
+                          className={cn(
+                            "group flex h-9 w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg border px-3 text-left shadow-xs outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:ring-offset-2 focus-visible:ring-offset-kumo-canvas",
+                            copiedDrawerCommand === "windows"
+                              ? "border-kumo-success/40 bg-kumo-success-tint text-kumo-success"
+                              : "border-kumo-line bg-kumo-base text-kumo-default hover:bg-kumo-tint hover:text-kumo-strong",
+                          )}
+                          onClick={() => copyDrawerReconnectCommand("windows", editingNodeIdValue)}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <WindowsLogoIcon
+                              className={cn(
+                                "size-4 shrink-0 transition-colors duration-150",
+                                copiedDrawerCommand === "windows"
+                                  ? "text-kumo-success"
+                                  : "text-kumo-subtle group-hover:text-kumo-default",
+                              )}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate text-[13px] font-medium" data-admin-i18n-skip="">
+                              Windows
+                            </span>
+                          </span>
+                          <span
+                            className={cn(
+                              "flex shrink-0 items-center gap-1 text-xs transition-opacity duration-150",
+                              copiedDrawerCommand === "windows"
+                                ? "opacity-100"
+                                : "pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100",
+                            )}
+                          >
+                            {copiedDrawerCommand === "windows" ? (
+                              <>
+                                <CheckIcon
+                                  weight="bold"
+                                  className="size-3.5 text-kumo-success"
+                                  aria-hidden="true"
+                                />
+                                <span key="copied" className="font-medium text-kumo-success">
+                                  已复制
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <CopyIcon
+                                  className="size-3.5 text-kumo-subtle transition-colors duration-150 group-hover:text-kumo-default"
+                                  aria-hidden="true"
+                                />
+                                <span
+                                  key="copy"
+                                  className="text-kumo-subtle transition-colors duration-150 group-hover:text-kumo-default"
+                                >
+                                  复制
+                                </span>
+                              </>
+                            )}
+                          </span>
+                        </button>
+                      </div>
+                      <p className={adminHelpTextClass}>
+                        服务器重装系统后执行此命令，可复用当前 Node ID、配置与历史数据重新连接。
+                      </p>
+                    </div>
+                  </AdminKVField>
+                ) : null}
                 <AdminKVField label="显示名称" htmlFor="node-alias">
                   <Input
                     id="node-alias"
@@ -2764,36 +3077,50 @@ export default function ServerManagement({
                   />
                 </AdminKVField>
                 {/* A-01 步骤 3：原「生命周期与告警」卡的两个前台显示开关移到本卡末尾（字段 id 不变）。 */}
-                <AdminKVField label="在 C&R 视图显示" htmlFor="node-visible-cr">
-                  <Switch
-                    id="node-visible-cr"
-                    aria-label="在 C&R 视图显示"
-                    size="base"
-                    checked={form.visibleInCR}
-                    disabled={editorBusy || sourceConflict}
-                    onCheckedChange={(checked: boolean) => {
-                      if (editorBusy || sourceConflict) {
-                        return;
-                      }
-                      updateFormField("visibleInCR", Boolean(checked));
-                    }}
-                  />
-                </AdminKVField>
-                <AdminKVField label="在 ALL 视图显示" htmlFor="node-visible-all">
-                  <Switch
-                    id="node-visible-all"
-                    aria-label="在 ALL 视图显示"
-                    size="base"
-                    checked={form.visibleInAll}
-                    disabled={editorBusy || sourceConflict}
-                    onCheckedChange={(checked: boolean) => {
-                      if (editorBusy || sourceConflict) {
-                        return;
-                      }
-                      updateFormField("visibleInAll", Boolean(checked));
-                    }}
-                  />
-                </AdminKVField>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="flex h-9 items-center justify-between gap-2.5 rounded-lg border border-kumo-line bg-kumo-base px-3">
+                    <Label
+                      htmlFor="node-visible-cr"
+                      className="cursor-pointer truncate text-[13px] font-medium text-kumo-default"
+                    >
+                      在 C&R 视图显示
+                    </Label>
+                    <Switch
+                      id="node-visible-cr"
+                      aria-label="在 C&R 视图显示"
+                      size="sm"
+                      checked={form.visibleInCR}
+                      disabled={editorBusy || sourceConflict}
+                      onCheckedChange={(checked: boolean) => {
+                        if (editorBusy || sourceConflict) {
+                          return;
+                        }
+                        updateFormField("visibleInCR", Boolean(checked));
+                      }}
+                    />
+                  </div>
+                  <div className="flex h-9 items-center justify-between gap-2.5 rounded-lg border border-kumo-line bg-kumo-base px-3">
+                    <Label
+                      htmlFor="node-visible-all"
+                      className="cursor-pointer truncate text-[13px] font-medium text-kumo-default"
+                    >
+                      在 ALL 视图显示
+                    </Label>
+                    <Switch
+                      id="node-visible-all"
+                      aria-label="在 ALL 视图显示"
+                      size="sm"
+                      checked={form.visibleInAll}
+                      disabled={editorBusy || sourceConflict}
+                      onCheckedChange={(checked: boolean) => {
+                        if (editorBusy || sourceConflict) {
+                          return;
+                        }
+                        updateFormField("visibleInAll", Boolean(checked));
+                      }}
+                    />
+                  </div>
+                </div>
               </div>
             </section>
 

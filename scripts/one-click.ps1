@@ -3,6 +3,7 @@
 #   .\one-click.ps1                                     interactive menu
 #   .\one-click.ps1 install-server   [-Listen :25012] [-DataDir DIR] [-Version V]
 #   .\one-click.ps1 install-agent    -ServerUrl URL -AgentToken TOKEN [-NodeId ID] [-NetIface IFACE] [-DisableUpdate] [-Version V]
+#   .\one-click.ps1 reconnect-agent  -NodeId ID -AgentToken TOKEN [-ServerUrl URL] [-NetIface IFACE] [-DisableUpdate] [-Version V]
 #   .\one-click.ps1 upgrade-server   [-Version V]
 #   .\one-click.ps1 upgrade-agent    [-Version V]
 #   .\one-click.ps1 uninstall-server [-KeepData]
@@ -330,25 +331,53 @@ function Ensure-Smartmontools {
   }
 }
 
-function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface, [bool]$NoUpdate, [string]$Ver) {
-  $Url = "$Url".Trim().TrimEnd("/")
-  if (-not $Url) { throw "-ServerUrl is required." }
-  if (-not $Token) { throw "-AgentToken is required." }
-  if (-not $Id -and (Test-Path $NodeIdFile)) { $Id = (Get-Content -LiteralPath $NodeIdFile -Raw).Trim() }
-  if (-not $Id) { $Id = "node-" + [guid]::NewGuid().ToString("N").Substring(0, 16) }
-  $Ver = Resolve-Version $Ver
+function Normalize-NodeId([string]$Raw) {
+  $id = "$Raw".Trim()
+  if (-not $id) { throw "Invalid -NodeId: must not be empty." }
+  if ($id -eq "." -or $id -eq "..") { throw "Invalid -NodeId: must not be '.' or '..'." }
+  if ($id.Contains("/") -or $id.Contains("\")) { throw "Invalid -NodeId: must not contain '/' or '\'." }
+  if ($id -match '[\x00-\x1F\x7F]') { throw "Invalid -NodeId: must not contain control characters." }
+  if ([Text.Encoding]::UTF8.GetByteCount($id) -gt 128) { throw "Invalid -NodeId: must not exceed 128 UTF-8 bytes." }
+  return $id
+}
 
+function Register-AgentNode([string]$Url, [string]$Token, [string]$Id) {
   # Exchange the shared agent token for a token dedicated to this node.
   $resp = Invoke-RestMethod -UseBasicParsing -Method Post -Headers @{ "X-AGENT-TOKEN" = $Token } `
     ("{0}/api/v1/agent/register?node_id={1}" -f $Url, [Uri]::EscapeDataString($Id))
   if (-not $resp.agent_token) { throw "Registration failed: the server returned no node token." }
+  return [string]$resp.agent_token
+}
+
+function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface, [bool]$NoUpdate, [string]$Ver) {
+  $Url = "$Url".Trim()
+  if (-not $Url) {
+    $existing = Get-ServiceCommand $AgentService
+    if ($existing -match '--server-url "([^"]*)"') { $Url = $Matches[1].Trim() }
+  }
+  $Url = $Url.TrimEnd("/")
+  if (-not $Url) { throw "-ServerUrl is required." }
+  if (-not $Token) { throw "-AgentToken is required." }
+  if ($Id) {
+    $Id = Normalize-NodeId $Id
+  } elseif (Test-Path $NodeIdFile) {
+    $rawId = Get-Content -LiteralPath $NodeIdFile -Raw
+    if ($null -ne $rawId) {
+      $fileId = $rawId.TrimStart([char]0xFEFF).Trim()
+      if ($fileId) { $Id = Normalize-NodeId $fileId }
+    }
+  }
+  if (-not $Id) { $Id = "node-" + [guid]::NewGuid().ToString("N").Substring(0, 16) }
+  $Ver = Resolve-Version $Ver
+
+  $nodeToken = Register-AgentNode $Url $Token $Id
 
   Stop-IfRunning $AgentService
   Install-Binary "agent" $Ver
   Ensure-Smartmontools
   Protect-InstallDir
   Write-SecretFile $NodeIdFile $Id
-  Write-SecretFile $TokenFile ([string]$resp.agent_token)
+  Write-SecretFile $TokenFile $nodeToken
 
   $cmd = "{0} --server-url {1} --node-id-file {2} --agent-token-file {3}" -f `
     (Quote (Get-BinaryPath "agent")), (Quote $Url), (Quote $NodeIdFile), (Quote $TokenFile)
@@ -357,6 +386,65 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd
   Write-Host ""
   Write-Host "CyberMonitor Agent $Ver installed and started"
+  Write-Host "  Node ID: $Id"
+}
+
+function Reconnect-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface, [bool]$NoUpdate, [string]$Ver) {
+  if (-not $Id) { throw "-NodeId is required." }
+  $Id = Normalize-NodeId $Id
+  if (-not $Token) { throw "-AgentToken is required." }
+  $existing = Get-ServiceCommand $AgentService
+  $Url = "$Url".Trim()
+  if (-not $Url -and $existing -match '--server-url "([^"]*)"') {
+    $Url = $Matches[1].Trim()
+  }
+  $Url = $Url.TrimEnd("/")
+  if (-not $Url) { throw "-ServerUrl is required (no installed Agent configuration found)." }
+
+  if (-not ((Test-Path (Get-BinaryPath "agent")) -and (Get-Service -Name $AgentService -ErrorAction SilentlyContinue))) {
+    Install-Agent $Url $Token $Id $Iface $NoUpdate $Ver
+    return
+  }
+
+  $nodeToken = Register-AgentNode $Url $Token $Id
+
+  Stop-IfRunning $AgentService
+  Protect-InstallDir
+  Write-SecretFile $NodeIdFile $Id
+  Write-SecretFile $TokenFile $nodeToken
+
+  $curUrl = ""
+  if ($existing -match '--server-url "([^"]*)"') { $curUrl = $Matches[1].Trim() }
+  $curIface = ""
+  if ($existing -match '--net-iface "([^"]*)"') { $curIface = $Matches[1] }
+  $curNoUpdate = ($existing -match '(?:^|\s)--disable-update(?:\s|$)')
+  $curNodeIdFile = ""
+  if ($existing -match '--node-id-file "([^"]*)"') { $curNodeIdFile = $Matches[1] }
+  $curTokenFile = ""
+  if ($existing -match '--agent-token-file "([^"]*)"') { $curTokenFile = $Matches[1] }
+  $hasExplicitNodeId = ($existing -match '(?:^|\s)--?node-id(?:\s|=)')
+
+  $Iface = "$Iface".Trim()
+  $effectiveIface = if ($Iface) { $Iface } else { $curIface }
+  $effectiveNoUpdate = ($NoUpdate -or $curNoUpdate)
+  $needUpdate = ($Url -ne $curUrl) -or
+    ($Iface -and $Iface -ne $curIface) -or
+    ($NoUpdate -and -not $curNoUpdate) -or
+    ($curNodeIdFile -ne $NodeIdFile) -or
+    ($curTokenFile -ne $TokenFile) -or
+    $hasExplicitNodeId
+
+  if ($needUpdate) {
+    $cmd = "{0} --server-url {1} --node-id-file {2} --agent-token-file {3}" -f `
+      (Quote (Get-BinaryPath "agent")), (Quote $Url), (Quote $NodeIdFile), (Quote $TokenFile)
+    if ($effectiveIface) { $cmd += " --net-iface " + (Quote $effectiveIface) }
+    if ($effectiveNoUpdate) { $cmd += " --disable-update" }
+    Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd
+  } else {
+    Start-Service -Name $AgentService
+  }
+  Write-Host ""
+  Write-Host "CyberMonitor Agent reconnected and restarted"
   Write-Host "  Node ID: $Id"
 }
 
@@ -390,14 +478,26 @@ function Show-Menu {
   Write-Host "  1) Install server     2) Install agent"
   Write-Host "  3) Upgrade server     4) Upgrade agent"
   Write-Host "  5) Uninstall server   6) Uninstall agent"
+  Write-Host "  7) Reconnect agent"
   Write-Host "  0) Exit"
   switch (Read-Host "Select") {
     "1" { Install-Server (Read-Host "Listen address [:25012]") (Read-Host "Data directory [$InstallDir\data]") "" }
-    "2" { Install-Agent (Read-Host "Server URL (e.g. http://1.2.3.4:25012)") (Read-Host "Agent token") "" "" $false "" }
+    "2" {
+      Install-Agent (Read-Host "Server URL (e.g. http://1.2.3.4:25012)") (Read-Host "Agent token") (Read-Host "Node ID (optional, enter existing ID to reconnect)") "" $false ""
+    }
     "3" { Upgrade-Component "server" $ServerService "" }
     "4" { Upgrade-Component "agent" $AgentService "" }
     "5" { Uninstall-Server ((Read-Host "Keep data directory? [y/N]") -match '^[Yy]') }
     "6" { Uninstall-Agent }
+    "7" {
+      $existing = Get-ServiceCommand $AgentService
+      $defaultUrl = ""
+      if ($existing -match '--server-url "([^"]*)"') { $defaultUrl = $Matches[1].Trim() }
+      $urlPrompt = if ($defaultUrl) { "Server URL [$defaultUrl]" } else { "Server URL (e.g. http://1.2.3.4:25012)" }
+      $inputUrl = Read-Host $urlPrompt
+      if (-not $inputUrl) { $inputUrl = $defaultUrl }
+      Reconnect-Agent $inputUrl (Read-Host "Agent token") (Read-Host "Existing Node ID") "" $false ""
+    }
     default { }
   }
 }
@@ -411,9 +511,10 @@ switch ($Command) {
   "" { Show-Menu }
   "install-server" { Install-Server $Listen $DataDir $Version }
   "install-agent" { Install-Agent $ServerUrl $AgentToken $NodeId $NetIface $DisableUpdate.IsPresent $Version }
+  "reconnect-agent" { Reconnect-Agent $ServerUrl $AgentToken $NodeId $NetIface $DisableUpdate.IsPresent $Version }
   "upgrade-server" { Upgrade-Component "server" $ServerService $Version }
   "upgrade-agent" { Upgrade-Component "agent" $AgentService $Version }
   "uninstall-server" { Uninstall-Server $KeepData.IsPresent }
   "uninstall-agent" { Uninstall-Agent }
-  default { Get-Content -LiteralPath $PSCommandPath -TotalCount 9 | Select-Object -Skip 2 | ForEach-Object { $_ -replace '^# ?', '' } }
+  default { Get-Content -LiteralPath $PSCommandPath -TotalCount 10 | Select-Object -Skip 2 | ForEach-Object { $_ -replace '^# ?', '' } }
 }

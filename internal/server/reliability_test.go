@@ -1301,5 +1301,53 @@ func TestPublicNodeViewMapsCloudDiskTypeToHDD(t *testing.T) {
 	}
 }
 
+func TestResolveAgentUpdateSupportedAllowsHTTPControlPlane(t *testing.T) {
+	httpStats := metrics.NodeStats{
+		NodeID:            "node-http-1",
+		OS:                "linux",
+		DeployMode:        "systemd",
+		AgentRemoteUpdate: true,
+	}
+	if !resolveAgentUpdateSupported(httpStats) {
+		t.Fatalf("expected HTTP agent to support remote updates, got reason=%q", resolveAgentUpdateUnsupportedReason(httpStats))
+	}
 
+	// Older agents reporting AgentUpdateInsecure=true over HTTP must also be accepted
+	// as long as AgentRemoteUpdate is true and AgentUpdateDisabled is false.
+	legacyHTTPStats := metrics.NodeStats{
+		NodeID:              "node-http-legacy",
+		OS:                  "linux",
+		DeployMode:          "systemd",
+		AgentRemoteUpdate:   true,
+		AgentUpdateDisabled: false,
+		AgentUpdateInsecure: true,
+	}
+	if !resolveAgentUpdateSupported(legacyHTTPStats) {
+		t.Fatalf("expected legacy HTTP agent with AgentUpdateInsecure=true to support remote updates, got reason=%q", resolveAgentUpdateUnsupportedReason(legacyHTTPStats))
+	}
 
+	legacyDockerHTTPStats := metrics.NodeStats{
+		NodeID:              "node-http-docker",
+		OS:                  "linux",
+		DeployMode:          "docker",
+		DockerManagedUpdate: true,
+		AgentRemoteUpdate:   true,
+		AgentUpdateDisabled: false,
+		AgentUpdateInsecure: true,
+	}
+	if !resolveAgentUpdateSupported(legacyDockerHTTPStats) {
+		t.Fatalf("expected docker-managed HTTP agent to support remote updates, got reason=%q", resolveAgentUpdateUnsupportedReason(legacyDockerHTTPStats))
+	}
+
+	disabledStats := legacyHTTPStats
+	disabledStats.AgentUpdateDisabled = true
+	if resolveAgentUpdateSupported(disabledStats) {
+		t.Fatalf("expected AgentUpdateDisabled=true to remain unsupported")
+	}
+
+	incapableStats := legacyHTTPStats
+	incapableStats.AgentRemoteUpdate = false
+	if resolveAgentUpdateSupported(incapableStats) {
+		t.Fatalf("expected AgentRemoteUpdate=false to remain unsupported")
+	}
+}

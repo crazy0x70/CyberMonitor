@@ -19,6 +19,7 @@ import (
 const (
 	defaultNodeIDFileName     = ".cybermonitor-node-id"
 	defaultAgentTokenFileName = ".cybermonitor-agent-token"
+	maxNodeIDBytes            = 128
 )
 
 type NodeIDOptions struct {
@@ -58,6 +59,14 @@ func ResolveOrCreateNodeIDWithOptions(opts NodeIDOptions) (string, error) {
 	opts = normalizeNodeIDOptions(opts)
 	nodeID, err := resolveNodeID(opts)
 	if err == nil {
+		if opts.Explicit != "" && opts.ExplicitFile != "" {
+			existing, readErr := readTrimmedFile(opts.ExplicitFile)
+			if readErr != nil || existing != nodeID {
+				if writeErr := writeTrimmedFile(opts.ExplicitFile, nodeID); writeErr != nil {
+					log.Printf("警告: 无法将显式节点 ID 写入 %s: %v", opts.ExplicitFile, writeErr)
+				}
+			}
+		}
 		return nodeID, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -90,13 +99,40 @@ func normalizeNodeIDOptions(opts NodeIDOptions) NodeIDOptions {
 	return opts
 }
 
+func validateNodeID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", fmt.Errorf("节点 ID 不能为空: %w", os.ErrInvalid)
+	}
+	if len(id) > maxNodeIDBytes {
+		return "", fmt.Errorf("节点 ID 长度超过 %d 字节: %w", maxNodeIDBytes, os.ErrInvalid)
+	}
+	if id == "." || id == ".." || filepath.IsAbs(id) || strings.HasPrefix(id, "/") || strings.HasPrefix(id, `\`) || strings.ContainsAny(id, `/\`) {
+		return "", fmt.Errorf("节点 ID %q 包含非法路径字符: %w", id, os.ErrInvalid)
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("节点 ID %q 包含非法控制字符: %w", id, os.ErrInvalid)
+		}
+	}
+	return id, nil
+}
+
 func resolveNodeID(opts NodeIDOptions) (string, error) {
 	if opts.Explicit != "" {
-		return opts.Explicit, nil
+		return validateNodeID(opts.Explicit)
 	}
 
 	if opts.ExplicitFile != "" {
-		return readTrimmedFile(opts.ExplicitFile)
+		value, err := readTrimmedFile(opts.ExplicitFile)
+		if err != nil {
+			return "", err
+		}
+		validated, err := validateNodeID(value)
+		if err != nil {
+			return "", fmt.Errorf("节点 ID 文件 %s 无效: %w", opts.ExplicitFile, err)
+		}
+		return validated, nil
 	}
 
 	homePath, homeErr := defaultNodeIDHomePath()
@@ -104,7 +140,13 @@ func resolveNodeID(opts NodeIDOptions) (string, error) {
 		value, err := readTrimmedFile(homePath)
 		switch {
 		case err == nil:
-			return value, nil
+			validated, valErr := validateNodeID(value)
+			if valErr == nil {
+				return validated, nil
+			}
+			if !errors.Is(valErr, os.ErrInvalid) {
+				return "", valErr
+			}
 		case errors.Is(err, os.ErrNotExist), errors.Is(err, os.ErrInvalid):
 		default:
 			return "", err

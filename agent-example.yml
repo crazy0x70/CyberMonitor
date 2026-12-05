@@ -11,8 +11,9 @@ services:
       # HTTPS 未显式写端口时，Agent 的 gRPC 连接会使用 443；HTTP 未显式写端口时会使用 80。
       CM_SERVER_URL: "${CM_SERVER_URL:?set CM_SERVER_URL, for example http://192.0.2.10:25012}"
       CM_AGENT_TOKEN: "${CM_AGENT_TOKEN:?set CM_AGENT_TOKEN}"
-      # 可选：显式指定固定节点 ID。未指定时，Agent 会优先复用 ~/.cybermonitor-node-id；
-      # 如果是 Docker 且没有可复用节点文件，则会退回到宿主机指纹稳定 UUID。
+      # 可选：显式指定固定节点 ID（常用于重装系统或迁移宿主机后按原 Node ID 重连恢复配置与历史）。
+      # 与下方 CM_NODE_ID_FILE 同时配置时，Agent 会将显式 ID 同步持久化写入状态文件，便于后续恢复与复用；
+      # 未指定时，优先复用状态文件；如果是 Docker 且没有可复用节点文件，则会退回到宿主机指纹稳定 UUID。
       # CM_NODE_ID: "existing-node-01"
       CM_NODE_ID_FILE: "/state/.cybermonitor-node-id"
       CM_AGENT_TOKEN_FILE: "/state/.cybermonitor-agent-token"

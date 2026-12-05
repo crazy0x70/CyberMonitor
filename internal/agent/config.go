@@ -182,7 +182,7 @@ func markRemoteNetworkTests(tests []metrics.NetworkTestConfig, forcePublicOnly b
 }
 
 func remoteUpdateCapableForConfig(cfg Config) bool {
-	return !cfg.DisableUpdate && remoteUpdateControlPlaneSecure(cfg.ServerURL) && canCurrentDeployUpdate()
+	return !cfg.DisableUpdate && canCurrentDeployUpdate()
 }
 
 func agentCapabilitiesForConfig(cfg Config) []string {

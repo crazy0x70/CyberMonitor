@@ -90,6 +90,25 @@ docker run -d --name cyber-monitor-agent --restart=always \
 
 The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. Linux installation requires root privileges (omit `sudo` if already running as root).
 
+#### Reconnect an Existing Node After OS Reinstall
+
+When reinstalling an OS or rebinding a host to an existing registered node (preserving its config, groups, alerts, traffic quotas, and time-series history), reuse the node's original `Node ID`:
+
+- **Admin Console One-Click Copy (Recommended)**: Pick the existing node from the selector in **Nodes → Quick Agent onboarding**, or open the offline node's detail drawer to copy its pre-filled reconnect command.
+- **Linux / macOS**:
+  ```bash
+  # Fresh install on a reinstalled host bound to an existing Node ID
+  sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN --node-id YOUR_NODE_ID
+  # Rebind an already installed Agent (omit --server-url to reuse the existing config; auto-installs if not yet installed)
+  sudo bash one-click.sh reconnect-agent --node-id YOUR_NODE_ID --agent-token YOUR_TOKEN [--server-url http://YOUR_SERVER:25012]
+  ```
+- **Windows (Administrator PowerShell)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN -NodeId YOUR_NODE_ID
+  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 reconnect-agent -NodeId YOUR_NODE_ID -AgentToken YOUR_TOKEN [-ServerUrl http://YOUR_SERVER:25012]
+  ```
+- **Docker / Standalone Binary**: Pass `-e CM_NODE_ID=YOUR_NODE_ID` in Docker (also persisted into `CM_NODE_ID_FILE` when configured) or `-node-id YOUR_NODE_ID` when running the binary directly.
+
 ## Upgrade & Uninstall
 
 ### Upgrade
@@ -179,7 +198,7 @@ For script installations, edit `/etc/cybermonitor/server.conf` and restart the s
 | `-server-url` | `CM_SERVER_URL` | *(required)* | Control server public ingress URL (prefers gRPC, falls back to HTTP with periodic gRPC recovery) |
 | `-agent-token` | `CM_AGENT_TOKEN` | — | Bootstrap registration token (exchanged for an isolated per-node token on enrollment) |
 | `-agent-token-file` | `CM_AGENT_TOKEN_FILE` | `~/.cybermonitor-agent-token` | Persistence file for the node's dedicated token (`0600`) |
-| `-node-id` | `CM_NODE_ID` | Auto | Explicit stable node ID (overrides `-node-id-file` and host fingerprint) |
+| `-node-id` | `CM_NODE_ID` | Auto | Explicit stable node ID (overrides `-node-id-file` and host fingerprint; also persisted to `-node-id-file` when configured for OS reinstall recovery) |
 | `-node-id-file` | `CM_NODE_ID_FILE` | `~/.cybermonitor-node-id` | Persistence file for the node ID (`0600`) |
 | `-node-name` | `CM_NODE_NAME` | System hostname | Node name reported to the server |
 | `-node-alias` | `CM_NODE_ALIAS` | — | Initial display alias (seeded on first report; server-managed afterward) |
@@ -259,6 +278,9 @@ Enable `CM_TRUST_PROXY_HEADERS=true` on the server and point agents' `--server-u
 
 10. **Q: Why does the onboarding command show `localhost` or `127.0.0.1`?**<br>
     **A:** When **Agent endpoint** is blank, the console derives a temporary URL from your current browser origin (never persisted). If you access the console via loopback, reverse proxy, or an internal address unreachable by agents, configure a reachable **Agent endpoint** under **Settings → Agent onboarding**. In split-port mode (`-public-listen`), the suggestion automatically uses the status page port.
+
+11. **Q: How do I reconnect a server to its existing node after reinstalling the OS without losing configuration or history?**<br>
+    **A:** In the admin console, select the existing node under **Nodes → Quick Agent onboarding** or copy the one-click reconnect command from the offline node's detail drawer. You can also pass the original `Node ID` manually: on Linux/macOS run `one-click.sh install-agent ... --node-id <ID>` or `one-click.sh reconnect-agent --node-id <ID> --agent-token <TOKEN>` (also available in interactive menu options `2` / `7`); on Windows run `one-click.ps1 install-agent ... -NodeId <ID>` or `one-click.ps1 reconnect-agent -NodeId <ID> -AgentToken <TOKEN>`; for Docker pass `-e CM_NODE_ID=<ID>`; for standalone binaries pass `-node-id <ID>`.
 
 ## Build from Source
 
