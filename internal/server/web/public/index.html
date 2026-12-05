@@ -148,7 +148,7 @@
           <nav id="group-tabs" class="group-tabs" aria-label="节点分组导航" data-i18n-attr="aria-label:groupTabsLabel"></nav>
         </div>
         <div class="fleet-controls">
-          <label class="fleet-search">
+          <div class="fleet-search">
             <svg class="fleet-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="11" cy="11" r="8"></circle>
               <path d="m21 21-4.3-4.3"></path>
@@ -166,8 +166,21 @@
               aria-label="搜索节点"
               data-i18n-attr="placeholder:searchPlaceholder,aria-label:searchLabel"
             />
+            <button
+              id="node-search-clear"
+              class="fleet-search-clear"
+              type="button"
+              hidden
+              aria-label="清除搜索"
+              data-i18n-attr="aria-label:clearSearch"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+                <path d="M4.5 4.5 11.5 11.5"></path>
+                <path d="M11.5 4.5 4.5 11.5"></path>
+              </svg>
+            </button>
             <kbd class="fleet-search-kbd" aria-hidden="true">/</kbd>
-          </label>
+          </div>
         </div>
       </div>
 

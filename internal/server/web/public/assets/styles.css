@@ -988,10 +988,60 @@ svg text {
   font-size: var(--fs-sm);
   outline: none;
   min-width: 0;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.fleet-search-input::-webkit-search-decoration,
+.fleet-search-input::-webkit-search-cancel-button {
+  display: none;
+  -webkit-appearance: none;
 }
 
 .fleet-search-input::placeholder {
   color: var(--label-3);
+}
+
+.fleet-search-clear {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--surface-sunken);
+  color: var(--label-2);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    transform var(--dur-1) var(--ease-out);
+}
+
+.fleet-search-clear svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fleet-search-clear:hover {
+    background: var(--hairline-strong);
+    color: var(--label-1);
+  }
+}
+
+.fleet-search-clear:active {
+  transform: scale(0.92);
+}
+
+.fleet-search-clear:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 
 .fleet-search-kbd {
@@ -1010,7 +1060,8 @@ svg text {
 }
 
 .fleet-search:focus-within .fleet-search-kbd,
-.fleet-search:has(.fleet-search-input:not(:placeholder-shown)) .fleet-search-kbd {
+.fleet-search:has(.fleet-search-input:not(:placeholder-shown)) .fleet-search-kbd,
+.fleet-search-clear:not([hidden]) + .fleet-search-kbd {
   opacity: 0;
 }
 
@@ -1688,6 +1739,7 @@ html[data-theme="dark"] .group-tab.active {
 }
 
 /* ===== 硬盘详情弹窗（极简精密仪器风格，复用 --surface-solid / --surface-sunken / --hairline / --shadow-3） ===== */
+html.disk-modal-open,
 body.disk-modal-open {
   overflow: hidden;
 }
@@ -3054,6 +3106,12 @@ html[data-theme="dark"] .network-loading-state span::after {
 
   .fleet-search {
     height: 44px;
+  }
+
+  .fleet-search-clear::after {
+    content: "";
+    position: absolute;
+    inset: -12px;
   }
 
   .fleet-search-input {
