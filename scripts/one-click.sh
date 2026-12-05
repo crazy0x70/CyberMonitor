@@ -68,13 +68,90 @@ default_data_dir() {
 
 # ---------- 版本与下载 ----------
 
+extract_release_tag() {
+  local url="${1:-}" tag=""
+  url="${url%%#*}"
+  url="${url%%\?*}"
+  while [[ "${url}" == */ ]]; do
+    url="${url%/}"
+  done
+  case "${url}" in
+    */releases/tag/*)
+      tag="${url#*/releases/tag/}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  if [[ -z "${tag}" || "${tag}" == "latest" || "${tag}" == */* || "${tag}" == *[[:space:]]* ]]; then
+    return 1
+  fi
+  printf '%s\n' "${tag}"
+}
+
 resolve_version() {
   local version="${1:-}"
   if [[ -z "${version}" || "${version}" == "latest" ]]; then
-    version="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" ||
-      die "无法获取最新版本，请用 --version 指定"
-    version="${version##*/}"
-    [[ "${version}" != "latest" ]] || die "仓库还没有发布版本"
+    version=""
+    local headers="" location="" effective_url=""
+
+    # Tier 1: 单跳 GET 提取 Location 响应头（避免 HEAD 被边缘限流，且不消耗 API 配额）。
+    headers="$(curl -fsS --connect-timeout 5 --max-time 10 \
+      -H "User-Agent: CyberMonitor-Installer" \
+      -D - -o /dev/null "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    if [[ -n "${headers}" ]]; then
+      location="$(printf '%s\n' "${headers}" | awk '
+        {
+          line = $0
+          sub(/\r$/, "", line)
+          if (tolower(line) ~ /^location:[[:space:]]*/) {
+            sub(/^[^:]*:[[:space:]]*/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            loc = line
+          }
+        }
+        END { if (loc != "") print loc }
+      ')"
+      if [[ -n "${location}" ]]; then
+        version="$(extract_release_tag "${location}" || true)"
+      fi
+    fi
+
+    # Tier 2: 透明代理场景下跟随重定向 GET 并校验最终 URL。
+    if [[ -z "${version}" ]]; then
+      effective_url="$(curl -fsSL --connect-timeout 5 --max-time 12 \
+        -H "User-Agent: CyberMonitor-Installer" \
+        -r 0-0 -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+      if [[ -n "${effective_url}" ]]; then
+        version="$(extract_release_tag "${effective_url}" || true)"
+      fi
+    fi
+
+    # Tier 3: GitHub REST API 回退。
+    if [[ -z "${version}" ]]; then
+      local api_tmp="" api_code=""
+      api_tmp="$(mktemp "${TMPDIR:-/tmp}/cybermonitor-release.XXXXXX")"
+      api_code="$(curl -sSL --connect-timeout 5 --max-time 15 \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: CyberMonitor-Installer" \
+        -o "${api_tmp}" -w '%{http_code}' \
+        "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
+      if [[ "${api_code}" == "200" ]]; then
+        version="$(read_json_string_field "${api_tmp}" "tag_name" || true)"
+        if [[ -z "${version}" || "${version}" == "latest" || "${version}" == */* || "${version}" == *[[:space:]]* ]]; then
+          version=""
+        fi
+      fi
+      rm -f "${api_tmp}"
+      if [[ -z "${version}" && "${api_code}" == "404" ]]; then
+        die "仓库还没有发布版本"
+      fi
+    fi
+
+    if [[ -z "${version}" || "${version}" == "latest" ]]; then
+      die "无法获取最新版本（GitHub 访问受限或触发限流），请稍后重试或追加 --version 指定版本"
+    fi
   fi
   [[ "${version}" == v* ]] || version="v${version}"
   echo "${version}"

@@ -41,24 +41,38 @@ function Get-BinaryPath([string]$Type) {
 function Resolve-Version([string]$Value) {
   $v = "$Value".Trim()
   if (-not $v -or $v -eq "latest") {
+    $v = ""
     # Prefer the web redirect URL first to avoid unauthenticated GitHub API rate limits (60/hr).
     try {
       $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
-      $req.Method = "HEAD"
+      $req.Method = "GET"
       $req.AllowAutoRedirect = $false
+      $req.UserAgent = "CyberMonitor-Installer"
       $req.Timeout = 15000
       $resp = $req.GetResponse()
       try {
         $loc = $resp.Headers["Location"]
-        if ($loc -and $loc -match '/tag/([^/?#]+)$') {
-          $v = $Matches[1]
+        if ($loc) {
+          $loc = $loc.Trim()
+          if ($loc -match '/releases/tag/([^/?#\s]+)/?(?:[?#].*)?$') {
+            $v = $Matches[1]
+          }
         }
       } finally {
         $resp.Close()
       }
     } catch {}
     if (-not $v -or $v -eq "latest") {
-      $v = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases/latest").tag_name
+      try {
+        $headers = @{ "Accept" = "application/vnd.github+json" }
+        $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -UserAgent "CyberMonitor-Installer" -Headers $headers "https://api.github.com/repos/$Repo/releases/latest"
+        if ($rel -and $rel.tag_name) {
+          $tag = "$($rel.tag_name)".Trim()
+          if ($tag -and $tag -ne "latest" -and -not $tag.Contains("/") -and $tag -notmatch '\s') {
+            $v = $tag
+          }
+        }
+      } catch {}
     }
     if (-not $v -or $v -eq "latest") { throw "Unable to resolve the latest release; pass -Version." }
   }
