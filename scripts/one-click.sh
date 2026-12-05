@@ -12,17 +12,21 @@
 #   bash one-click.sh uninstall-server [--keep-data]
 #   bash one-click.sh uninstall-agent
 #
-# Linux 需要 root。macOS 用 sudo 运行安装系统级服务（开机自启），
+# Linux 需要 root（非 root 时自动通过 sudo 提权）。macOS 用 sudo 运行安装系统级服务（开机自启），
 # 不用 sudo 安装到当前用户（登录自启）。
 set -euo pipefail
 
 REPO="crazy0x70/CyberMonitor"
+_HAS_INSTALL_DIR="${INSTALL_DIR:+1}"
+_HAS_CONF_DIR="${CONF_DIR:+1}"
+_HAS_LAUNCHD_DIR="${LAUNCHD_DIR:+1}"
+_HAS_LOG_DIR="${LOG_DIR:+1}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/CyberMonitor}"
 CONF_DIR="${CONF_DIR:-/etc/cybermonitor}"
 SYSTEMD_DIR="${SYSTEMD_SERVICE_DIR:-/etc/systemd/system}"
-LAUNCHD_DIR="/Library/LaunchDaemons"
+LAUNCHD_DIR="${LAUNCHD_DIR:-/Library/LaunchDaemons}"
 LAUNCHD_DOMAIN="system"
-LOG_DIR="/var/log"
+LOG_DIR="${LOG_DIR:-/var/log}"
 LABEL_PREFIX="io.github.crazy0x70.cyber-monitor"
 DEFAULT_LISTEN=":25012"
 OS=""
@@ -34,7 +38,27 @@ die() {
 }
 
 usage() {
-  sed -n '3,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+  local script_path="${BASH_SOURCE[0]:-}"
+  if [[ -n "${script_path}" && -f "${script_path}" && -r "${script_path}" ]]; then
+    sed -n '3,16p' "${script_path}" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+    return
+  fi
+  cat <<'EOF'
+
+  bash one-click.sh                                  交互菜单
+  bash one-click.sh install-server   [--listen :25012] [--data-dir DIR] [--version V]
+  bash one-click.sh install-agent    --server-url URL --agent-token TOKEN
+                                     [--node-id ID] [--net-iface IFACE] [--disable-update] [--version V]
+  bash one-click.sh reconnect-agent  --node-id ID --agent-token TOKEN
+                                     [--server-url URL] [--net-iface IFACE] [--disable-update] [--version V]
+  bash one-click.sh upgrade-server   [--version V]
+  bash one-click.sh upgrade-agent    [--version V]
+  bash one-click.sh uninstall-server [--keep-data]
+  bash one-click.sh uninstall-agent
+
+Linux 需要 root（非 root 时自动通过 sudo 提权）。macOS 用 sudo 运行安装系统级服务（开机自启），
+不用 sudo 安装到当前用户（登录自启）。
+EOF
 }
 
 init_platform() {
@@ -54,11 +78,11 @@ init_platform() {
     [[ "$(id -u)" -eq 0 ]] || die "请使用 root 运行"
     command -v systemctl >/dev/null 2>&1 || die "未检测到 systemd"
   elif [[ "$(id -u)" -ne 0 ]]; then
-    INSTALL_DIR="${HOME}/CyberMonitor"
-    CONF_DIR="${HOME}/CyberMonitor/etc"
-    LAUNCHD_DIR="${HOME}/Library/LaunchAgents"
+    [[ -n "${_HAS_INSTALL_DIR}" ]] || INSTALL_DIR="${HOME}/CyberMonitor"
+    [[ -n "${_HAS_CONF_DIR}" ]] || CONF_DIR="${HOME}/CyberMonitor/etc"
+    [[ -n "${_HAS_LAUNCHD_DIR}" ]] || LAUNCHD_DIR="${HOME}/Library/LaunchAgents"
     LAUNCHD_DOMAIN="gui/$(id -u)"
-    LOG_DIR="${HOME}/Library/Logs"
+    [[ -n "${_HAS_LOG_DIR}" ]] || LOG_DIR="${HOME}/Library/Logs"
   fi
 }
 
@@ -104,9 +128,9 @@ resolve_version() {
         {
           line = $0
           sub(/\r$/, "", line)
-          if (tolower(line) ~ /^location:[[:space:]]*/) {
-            sub(/^[^:]*:[[:space:]]*/, "", line)
-            sub(/[[:space:]]+$/, "", line)
+          if (tolower(line) ~ /^location:[ \t\r\n]*/) {
+            sub(/^[^:]*:[ \t\r\n]*/, "", line)
+            sub(/[ \t\r\n]+$/, "", line)
             loc = line
           }
         }
@@ -187,7 +211,7 @@ download_binary() {
     sub(/\r$/, "", n)
     sub(/^\*/, "", n)
     sub(/^\.\//, "", n)
-    if (n == a && h ~ /^[0-9a-f]{64}$/) { print h; exit }
+    if (n == a && length(h) == 64 && h ~ /^[0-9a-f]+$/) { print h; exit }
   }')" || true
   if [[ -z "${expected}" || "$(sha256_of "${tmp}")" != "${expected}" ]]; then
     rm -f "${tmp}"
@@ -265,16 +289,17 @@ read_json_string_field() {
   [[ -f "${file}" ]] || return 0
   awk -v key="\"${field}\"" '
     {
-      pos = index($0, key)
-      if (pos > 0) {
-        rest = substr($0, pos + length(key))
-        if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+      line = $0
+      while ((pos = index(line, key)) > 0) {
+        rest = substr(line, pos + length(key))
+        if (match(rest, /^[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
           val = substr(rest, RSTART, RLENGTH)
-          sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
+          sub(/^[ \t\r\n]*:[ \t\r\n]*"/, "", val)
           sub(/"$/, "", val)
           print val
           exit
         }
+        line = rest
       }
     }
   ' "${file}"
@@ -462,18 +487,18 @@ ensure_smartmontools() {
   echo "正在尝试安装 smartmontools（用于采集硬盘 SMART 信息，失败不影响 Agent 运行）..."
   if [[ "${OS}" == "linux" ]]; then
     if command -v apt-get >/dev/null 2>&1; then
-      (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends smartmontools) ||
+      (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends smartmontools) </dev/null ||
         echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     elif command -v dnf >/dev/null 2>&1; then
-      dnf install -y -q smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      dnf install -y -q smartmontools </dev/null || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     elif command -v yum >/dev/null 2>&1; then
-      yum install -y -q smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      yum install -y -q smartmontools </dev/null || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     elif command -v apk >/dev/null 2>&1; then
-      apk add --no-cache smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      apk add --no-cache smartmontools </dev/null || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     elif command -v pacman >/dev/null 2>&1; then
-      pacman -Sy --noconfirm --needed smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      pacman -Sy --noconfirm --needed smartmontools </dev/null || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     elif command -v zypper >/dev/null 2>&1; then
-      zypper --non-interactive install -y smartmontools || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+      zypper --non-interactive install -y smartmontools </dev/null || echo "警告: 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
     else
       echo "警告: 未识别的包管理器，跳过 smartmontools 安装" >&2
     fi
@@ -490,9 +515,9 @@ ensure_smartmontools() {
     fi
     if [[ -n "${brew_bin}" ]]; then
       if [[ "$(id -u)" -ne 0 ]]; then
-        HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+        HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools </dev/null || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
       elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-        sudo -H -u "${SUDO_USER}" env HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
+        sudo -H -u "${SUDO_USER}" env HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 "${brew_bin}" install smartmontools </dev/null || echo "警告: brew 安装 smartmontools 失败，将继续使用基础硬盘信息" >&2
       fi
     fi
   fi
@@ -516,8 +541,8 @@ validate_node_id() {
     die "无效的节点 ID: 不能包含路径分隔符 / 或 \\"
   fi
   local byte_len stripped_len
-  byte_len="$(printf '%s' "${id}" | wc -c | tr -d '[:space:]')"
-  stripped_len="$(printf '%s' "${id}" | LC_ALL=C tr -d '\000-\037\177' | wc -c | tr -d '[:space:]')"
+  byte_len="$(printf '%s' "${id}" | wc -c | tr -d ' \t\r\n\v\f')"
+  stripped_len="$(printf '%s' "${id}" | LC_ALL=C tr -d '\000-\037\177' | wc -c | tr -d ' \t\r\n\v\f')"
   if [[ "${stripped_len}" -ne "${byte_len}" ]]; then
     die "无效的节点 ID: 不能包含控制字符"
   fi
@@ -527,15 +552,56 @@ validate_node_id() {
   printf '%s\n' "${id}"
 }
 
+urlencode() {
+  local LC_ALL=C
+  local raw="$1" i ch hex
+  local len="${#raw}"
+  for ((i = 0; i < len; i++)); do
+    ch="${raw:i:1}"
+    case "${ch}" in
+      [A-Za-z0-9._~-]) printf '%s' "${ch}" ;;
+      *)
+        printf -v hex '%02X' "'${ch}"
+        printf '%%%s' "${hex#${hex%??}}"
+        ;;
+    esac
+  done
+}
+
 request_node_token() {
-  local server_url="$1" token="$2" node_id="$3" response node_token
-  response="$(curl -fsS -G -X POST -H "X-AGENT-TOKEN: ${token}" \
-    --data-urlencode "node_id=${node_id}" \
-    "${server_url}/api/v1/agent/register")" ||
-    die "注册失败，请检查 Server 地址与 Agent Token"
-  node_token="$(printf '%s' "${response}" | sed -n 's/.*"agent_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  [[ -n "${node_token}" ]] || die "注册失败：服务端未返回节点凭据"
-  printf '%s\n' "${node_token}"
+  local server_url="$1" token="$2" node_id="$3"
+  local encoded_id reg_tmp http_code node_token err_msg
+  encoded_id="$(urlencode "${node_id}")"
+  reg_tmp="$(mktemp "${TMPDIR:-/tmp}/cybermonitor-register.XXXXXX")"
+  http_code="$(curl -sS --connect-timeout 5 --max-time 15 \
+    -X POST \
+    -H "X-AGENT-TOKEN: ${token}" \
+    --data "" \
+    -o "${reg_tmp}" -w '%{http_code}' \
+    "${server_url}/api/v1/agent/register?node_id=${encoded_id}" || true)"
+  if [[ "${http_code}" == "200" ]]; then
+    node_token="$(read_json_string_field "${reg_tmp}" "agent_token" || true)"
+    rm -f "${reg_tmp}"
+    [[ -n "${node_token}" ]] || die "注册失败：服务端未返回节点凭据"
+    printf '%s\n' "${node_token}"
+    return 0
+  fi
+  err_msg="$(read_json_string_field "${reg_tmp}" "error" || true)"
+  rm -f "${reg_tmp}"
+  case "${http_code}" in
+    "" | 000)
+      die "注册失败：无法连接 Server（${server_url}），请检查网络、防火墙与 Server 地址"
+      ;;
+    401 | 403)
+      die "注册失败（HTTP ${http_code}${err_msg:+: ${err_msg}}）：Agent Token 无效，请检查管理后台配置"
+      ;;
+    429)
+      die "注册失败（HTTP 429${err_msg:+: ${err_msg}}）：注册请求触发限流，请稍后重试"
+      ;;
+    *)
+      die "注册失败（HTTP ${http_code}${err_msg:+: ${err_msg}}），请检查 Server 地址与 Agent Token"
+      ;;
+  esac
 }
 
 install_agent() {
@@ -555,7 +621,7 @@ install_agent() {
     bom="$(printf '\357\273\277')"
     node_id="$(awk 'NR == 1 { gsub(/\r/, ""); print; exit }' "${id_file}")"
     node_id="${node_id#${bom}}"
-    node_id="$(printf '%s\n' "${node_id}" | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }')"
+    node_id="$(printf '%s\n' "${node_id}" | awk '{ gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, ""); print; exit }')"
     if [[ -n "${node_id}" ]]; then
       node_id="$(validate_node_id "${node_id}")"
     fi
@@ -678,8 +744,12 @@ upgrade() {
 # ---------- 入口 ----------
 
 ask() {
-  local prompt="$1" default="${2:-}" answer
-  read -r -p "${prompt}" answer
+  local prompt="$1" default="${2:-}" answer=""
+  if [[ ! -t 0 && -r /dev/tty ]]; then
+    read -r -p "${prompt}" answer </dev/tty || true
+  else
+    read -r -p "${prompt}" answer || true
+  fi
   echo "${answer:-${default}}"
 }
 
@@ -731,6 +801,7 @@ need_value() {
 }
 
 main() {
+  local orig_args=("$@")
   local cmd="${1:-}"
   [[ $# -eq 0 ]] || shift
   case "${cmd}" in
@@ -739,6 +810,17 @@ main() {
       return
       ;;
   esac
+  if [[ "$(uname -s)" == "Linux" && "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 || die "请使用 root 运行"
+    local script_path="${BASH_SOURCE[0]:-}"
+    if [[ -n "${script_path}" && -f "${script_path}" && -r "${script_path}" ]]; then
+      exec sudo bash "${script_path}" ${orig_args[@]+"${orig_args[@]}"}
+    fi
+    command -v curl >/dev/null 2>&1 || die "请先安装 curl"
+    local script_url="${CYBERMONITOR_SCRIPT_URL:-https://raw.githubusercontent.com/${REPO}/main/scripts/one-click.sh}"
+    curl -fsSL "${script_url}" | sudo bash -s -- ${orig_args[@]+"${orig_args[@]}"}
+    return $?
+  fi
   init_platform
 
   local listen="" data_dir="" version="" server_url="" token="" node_id="" net_iface="" disable_update="0" keep_data="0"

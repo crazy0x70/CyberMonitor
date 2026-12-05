@@ -357,7 +357,8 @@ function Normalize-NodeId([string]$Raw) {
 
 function Register-AgentNode([string]$Url, [string]$Token, [string]$Id) {
   # Exchange the shared agent token for a token dedicated to this node.
-  $resp = Invoke-RestMethod -UseBasicParsing -Method Post -Headers @{ "X-AGENT-TOKEN" = $Token } `
+  $resp = Invoke-RestMethod -UseBasicParsing -Method Post -TimeoutSec 15 -Body "" `
+    -Headers @{ "X-AGENT-TOKEN" = $Token } `
     ("{0}/api/v1/agent/register?node_id={1}" -f $Url, [Uri]::EscapeDataString($Id))
   if (-not $resp.agent_token) { throw "Registration failed: the server returned no node token." }
   return [string]$resp.agent_token
@@ -530,5 +531,20 @@ switch ($Command) {
   "upgrade-agent" { Upgrade-Component "agent" $AgentService $Version }
   "uninstall-server" { Uninstall-Server $KeepData.IsPresent }
   "uninstall-agent" { Uninstall-Agent }
-  default { Get-Content -LiteralPath $PSCommandPath -TotalCount 10 | Select-Object -Skip 2 | ForEach-Object { $_ -replace '^# ?', '' } }
+  default {
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+      Get-Content -LiteralPath $PSCommandPath -TotalCount 10 | Select-Object -Skip 2 | ForEach-Object { $_ -replace '^# ?', '' }
+    } else {
+      @(
+        "  one-click.ps1                                     interactive menu"
+        "  one-click.ps1 install-server   [-Listen :25012] [-DataDir DIR] [-Version V]"
+        "  one-click.ps1 install-agent    -ServerUrl URL -AgentToken TOKEN [-NodeId ID] [-NetIface IFACE] [-DisableUpdate] [-Version V]"
+        "  one-click.ps1 reconnect-agent  -NodeId ID -AgentToken TOKEN [-ServerUrl URL] [-NetIface IFACE] [-DisableUpdate] [-Version V]"
+        "  one-click.ps1 upgrade-server   [-Version V]"
+        "  one-click.ps1 upgrade-agent    [-Version V]"
+        "  one-click.ps1 uninstall-server [-KeepData]"
+        "  one-click.ps1 uninstall-agent"
+      ) | ForEach-Object { Write-Host $_ }
+    }
+  }
 }

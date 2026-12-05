@@ -34,20 +34,18 @@
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
-sudo bash one-click.sh install-server
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-server
 ```
 
 安装完成后，终端将输出公开状态页地址、随机管理后台路径、管理员账号及一次性初始密码，请首次登录后及时修改密码。
 
 - 默认监听 `:25012`，可通过 `--listen :8080` 指定端口、通过 `--data-dir /path` 指定数据目录。
-- macOS 省略 `sudo` 时将安装为用户级服务（`~/CyberMonitor/`）。
+- Linux 下非 root 用户会自动通过 `sudo` 提权，`root` 用户无需 `sudo` 可直接运行；macOS 省略 `sudo` 时将安装为用户级服务（`~/CyberMonitor/`），如需系统级服务请通过 `sudo bash -s --` 执行。
 
 #### Windows（以管理员身份运行 PowerShell）
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1 -OutFile one-click.ps1
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-server
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-server
 ```
 
 #### Docker
@@ -69,14 +67,13 @@ Docker Compose 完整示例见 [server-example.yml](./server-example.yml)。
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
-sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
 ```
 
 #### Windows（以管理员身份运行 PowerShell）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
 ```
 
 #### Docker（Linux 宿主机）
@@ -88,7 +85,7 @@ docker run -d --name cyber-monitor-agent --restart=always \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
 ```
 
-部署完成后数秒内即可在公开状态页与管理后台查看该节点。Compose 完整配置（含持久化状态卷与可选 SMART 权限配置）见 [agent-example.yml](./agent-example.yml)。Linux 安装脚本需 root 权限，若当前已为 root 用户可省略 `sudo`。
+部署完成后数秒内即可在公开状态页与管理后台查看该节点。Compose 完整配置（含持久化状态卷与可选 SMART 权限配置）见 [agent-example.yml](./agent-example.yml)。Linux 下非 root 用户会自动通过 `sudo` 提权，`root` 用户无需 `sudo` 可直接运行。
 
 #### 重装系统 / 重连已有节点
 
@@ -98,14 +95,16 @@ docker run -d --name cyber-monitor-agent --restart=always \
 - **Linux / macOS**：
   ```bash
   # 重装后全新安装并绑定原 Node ID
-  sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN --node-id YOUR_NODE_ID
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN' --node-id 'YOUR_NODE_ID'
   # 已有 Agent 切换/重绑 Node ID（已安装时可省略 --server-url；未安装时自动执行安装）
-  sudo bash one-click.sh reconnect-agent --node-id YOUR_NODE_ID --agent-token YOUR_TOKEN [--server-url http://YOUR_SERVER:25012]
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN' [--server-url 'http://YOUR_SERVER:25012']
   ```
 - **Windows（以管理员身份运行 PowerShell）**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN -NodeId YOUR_NODE_ID
-  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 reconnect-agent -NodeId YOUR_NODE_ID -AgentToken YOUR_TOKEN [-ServerUrl http://YOUR_SERVER:25012]
+  # 重装后全新安装并绑定原 Node ID
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN' -NodeId 'YOUR_NODE_ID'
+  # 已有 Agent 切换/重绑 Node ID（已安装时可省略 -ServerUrl；未安装时自动执行安装）
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) reconnect-agent -NodeId 'YOUR_NODE_ID' -AgentToken 'YOUR_TOKEN' [-ServerUrl 'http://YOUR_SERVER:25012']
   ```
 - **Docker / 二进制**：Docker 传入 `-e CM_NODE_ID=YOUR_NODE_ID`（配合 `CM_NODE_ID_FILE` 会持久化写入状态文件）；直接运行二进制时传入 `-node-id YOUR_NODE_ID`。
 
@@ -120,12 +119,12 @@ docker run -d --name cyber-monitor-agent --restart=always \
 2. **脚本升级**（自动保留现有配置与历史数据）：
    ```bash
    # Linux / macOS
-   sudo bash one-click.sh upgrade-server            # 或 upgrade-agent
-   sudo bash one-click.sh upgrade-server --version v1.2.3
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server   # 或 upgrade-agent
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server --version v1.2.3
    ```
    ```powershell
-   # Windows
-   powershell -ExecutionPolicy Bypass -File .\one-click.ps1 upgrade-server   # 或 upgrade-agent
+   # Windows（以管理员身份运行 PowerShell）
+   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) upgrade-server   # 或 upgrade-agent
    ```
 3. **Docker 镜像升级**：
    ```bash
@@ -138,18 +137,18 @@ docker run -d --name cyber-monitor-agent --restart=always \
 
 ```bash
 # Linux / macOS
-sudo bash one-click.sh uninstall-agent
-sudo bash one-click.sh uninstall-server              # 同时删除数据目录
-sudo bash one-click.sh uninstall-server --keep-data  # 保留数据目录
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-agent
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server              # 同时删除数据目录
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server --keep-data  # 保留数据目录
 ```
 
 ```powershell
-# Windows
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-agent
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-server -KeepData
+# Windows（以管理员身份运行 PowerShell）
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-agent
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-server -KeepData
 ```
 
-不带参数直接运行 `one-click.sh` 或 `one-click.ps1` 将进入交互式管理菜单。
+不带参数直接运行将进入交互式管理菜单（如需离线反复使用，也可将 `one-click.sh` 或 `one-click.ps1` 下载至本地执行）。
 
 ## 目录结构与配置参数
 

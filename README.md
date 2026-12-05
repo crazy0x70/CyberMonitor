@@ -34,20 +34,18 @@
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
-sudo bash one-click.sh install-server
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-server
 ```
 
 Upon completion, the installer prints the status page URL, randomized admin console path, admin username, and one-time initial password. Change the password immediately after first sign-in.
 
 - Default listen address is `:25012`. Override with `--listen :8080` and `--data-dir /path`.
-- On macOS, omitting `sudo` installs a user-scoped service under `~/CyberMonitor/`.
+- On Linux, non-root users are automatically elevated via `sudo`, while `root` runs directly without requiring `sudo`. On macOS, omitting `sudo` installs a user-scoped service under `~/CyberMonitor/` (pipe to `sudo bash -s --` for a system-wide service).
 
 #### Windows (Administrator PowerShell)
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1 -OutFile one-click.ps1
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-server
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-server
 ```
 
 #### Docker
@@ -69,14 +67,13 @@ Open **Nodes** in the admin console and click the pre-filled command in the **Qu
 #### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o one-click.sh
-sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
 ```
 
 #### Windows (Administrator PowerShell)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
 ```
 
 #### Docker (Linux Hosts)
@@ -88,7 +85,7 @@ docker run -d --name cyber-monitor-agent --restart=always \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
 ```
 
-The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. Linux installation requires root privileges (omit `sudo` if already running as root).
+The node appears in both the status page and admin console within seconds. See [agent-example.yml](./agent-example.yml) for a full Compose file including persistent state volumes and optional SMART permissions. On Linux, non-root users are elevated via `sudo` automatically while `root` runs directly without requiring `sudo`.
 
 #### Reconnect an Existing Node After OS Reinstall
 
@@ -98,14 +95,16 @@ When reinstalling an OS or rebinding a host to an existing registered node (pres
 - **Linux / macOS**:
   ```bash
   # Fresh install on a reinstalled host bound to an existing Node ID
-  sudo bash one-click.sh install-agent --server-url http://YOUR_SERVER:25012 --agent-token YOUR_TOKEN --node-id YOUR_NODE_ID
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN' --node-id 'YOUR_NODE_ID'
   # Rebind an already installed Agent (omit --server-url to reuse the existing config; auto-installs if not yet installed)
-  sudo bash one-click.sh reconnect-agent --node-id YOUR_NODE_ID --agent-token YOUR_TOKEN [--server-url http://YOUR_SERVER:25012]
+  curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN' [--server-url 'http://YOUR_SERVER:25012']
   ```
 - **Windows (Administrator PowerShell)**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 install-agent -ServerUrl http://YOUR_SERVER:25012 -AgentToken YOUR_TOKEN -NodeId YOUR_NODE_ID
-  powershell -ExecutionPolicy Bypass -File .\one-click.ps1 reconnect-agent -NodeId YOUR_NODE_ID -AgentToken YOUR_TOKEN [-ServerUrl http://YOUR_SERVER:25012]
+  # Fresh install on a reinstalled host bound to an existing Node ID
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN' -NodeId 'YOUR_NODE_ID'
+  # Rebind an already installed Agent (omit -ServerUrl to reuse the existing config; auto-installs if not yet installed)
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) reconnect-agent -NodeId 'YOUR_NODE_ID' -AgentToken 'YOUR_TOKEN' [-ServerUrl 'http://YOUR_SERVER:25012']
   ```
 - **Docker / Standalone Binary**: Pass `-e CM_NODE_ID=YOUR_NODE_ID` in Docker (also persisted into `CM_NODE_ID_FILE` when configured) or `-node-id YOUR_NODE_ID` when running the binary directly.
 
@@ -120,12 +119,12 @@ When reinstalling an OS or rebinding a host to an existing registered node (pres
 2. **Script Upgrade** (preserves configuration and history):
    ```bash
    # Linux / macOS
-   sudo bash one-click.sh upgrade-server            # or: upgrade-agent
-   sudo bash one-click.sh upgrade-server --version v1.2.3
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server   # or: upgrade-agent
+   curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- upgrade-server --version v1.2.3
    ```
    ```powershell
-   # Windows
-   powershell -ExecutionPolicy Bypass -File .\one-click.ps1 upgrade-server   # or: upgrade-agent
+   # Windows (Administrator PowerShell)
+   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) upgrade-server   # or: upgrade-agent
    ```
 3. **Docker Image Upgrade**:
    ```bash
@@ -138,18 +137,18 @@ When reinstalling an OS or rebinding a host to an existing registered node (pres
 
 ```bash
 # Linux / macOS
-sudo bash one-click.sh uninstall-agent
-sudo bash one-click.sh uninstall-server              # Removes the data directory
-sudo bash one-click.sh uninstall-server --keep-data  # Preserves the data directory
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-agent
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server              # Removes the data directory
+curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- uninstall-server --keep-data  # Preserves the data directory
 ```
 
 ```powershell
-# Windows
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-agent
-powershell -ExecutionPolicy Bypass -File .\one-click.ps1 uninstall-server -KeepData
+# Windows (Administrator PowerShell)
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-agent
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) uninstall-server -KeepData
 ```
 
-Running `one-click.sh` or `one-click.ps1` without arguments launches an interactive menu covering all lifecycle operations.
+Omitting arguments launches an interactive menu covering all lifecycle operations (you can also download `one-click.sh` or `one-click.ps1` locally if you prefer running them as standalone files).
 
 ## Directory Layout & Configuration
 

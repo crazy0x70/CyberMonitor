@@ -11,20 +11,9 @@ export function buildAgentInstallCommand(endpoint: string, token: string, nodeId
   const safeEndpoint = escapeShell(normalizedEndpoint);
   const safeToken = escapeShell(normalizedToken);
   const nodeIdFlag = normalizedNodeId ? ` --node-id ${escapeShell(normalizedNodeId)}` : "";
-  // one-click.sh 在 Linux 上本来就要求 root；很多最小化 VPS 以 root 登录且没装
-  // sudo，固定加 sudo 会在 `sudo: command not found` 处直接失败（set -e）。
-  const install = `bash "$tmp/one-click.sh" install-agent --server-url ${safeEndpoint} --agent-token ${safeToken}${nodeIdFlag}`;
-  return [
-    `set -e`,
-    `tmp="$(mktemp -d)"`,
-    `trap 'rm -rf "$tmp"' EXIT`,
-    `curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh -o "$tmp/one-click.sh"`,
-    `if [ "$(id -u)" -eq 0 ]; then`,
-    `  ${install}`,
-    `else`,
-    `  sudo ${install}`,
-    `fi`,
-  ].join("\n");
+  // 通过管道直接流式执行，避免在交互式 SSH 会话中注入 set -e / trap 导致异常断开，也不落地临时脚本。
+  // Linux 非 root 会由 one-click.sh 自动通过 sudo 提权，root（含无 sudo 的精简 VPS）可直接运行。
+  return `curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh | bash -s -- install-agent --server-url ${safeEndpoint} --agent-token ${safeToken}${nodeIdFlag}`;
 }
 
 // 推断出的对接地址可能只有本机可达（localhost / 回环），面板要额外给出提示。
@@ -61,14 +50,6 @@ export function buildAgentWindowsInstallCommand(endpoint: string, token: string,
   const safeEndpoint = escapePwsh(normalizedEndpoint);
   const safeToken = escapePwsh(normalizedToken);
   const nodeIdFlag = normalizedNodeId ? ` -NodeId '${escapePwsh(normalizedNodeId)}'` : "";
-  return [
-    `$ErrorActionPreference = 'Stop'`,
-    `$script = Join-Path $env:TEMP ("cybermonitor-one-click-" + [guid]::NewGuid().ToString() + ".ps1")`,
-    `try {`,
-    `  Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1' -OutFile $script -ErrorAction Stop`,
-    `  & $script install-agent -ServerUrl '${safeEndpoint}' -AgentToken '${safeToken}'${nodeIdFlag}`,
-    `} finally {`,
-    `  Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue`,
-    `}`,
-  ].join("\n");
+  // 内联开启 TLS 1.2 兼容 Windows PowerShell 5.1，内存执行不落地临时文件，也不修改当前终端的 $ErrorActionPreference。
+  return `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent -ServerUrl '${safeEndpoint}' -AgentToken '${safeToken}'${nodeIdFlag}`;
 }
