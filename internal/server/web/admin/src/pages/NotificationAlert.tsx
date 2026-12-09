@@ -63,6 +63,7 @@ import {
 import { adminPageSections, resolveAdminSection } from "@/lib/admin-sections";
 import {
   CHANNEL_TYPES,
+  CHANNEL_TYPE_LABELS,
   CHANNEL_TYPE_SPECS,
   missingRequiredChannelFields,
   normalizeChannelType,
@@ -103,34 +104,13 @@ import {
 // 类型展示元数据：类型名与图标（A-04：除邮件与 Slack 外均为官方品牌标识）。
 // 列表行 32px / 菜单 20px 图标方块，标识占方块 60%。
 const CHANNEL_TYPE_META: Record<NotifyChannelType, { label: string; icon: ComponentType<BrandIconProps> }> = {
-  telegram: {
-    label: "Telegram",
-    icon: TelegramIcon,
-  },
-  feishu: {
-    label: "飞书",
-    icon: FeishuIcon,
-  },
-  bark: {
-    label: "Bark",
-    icon: BarkIcon,
-  },
-  slack: {
-    label: "Slack",
-    icon: HashIcon,
-  },
-  dingtalk: {
-    label: "钉钉",
-    icon: DingtalkIcon,
-  },
-  wecom: {
-    label: "企业微信",
-    icon: WecomIcon,
-  },
-  email: {
-    label: "邮件",
-    icon: EnvelopeSimpleIcon,
-  },
+  telegram: { label: CHANNEL_TYPE_LABELS.telegram, icon: TelegramIcon },
+  feishu: { label: CHANNEL_TYPE_LABELS.feishu, icon: FeishuIcon },
+  bark: { label: CHANNEL_TYPE_LABELS.bark, icon: BarkIcon },
+  slack: { label: CHANNEL_TYPE_LABELS.slack, icon: HashIcon },
+  dingtalk: { label: CHANNEL_TYPE_LABELS.dingtalk, icon: DingtalkIcon },
+  wecom: { label: CHANNEL_TYPE_LABELS.wecom, icon: WecomIcon },
+  email: { label: CHANNEL_TYPE_LABELS.email, icon: EnvelopeSimpleIcon },
 };
 
 

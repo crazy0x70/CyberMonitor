@@ -4,6 +4,9 @@ import type {
   NodeView,
 } from "@/lib/admin-types";
 
+export const DEFAULT_TCP_INTERVAL = 5;
+export const MAX_TCP_INTERVAL = 3600;
+
 // 站点未配置 site_icon 时回退到内置图标，与前台展示页的 DEFAULT_SITE_ICON 保持一致。
 // 注意：这里是 data URI，不能经过 normalizePublicIconURL（它只放行 http/https）。
 export const DEFAULT_SITE_ICON =

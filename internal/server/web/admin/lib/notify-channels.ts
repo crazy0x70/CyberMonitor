@@ -13,6 +13,16 @@ export type NotifyChannelType =
   | "wecom"
   | "email";
 
+export const CHANNEL_TYPE_LABELS: Record<NotifyChannelType, string> = {
+  telegram: "Telegram",
+  feishu: "飞书",
+  bark: "Bark",
+  slack: "Slack",
+  dingtalk: "钉钉",
+  wecom: "企业微信",
+  email: "邮件",
+};
+
 // 校验错误文案（doc 指定）。
 const INVALID_HTTPS_URL_ERROR = "请输入有效的 https 地址。";
 const INVALID_HTTP_URL_ERROR = "请输入有效的 http 或 https 地址。";
@@ -350,15 +360,6 @@ export function countChannelsMissingRequired(
   ).length;
 }
 
-// 已启用且必填不全的渠道数（告警页横幅用）。
-export function countEnabledChannelsMissingRequired(
-  settings: { notify_channels?: ChannelCompletenessView[] | null } | null | undefined,
-): number {
-  return (settings?.notify_channels ?? []).filter(
-    (channel) => channel.enabled && channelViewMissingRequiredFields(channel).length > 0,
-  ).length;
-}
-
 export interface ImportedSecretsRecoverySummary {
   missingChannelCount: number;
   disabledOAuthProviders: string[];
@@ -429,7 +430,7 @@ export function missingSecretChannelsNotice(
   return missing > 0 ? `${missing} 个通知渠道需要重新填写密钥` : "";
 }
 
-function isValidHTTPURL(value: string) {
+export function isValidHTTPURL(value: string): boolean {
   try {
     const parsed = new URL(value);
     return parsed.protocol === "http:" || parsed.protocol === "https:";

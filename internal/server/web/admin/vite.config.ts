@@ -33,8 +33,14 @@ export default defineConfig({
               priority: 25,
             },
             {
+              name: 'vendor-dnd',
+              test: /node_modules[\\/]@dnd-kit[\\/]/,
+              includeDependenciesRecursively: false,
+              priority: 22,
+            },
+            {
               name: 'vendor-ui',
-              test: /node_modules[\\/](?:@cloudflare[\\/]kumo|@base-ui[\\/]react|@dnd-kit[\\/])/,
+              test: /node_modules[\\/](?:@cloudflare[\\/]kumo|@base-ui[\\/]react)/,
               priority: 20,
             },
             {

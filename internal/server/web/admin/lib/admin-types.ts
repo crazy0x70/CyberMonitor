@@ -558,9 +558,6 @@ export interface Snapshot {
   settings?: PublicSettings;
 }
 
-export const DEFAULT_TCP_INTERVAL = 5;
-export const MAX_TCP_INTERVAL = 3600;
-
 export interface NodeProfilePayload {
   alias?: string;
   group?: string;

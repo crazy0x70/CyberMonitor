@@ -51,6 +51,7 @@ import { cn } from "@/lib/utils";
 import {
   hasImportedSecretsRecovery,
   inspectImportedSecretsRecovery,
+  isValidHTTPURL,
   missingSecretChannelsNotice,
   type ImportedSecretsRecoverySummary,
 } from "@/lib/notify-channels";
@@ -85,15 +86,6 @@ function normalizeAdminPathCompare(raw: string): string {
   }
   const prefixed = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   return prefixed.replace(/\/+$/, "") || "/";
-}
-
-function isValidHTTPURL(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 function hasPathTraversal(rawPath: string): boolean {

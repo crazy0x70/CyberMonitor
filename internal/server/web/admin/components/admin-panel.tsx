@@ -6,10 +6,6 @@ import { cn } from "@/lib/utils";
 type AdminPanelProps = {
   title: ReactNode;
 
-  icon?: ReactNode;
-
-  iconClassName?: string;
-
   titleClassName?: ReactNode;
 
   actions?: ReactNode;

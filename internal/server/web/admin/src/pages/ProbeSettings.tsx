@@ -23,16 +23,20 @@ import {
 } from "@phosphor-icons/react";
 import { toast } from "@/lib/kumo-toast";
 import { useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
-import { flattenGroupTree, resolveNodeId, resolveNodeName } from "@/lib/admin-format";
-import { RuleMultiSelect } from "@/components/alert-rule-drawer";
 import {
   DEFAULT_TCP_INTERVAL,
   MAX_TCP_INTERVAL,
-  type AlertScope,
-  type GroupNode,
-  type NodeView,
-  type SettingsView,
-  type TestCatalogItem,
+  flattenGroupTree,
+  resolveNodeId,
+  resolveNodeName,
+} from "@/lib/admin-format";
+import { RuleMultiSelect } from "@/components/alert-rule-drawer";
+import type {
+  AlertScope,
+  GroupNode,
+  NodeView,
+  SettingsView,
+  TestCatalogItem,
 } from "@/lib/admin-types";
 import {
   adminDrawerSectionTitleClass,

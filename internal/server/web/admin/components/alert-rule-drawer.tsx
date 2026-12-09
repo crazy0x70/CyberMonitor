@@ -25,6 +25,7 @@ import {
   adminFieldErrorClass,
 } from "@/lib/admin-ui";
 import { flattenGroupTree, resolveNodeId, resolveNodeName } from "@/lib/admin-format";
+import { CHANNEL_TYPE_LABELS } from "@/lib/notify-channels";
 import type {
   AlertRulePreviewItem,
   GroupNode,
@@ -73,20 +74,9 @@ export type AlertRuleDrawerProps = {
   initialErrors?: Record<string, string>; // 页面级保存校验失败自动打开抽屉时注入错误文案
 };
 
-// 渠道类型中文标签（与 NotificationAlert 的 CHANNEL_TYPE_META.label 同一份）。
-const CHANNEL_TYPE_LABELS: Record<string, string> = {
-  telegram: "Telegram",
-  feishu: "飞书",
-  bark: "Bark",
-  slack: "Slack",
-  dingtalk: "钉钉",
-  wecom: "企业微信",
-  email: "邮件",
-};
-
 function channelDisplayName(channel: NotifyChannel): string {
   const name = channel.name?.trim();
-  return name || CHANNEL_TYPE_LABELS[channel.type || ""] || channel.type || "";
+  return name || CHANNEL_TYPE_LABELS[channel.type as keyof typeof CHANNEL_TYPE_LABELS] || channel.type || "";
 }
 
 // 抽屉内通用多选（范围节点 / 分组标签、通知渠道）：DropdownMenu + 勾选项，
@@ -355,7 +345,10 @@ export function AlertRuleDrawer({
   const channelOptions: Array<{ value: string; label: ReactNode }> = [
     ...selectableChannels
       .map((channel) => {
-        const typeLabel = CHANNEL_TYPE_LABELS[channel.type || ""] || channel.type || "";
+        const typeLabel =
+          CHANNEL_TYPE_LABELS[channel.type as keyof typeof CHANNEL_TYPE_LABELS] ||
+          channel.type ||
+          "";
         // 自定义名称不参与 DOM 翻译：若整段是字符串，名称里恰好出现
         // “已删除的渠道 · xxx” 会被 i18n 模式误译成缺失渠道。只把名称节点
         // 标记为跳过翻译，类型标签与停用状态仍可翻译。

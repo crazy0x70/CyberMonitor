@@ -10,15 +10,15 @@ import type { AlertRule, AlertScope, SettingsView } from "@/lib/admin-types";
 
 export const OFFLINE_ALERT_RULE_ID = "offline";
 // 新规则 id："r_" + 10 位随机字母数字，与后端 normalizeAlertRule 的生成规则一致。
-export const ALERT_RULE_ID_PREFIX = "r_";
+const ALERT_RULE_ID_PREFIX = "r_";
 
 // 指标分组（F4 指标表）：资源 / 网络 / 探测 / 生命周期；阈值单位随指标。
 // net_in / net_out 以 B/s 存储、UI 按 Mbps 输入（×125000 换算）；探测类必须
 // 指定探测目标（probe_name）；offline / expiry / traffic_quota 为事件类规则，
 // 不编辑 op / 持续时间。
-export type AlertMetricGroupID = "resource" | "network" | "probe" | "lifecycle";
+type AlertMetricGroupID = "resource" | "network" | "probe" | "lifecycle";
 
-export interface AlertMetricSpec {
+interface AlertMetricSpec {
   value: string;
   label: string;
   unit: string;
@@ -58,13 +58,13 @@ export const ALERT_METRIC_SPECS: AlertMetricSpec[] = [
 const ALERT_METRIC_SPEC_MAP = new Map(ALERT_METRIC_SPECS.map((spec) => [spec.value, spec]));
 
 // 与后端 defaultExpiryLeadDay* 一致的默认提醒点。
-export const DEFAULT_EXPIRY_LEAD_DAYS = [7, 3, 1];
+const DEFAULT_EXPIRY_LEAD_DAYS = [7, 3, 1];
 
 // 与后端 defaultAlertRuleRatio 一致：窗口内越限时间占比门槛。UI 不暴露该值，
 // 但抽屉说明与条件文案按规则实际值展示（老规则缺省为 0.7）。
 export const DEFAULT_ALERT_RULE_RATIO = 0.7;
 
-export function normalizeRuleRatio(value: number | undefined | null): number {
+function normalizeRuleRatio(value: number | undefined | null): number {
   const ratio = Number(value);
   if (!Number.isFinite(ratio) || ratio <= 0) {
     return DEFAULT_ALERT_RULE_RATIO;
@@ -106,7 +106,7 @@ export function ruleDurationLabel(durationSec: number): string {
   );
 }
 
-export const MBPS_TO_BYTES_PER_SEC = 125000;
+const MBPS_TO_BYTES_PER_SEC = 125000;
 
 export function alertMetricSpec(metric: string): AlertMetricSpec | undefined {
   return ALERT_METRIC_SPEC_MAP.get(metric);
@@ -120,12 +120,12 @@ export function alertMetricLabel(metric: string) {
 }
 
 // 数值展示：toFixed(3) 后去尾零（90 → "90"，2.50 → "2.5"）。
-export function trimRuleNumber(value: number) {
+function trimRuleNumber(value: number) {
   return String(Number(value.toFixed(3)));
 }
 
 // 存储阈值 → 输入框值（net_in / net_out 按 Mbps 展示）。
-export function alertThresholdToInput(metric: string, threshold: number | undefined) {
+function alertThresholdToInput(metric: string, threshold: number | undefined) {
   const raw = Number(threshold || 0);
   if (alertMetricSpec(metric)?.inputMbps) {
     return trimRuleNumber(raw / MBPS_TO_BYTES_PER_SEC);
@@ -133,7 +133,7 @@ export function alertThresholdToInput(metric: string, threshold: number | undefi
   return trimRuleNumber(raw);
 }
 
-export function parseAlertThresholdInput(value: string): number | null {
+function parseAlertThresholdInput(value: string): number | null {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
@@ -172,7 +172,7 @@ export type AlertRuleDraft = {
   leadDays: number[];
 };
 
-export function normalizeRuleMetric(raw: string | undefined) {
+function normalizeRuleMetric(raw: string | undefined) {
   if (raw === OFFLINE_ALERT_RULE_ID || ALERT_METRIC_SPEC_MAP.has(raw || "")) {
     return raw as string;
   }
@@ -275,7 +275,7 @@ export function validateRuleDraft(rule: AlertRuleDraft): Record<string, string> 
 }
 
 // 分组 selection（"A" / "A:t"）→ 展示文本。
-export function formatGroupSelectionLabel(selection: string) {
+function formatGroupSelectionLabel(selection: string) {
   const separator = selection.indexOf(":");
   if (separator < 0) {
     return selection;

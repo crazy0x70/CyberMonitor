@@ -10,8 +10,6 @@ import { cn } from "@/lib/utils";
 
 type AdminPageHeaderProps = {
   breadcrumb?: ReactNode;
-  icon?: ReactNode;
-  iconClassName?: string;
   title: ReactNode;
   description?: ReactNode;
   actions?: ReactNode;

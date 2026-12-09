@@ -52,8 +52,8 @@ import {
 import { useAsyncAction, useDirtyNotification } from "@/lib/admin-hooks";
 import { toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
-import {
-  DEFAULT_TCP_INTERVAL, MAX_TCP_INTERVAL, type AgentUpdateInfo,
+import type {
+  AgentUpdateInfo,
   AlertRule,
   NodeDeleteResponse,
   NodeProfilePayload,
@@ -61,8 +61,11 @@ import {
   SettingsUpdate,
   SettingsView,
   TestCatalogItem,
-  TestSelection, } from "@/lib/admin-types";
+  TestSelection,
+} from "@/lib/admin-types";
 import {
+  DEFAULT_TCP_INTERVAL,
+  MAX_TCP_INTERVAL,
   copyTextToClipboard,
   flattenGroupTree,
   formatBinaryBytes,
