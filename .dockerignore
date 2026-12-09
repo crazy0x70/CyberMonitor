@@ -1,0 +1,7 @@
+/.git
+/.github
+/.DS_Store
+/dist
+/release
+/release-notes.md
+/internal/server/web/admin/node_modules

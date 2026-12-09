@@ -1,0 +1,479 @@
+name: Build, Release and Deploy
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（例如 1.0.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  DOCKER_BUILD_SUMMARY: 'false'
+
+concurrency:
+  group: "release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      tag_sha: ${{ steps.version.outputs.tag_sha }}
+      build_time: ${{ steps.version.outputs.build_time }}
+      image_repo: ${{ steps.version.outputs.image_repo }}
+      stable: ${{ steps.version.outputs.stable }}
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 计算版本号
+        id: version
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="${RAW_VERSION}"
+            if [ -z "$VERSION" ]; then
+              echo "workflow_dispatch requires an explicit version" >&2
+              exit 1
+            fi
+            if printf '%s' "$VERSION" | grep -Eq '^v'; then
+              echo "workflow_dispatch version must not include the v prefix" >&2
+              exit 1
+            fi
+            if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+              echo "version must look like 1.0.0 or 1.0.0-rc.1" >&2
+              exit 1
+            fi
+            TAG="v${VERSION}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              TAG_SHA="$(git rev-list -n 1 "${TAG}^{commit}")"
+            else
+              TAG_SHA="$(git rev-parse HEAD)"
+              echo "workflow_dispatch tag ${TAG} does not exist; release will create it from ${TAG_SHA}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+              echo "tag must look like v1.0.0 or v1.0.0-rc.1" >&2
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            TAG_SHA="$(git rev-list -n 1 "${TAG}^{commit}")"
+          fi
+          STABLE="false"
+          if printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'; then
+            STABLE="true"
+          fi
+          BUILD_TIME="$(git show -s --format=%cI "$TAG_SHA")"
+          REPO_OWNER="$(printf '%s' "${GITHUB_REPOSITORY%/*}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME_KEBAB="$(printf '%s' "${GITHUB_REPOSITORY#*/}" | sed -E 's/([[:lower:][:digit:]])([[:upper:]])/\1-\2/g; s/[[:space:]_]+/-/g' | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="${REPO_OWNER}/${REPO_NAME_KEBAB}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag_sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          echo "image_repo=$IMAGE_REPO" >> "$GITHUB_OUTPUT"
+          echo "stable=$STABLE" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION"
+
+  build-admin:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+          cache-dependency-path: internal/server/web/admin/package-lock.json
+
+      - name: Build admin assets
+        run: |
+          npm --prefix internal/server/web/admin ci --no-audit --no-fund
+          npm --prefix internal/server/web/admin run build:admin
+
+      - name: Package synced admin assets
+        run: |
+          tar -czf admin-web-sync.tar.gz -C internal/server/web dist/admin
+
+      - name: Save synced admin assets cache
+        uses: actions/cache/save@v6
+        with:
+          path: admin-web-sync.tar.gz
+          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
+
+  build-agent:
+    needs: [version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Build agent binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.tag_sha }}
+          BUILD_TIME: ${{ needs.version.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+          targets=(
+            "linux:amd64::cyber-monitor-agent-linux-amd64"
+            "linux:arm64::cyber-monitor-agent-linux-arm64"
+            "linux:arm:7:cyber-monitor-agent-linux-armv7"
+            "darwin:amd64::cyber-monitor-agent-darwin-amd64"
+            "darwin:arm64::cyber-monitor-agent-darwin-arm64"
+            "windows:amd64::cyber-monitor-agent-windows-amd64.exe"
+            "windows:arm64::cyber-monitor-agent-windows-arm64.exe"
+            "freebsd:amd64::cyber-monitor-agent-freebsd-amd64"
+            "freebsd:arm64::cyber-monitor-agent-freebsd-arm64"
+          )
+          build_one() {
+            IFS=':' read -r os arch goarm out <<< "$1"
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/agent
+            else
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/agent
+            fi
+          }
+          max_jobs=4
+          running=0
+          failed=0
+          for target in "${targets[@]}"; do
+            build_one "$target" &
+            running=$((running + 1))
+            if [ "$running" -ge "$max_jobs" ]; then
+              if ! wait -n; then
+                failed=1
+              fi
+              running=$((running - 1))
+            fi
+          done
+          while [ "$running" -gt 0 ]; do
+            if ! wait -n; then
+              failed=1
+            fi
+            running=$((running - 1))
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more agent binary builds failed" >&2
+            exit 1
+          fi
+          for target in "${targets[@]}"; do
+            IFS=':' read -r _ _ _ out <<< "$target"
+            test -s "dist/$out"
+          done
+          ls -lh dist/
+
+      - name: Upload agent binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-binaries
+          path: dist/cyber-monitor-agent-*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-server:
+    needs: [version, build-admin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Restore admin assets cache
+        uses: actions/cache/restore@v6
+        with:
+          path: admin-web-sync.tar.gz
+          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: admin-web-sync-${{ github.run_id }}-
+          fail-on-cache-miss: true
+
+      - name: Restore admin assets
+        run: |
+          mkdir -p internal/server/web
+          tar -xzf admin-web-sync.tar.gz -C internal/server/web
+          test -f internal/server/web/dist/admin/index.html
+
+      - name: Build server binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.tag_sha }}
+          BUILD_TIME: ${{ needs.version.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+          targets=(
+            "linux:amd64::cyber-monitor-server-linux-amd64"
+            "linux:arm64::cyber-monitor-server-linux-arm64"
+            "linux:arm:7:cyber-monitor-server-linux-armv7"
+            "darwin:amd64::cyber-monitor-server-darwin-amd64"
+            "darwin:arm64::cyber-monitor-server-darwin-arm64"
+            "windows:amd64::cyber-monitor-server-windows-amd64.exe"
+            "freebsd:amd64::cyber-monitor-server-freebsd-amd64"
+            "freebsd:arm64::cyber-monitor-server-freebsd-arm64"
+          )
+          build_one() {
+            IFS=':' read -r os arch goarm out <<< "$1"
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/server
+            else
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/$out" ./cmd/server
+            fi
+          }
+          max_jobs=4
+          running=0
+          failed=0
+          for target in "${targets[@]}"; do
+            build_one "$target" &
+            running=$((running + 1))
+            if [ "$running" -ge "$max_jobs" ]; then
+              if ! wait -n; then
+                failed=1
+              fi
+              running=$((running - 1))
+            fi
+          done
+          while [ "$running" -gt 0 ]; do
+            if ! wait -n; then
+              failed=1
+            fi
+            running=$((running - 1))
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more server binary builds failed" >&2
+            exit 1
+          fi
+          for target in "${targets[@]}"; do
+            IFS=':' read -r _ _ _ out <<< "$target"
+            test -s "dist/$out"
+          done
+          ls -lh dist/
+
+      - name: Upload server binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-binaries
+          path: dist/cyber-monitor-server-*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-images:
+    needs: [version, build-server, build-agent]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    env:
+      IMAGE_PREFIX: ghcr.io/${{ needs.version.outputs.image_repo }}
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    strategy:
+      matrix:
+        include:
+          - target: release-server-prebuilt
+            suffix: server
+            scope: server
+          - target: release-agent-prebuilt
+            suffix: agent
+            scope: agent
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          persist-credentials: false
+
+      - name: Download release binaries for image
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.suffix }}-binaries
+          path: docker-release
+
+      - name: Prepare image binaries
+        run: chmod +x docker-release/cyber-monitor-${{ matrix.suffix }}-linux-*
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_TOKEN != '' && github.repository_owner || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN != '' && secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: image-tags
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE_PREFIX}-${{ matrix.suffix }}:${{ needs.version.outputs.tag }}"
+            if [ "${{ needs.version.outputs.stable }}" = "true" ]; then
+              echo "${IMAGE_PREFIX}-${{ matrix.suffix }}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.image-tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            COMMIT=${{ needs.version.outputs.tag_sha }}
+          cache-from: type=gha,scope=${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.scope }}
+
+  release:
+    needs: [version, build-server, build-agent, docker-images]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve changelog range
+        id: changelog
+        run: |
+          TAG="${{ needs.version.outputs.tag }}"
+          TAG_SHA="${{ needs.version.outputs.tag_sha }}"
+          PREV=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${TAG_SHA}^" 2>/dev/null || true)
+          if [ -z "$PREV" ]; then
+            HAS_PREV="false"
+            PREV="$TAG"
+            URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          else
+            HAS_PREV="true"
+            URL="https://github.com/${GITHUB_REPOSITORY}/compare/${PREV}...${TAG}"
+          fi
+          echo "has_prev=$HAS_PREV" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV" >> "$GITHUB_OUTPUT"
+          echo "prev_version=${PREV#v}" >> "$GITHUB_OUTPUT"
+          echo "compare_url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Restore admin assets cache
+        uses: actions/cache/restore@v6
+        with:
+          path: admin-web-sync.tar.gz
+          key: admin-web-sync-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: admin-web-sync-${{ github.run_id }}-
+          fail-on-cache-miss: true
+
+      - name: Restore synced admin assets
+        run: |
+          mkdir -p internal/server/web
+          tar -xzf admin-web-sync.tar.gz -C internal/server/web
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-binaries'
+          path: release
+          merge-multiple: true
+
+      - name: Prepare release files and checksums
+        run: |
+          find release -type f -name "cyber-monitor-*" ! -name "*.exe" -exec chmod +x {} \;
+          tar -czf release/web-dist.tar.gz -C internal/server/web public dist/admin
+          (cd internal/server/web && zip -qr ../../../release/web-dist.zip public dist/admin)
+          (cd release && sha256sum * > SHA256SUMS)
+          ls -lh release/
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STABLE: ${{ needs.version.outputs.stable }}
+          HAS_PREV: ${{ steps.changelog.outputs.has_prev }}
+        run: |
+          TAG="${{ needs.version.outputs.tag }}"
+          if [ "$HAS_PREV" = "true" ]; then
+            NOTES="Full Changelog: [${{ steps.changelog.outputs.prev_tag }}...${TAG}](${{ steps.changelog.outputs.compare_url }})"
+          else
+            NOTES="Release Tag: [${TAG}](${{ steps.changelog.outputs.compare_url }})"
+          fi
+          RELEASE_FLAGS=()
+          if [ "$STABLE" = "true" ]; then
+            RELEASE_FLAGS+=(--latest)
+          else
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/cyber-monitor-* release/web-dist.tar.gz release/web-dist.zip release/SHA256SUMS --clobber
+            gh release edit "$TAG" \
+              --title "$TAG" \
+              --notes "$NOTES" \
+              "${RELEASE_FLAGS[@]}"
+          else
+            gh release create "$TAG" release/cyber-monitor-* release/web-dist.tar.gz release/web-dist.zip release/SHA256SUMS \
+              --title "$TAG" \
+              --notes "$NOTES" \
+              --target "${{ needs.version.outputs.tag_sha }}" \
+              "${RELEASE_FLAGS[@]}"
+          fi

@@ -1,0 +1,55 @@
+services:
+  cyber-monitor-agent:
+    # 仅用于 Linux Docker host；其他情况请用 scripts/one-click.sh（Linux / macOS）或 scripts/one-click.ps1（Windows）。
+    # 示例：CM_VERSION=v1.0.0 CM_SERVER_URL=http://192.0.2.10:25012 CM_AGENT_TOKEN=... docker compose -f agent-example.yml up -d
+    # 中国大陆加速镜像：docker.cnb.cool/crazy0x70/cybermonitor/agent:${CM_VERSION:?set CM_VERSION}
+    image: ghcr.io/crazy0x70/cyber-monitor-agent:${CM_VERSION:?set CM_VERSION}
+    container_name: cyber-monitor-agent
+    network_mode: "host"
+    environment:
+      # Agent 统一接入地址。运行时会优先尝试 gRPC，不可用时自动回退到 HTTP。
+      # 默认单端口部署时通常是 25012；如果服务端配置了 CM_PUBLIC_LISTEN=25013，则这里也必须改成 25013。
+      # HTTPS 未显式写端口时，Agent 的 gRPC 连接会使用 443；HTTP 未显式写端口时会使用 80。
+      CM_SERVER_URL: "${CM_SERVER_URL:?set CM_SERVER_URL, for example http://192.0.2.10:25012}"
+      CM_AGENT_TOKEN: "${CM_AGENT_TOKEN:?set CM_AGENT_TOKEN}"
+      # 可选：显式指定固定节点 ID（常用于重装系统或迁移宿主机后按原 Node ID 重连恢复配置与历史）。
+      # 默认零本地文件运行：不创建任何状态目录或 uuid/token 文件；未指定 CM_NODE_ID 时自动基于 /host 宿主机只读指纹派生稳定 UUID。
+      # CM_NODE_ID: "existing-node-01"
+      # 采样与上报间隔（程序默认 1s；如需进一步降低开销可调大为如 "5s"）。
+      CM_INTERVAL: "1s"
+      # 宿主机挂载根目录（与下方 /:/host:ro 对应，程序默认 /host）。
+      # CM_HOST_ROOT: "/host"
+      # 可选：本地网络测试目标（服务端未为该节点配置探测项时生效）。逗号分隔，
+      # 形式：host[:port] | icmp:host | tcp:host[:port] | 名称@目标 | "名称 目标"；
+      # IPv6 需方括号，如 tcp:[2001:db8::1]:443。
+      # CM_NET_TESTS: "icmp:223.5.5.5,DNS@tcp:1.1.1.1:443,网关 192.168.1.1"
+      # 可选：默认禁止服务端下发解析到内网/保留网段的探测目标（防 SSRF）；仅在受控内网需要时设为 "true"。
+      # CM_ALLOW_PRIVATE_REMOTE_TESTS: "false"
+      # Docker Agent 默认直接在容器内原地更新二进制并无缝重启（无需挂载 /var/run/docker.sock，也不会拉取新镜像占用空间）。
+      # 如需禁止服务端下发远程更新任务，请改为 "1"。
+      CM_DISABLE_UPDATE: "0"
+      # 可选回退：仅当容器使用只读根文件系统（read_only: true 导致 /app 不可写）时，
+      # 才需要显式开启 Docker 托管重建更新（同时挂载下方 docker.sock；重建成功后会自动清理被替换的旧镜像）。
+      # CM_ENABLE_DOCKER_UPDATE: "1"
+      # 如需在容器内读取硬盘 SMART（通电时间、累计读写），需以 root 运行（配合下面的 user / /dev / cap_add）：
+      # CM_RUNTIME_USER: "root"
+    # user: "0:0"
+    volumes:
+      - /:/host:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc:/host/etc:ro
+      # 可选：如希望在 Docker 容器内读取硬盘 SMART 信息（如通电时间、累计读写），请同时启用：
+      # user: "0:0"、CM_RUNTIME_USER: "root"、下方 /dev:/dev:ro 以及 cap_add 中的 SYS_RAWIO（NVMe 还需 SYS_ADMIN）：
+      # - /dev:/dev:ro
+      # 如遇到 ping 权限异常，优先检查镜像内 /bin/ping capability；确认需要后再显式添加 NET_RAW。
+      # 可选回退（仅只读根文件系统容器需要）：启用前确认风险，并配合上方 CM_ENABLE_DOCKER_UPDATE: "1" 取消注释：
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # 如需在容器内读取 SMART 信息，配合上面的 user: "0:0"、CM_RUNTIME_USER: "root" 与 /dev:/dev:ro 取消注释：
+    # cap_add:
+    #   - SYS_RAWIO
+    #   - SYS_ADMIN # NVMe SMART 采集所需
+    # 如果当前节点到 CDN IPv6 路由异常，可临时固定到可用 IPv4：
+    # extra_hosts:
+    #   - "monitor.example.com:203.0.113.10"
+    restart: unless-stopped

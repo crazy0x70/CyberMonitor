@@ -1,0 +1,392 @@
+"v*":
+  tag_push:
+    - name: release-and-amd64
+      runner:
+        tags: cnb:arch:amd64
+      services:
+        - docker
+      stages:
+        - name: build-admin
+          image: node:lts
+          env:
+            npm_config_registry: https://mirrors.cloud.tencent.com/npm/
+          script: |
+            set -eu
+            npm --prefix internal/server/web/admin ci --no-audit --no-fund
+            npm --prefix internal/server/web/admin run build:admin
+            test -f internal/server/web/dist/admin/index.html
+
+        - name: build-binaries
+          image: golang:latest
+          env:
+            GOPROXY: https://mirrors.cloud.tencent.com/go,https://goproxy.cn,direct
+          script: |
+            bash -euo pipefail <<'EOF'
+            TAG="${CNB_BRANCH}"
+            if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+              echo "tag must look like v1.0.0 or v1.0.0-rc.1, got: ${TAG}" >&2
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            COMMIT="${CNB_COMMIT}"
+            BUILD_TIME="$(git show -s --format=%cI "${COMMIT}" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+
+            test -f internal/server/web/dist/admin/index.html
+            rm -rf release docker-release
+            mkdir -p release docker-release
+
+            targets=(
+              "agent:linux:amd64::cyber-monitor-agent-linux-amd64"
+              "agent:linux:arm64::cyber-monitor-agent-linux-arm64"
+              "agent:linux:arm:7:cyber-monitor-agent-linux-armv7"
+              "agent:darwin:amd64::cyber-monitor-agent-darwin-amd64"
+              "agent:darwin:arm64::cyber-monitor-agent-darwin-arm64"
+              "agent:windows:amd64::cyber-monitor-agent-windows-amd64.exe"
+              "agent:windows:arm64::cyber-monitor-agent-windows-arm64.exe"
+              "agent:freebsd:amd64::cyber-monitor-agent-freebsd-amd64"
+              "agent:freebsd:arm64::cyber-monitor-agent-freebsd-arm64"
+              "server:linux:amd64::cyber-monitor-server-linux-amd64"
+              "server:linux:arm64::cyber-monitor-server-linux-arm64"
+              "server:linux:arm:7:cyber-monitor-server-linux-armv7"
+              "server:darwin:amd64::cyber-monitor-server-darwin-amd64"
+              "server:darwin:arm64::cyber-monitor-server-darwin-arm64"
+              "server:windows:amd64::cyber-monitor-server-windows-amd64.exe"
+              "server:freebsd:amd64::cyber-monitor-server-freebsd-amd64"
+              "server:freebsd:arm64::cyber-monitor-server-freebsd-arm64"
+            )
+
+            build_one() {
+              IFS=':' read -r pkg os arch goarm out <<< "$1"
+              if [ -n "$goarm" ]; then
+                CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOARM="$goarm" go build -trimpath -ldflags "$LDFLAGS" -o "release/$out" "./cmd/$pkg"
+              else
+                CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "release/$out" "./cmd/$pkg"
+              fi
+            }
+
+            max_jobs=4
+            running=0
+            failed=0
+            for target in "${targets[@]}"; do
+              build_one "$target" &
+              running=$((running + 1))
+              if [ "$running" -ge "$max_jobs" ]; then
+                if ! wait -n; then
+                  failed=1
+                fi
+                running=$((running - 1))
+              fi
+            done
+            while [ "$running" -gt 0 ]; do
+              if ! wait -n; then
+                failed=1
+              fi
+              running=$((running - 1))
+            done
+            if [ "$failed" -ne 0 ]; then
+              echo "One or more binary builds failed" >&2
+              exit 1
+            fi
+
+            for target in "${targets[@]}"; do
+              IFS=':' read -r _ _ _ _ out <<< "$target"
+              test -s "release/$out"
+            done
+
+            find release -type f -name "cyber-monitor-*" ! -name "*.exe" -exec chmod +x {} \;
+            cp release/cyber-monitor-server-linux-amd64 release/cyber-monitor-agent-linux-amd64 docker-release/
+            chmod +x docker-release/cyber-monitor-*
+
+            tar -czf release/web-dist.tar.gz -C internal/server/web public dist/admin
+
+            tmpdir="$(mktemp -d)"
+            cat > "${tmpdir}/packzip.go" <<'GOEOF'
+            package main
+
+            import (
+            	"archive/zip"
+            	"io"
+            	"io/fs"
+            	"os"
+            	"path/filepath"
+            )
+
+            func main() {
+            	outPath, baseDir := os.Args[1], os.Args[2]
+            	f, err := os.Create(outPath)
+            	if err != nil {
+            		panic(err)
+            	}
+            	zw := zip.NewWriter(f)
+            	for _, sub := range os.Args[3:] {
+            		root := filepath.Join(baseDir, sub)
+            		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+            			if err != nil || d.IsDir() {
+            				return err
+            			}
+            			rel, err := filepath.Rel(baseDir, p)
+            			if err != nil {
+            				return err
+            			}
+            			info, err := d.Info()
+            			if err != nil {
+            				return err
+            			}
+            			hdr, err := zip.FileInfoHeader(info)
+            			if err != nil {
+            				return err
+            			}
+            			hdr.Name = filepath.ToSlash(rel)
+            			hdr.Method = zip.Deflate
+            			w, err := zw.CreateHeader(hdr)
+            			if err != nil {
+            				return err
+            			}
+            			src, err := os.Open(p)
+            			if err != nil {
+            				return err
+            			}
+            			defer src.Close()
+            			_, err = io.Copy(w, src)
+            			return err
+            		}); err != nil {
+            			panic(err)
+            		}
+            	}
+            	if err := zw.Close(); err != nil {
+            		panic(err)
+            	}
+            	if err := f.Close(); err != nil {
+            		panic(err)
+            	}
+            }
+            GOEOF
+            go run "${tmpdir}/packzip.go" release/web-dist.zip internal/server/web public dist/admin
+            rm -rf "${tmpdir}"
+
+            (cd release && sha256sum * > SHA256SUMS)
+            ls -lh release/
+            count="$(find release -maxdepth 1 -type f | wc -l | tr -d ' ')"
+            if [ "${count}" -ne 20 ]; then
+              echo "Expected 20 release files, got ${count}" >&2
+              exit 1
+            fi
+
+            PREV="$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${COMMIT}^" 2>/dev/null || true)"
+            if [ -n "${PREV}" ]; then
+              CHANGELOG_LINE="Full Changelog: [${PREV}...${TAG}](https://cnb.cool/${CNB_REPO_SLUG}/-/compare/${PREV}...${TAG})"
+            else
+              CHANGELOG_LINE="Release Tag: [${TAG}](https://cnb.cool/${CNB_REPO_SLUG}/-/releases/tag/${TAG})"
+            fi
+            cat > release-notes.md <<NOTES
+            ${CHANGELOG_LINE}
+
+            ### CNB Docker 镜像（中国大陆免登录拉取）
+            - Server: \`${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:${TAG}\`
+            - Agent: \`${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${TAG}\`
+            NOTES
+            EOF
+
+        - name: create-release
+          if: |
+            printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          type: git:release
+          options:
+            title: ${CNB_BRANCH}
+            descriptionFromFile: release-notes.md
+            preRelease: false
+            latest: true
+
+        - name: create-prerelease
+          if: |
+            ! printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          type: git:release
+          options:
+            title: ${CNB_BRANCH}
+            descriptionFromFile: release-notes.md
+            preRelease: true
+            latest: false
+
+        - name: upload-release-attachments
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - "./release/cyber-monitor-*"
+              - "./release/web-dist.tar.gz"
+              - "./release/web-dist.zip"
+              - "./release/SHA256SUMS"
+
+        - name: docker-login
+          script: docker login -u "${CNB_TOKEN_USER_NAME}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
+
+        - name: docker-build-amd64
+          script: |
+            set -eu
+            TAG="${CNB_BRANCH}"
+            VERSION="${TAG#v}"
+            SERVER_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server"
+            AGENT_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent"
+            docker build \
+              --file Dockerfile \
+              --target release-server-prebuilt \
+              --build-arg "TARGETARCH=amd64" \
+              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${SERVER_IMAGE}:${TAG}-linux-amd64" .
+            docker push "${SERVER_IMAGE}:${TAG}-linux-amd64"
+            docker build \
+              --file Dockerfile \
+              --target release-agent-prebuilt \
+              --build-arg "TARGETARCH=amd64" \
+              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${AGENT_IMAGE}:${TAG}-linux-amd64" .
+            docker push "${AGENT_IMAGE}:${TAG}-linux-amd64"
+
+        - name: resolve-amd64
+          type: cnb:resolve
+          options:
+            key: docker-amd64
+
+    - name: docker-arm64
+      runner:
+        tags: cnb:arch:arm64:v8
+      services:
+        - docker
+      stages:
+        - name: validate-tag
+          script: |
+            set -eu
+            TAG="${CNB_BRANCH}"
+            if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+              echo "tag must look like v1.0.0 or v1.0.0-rc.1, got: ${TAG}" >&2
+              exit 1
+            fi
+
+        - name: build-admin
+          image: node:lts
+          env:
+            npm_config_registry: https://mirrors.cloud.tencent.com/npm/
+          script: |
+            set -eu
+            npm --prefix internal/server/web/admin ci --no-audit --no-fund
+            npm --prefix internal/server/web/admin run build:admin
+            test -f internal/server/web/dist/admin/index.html
+
+        - name: build-arm64-binaries
+          image: golang:latest
+          env:
+            GOPROXY: https://mirrors.cloud.tencent.com/go,https://goproxy.cn,direct
+          script: |
+            set -eu
+            TAG="${CNB_BRANCH}"
+            VERSION="${TAG#v}"
+            COMMIT="${CNB_COMMIT}"
+            BUILD_TIME="$(git show -s --format=%cI "${COMMIT}" 2>/dev/null || date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
+            rm -rf docker-release
+            mkdir -p docker-release
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o docker-release/cyber-monitor-server-linux-arm64 ./cmd/server
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o docker-release/cyber-monitor-agent-linux-arm64 ./cmd/agent
+            chmod +x docker-release/cyber-monitor-*
+
+        - name: docker-login
+          script: docker login -u "${CNB_TOKEN_USER_NAME}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
+
+        - name: docker-build-arm64
+          script: |
+            set -eu
+            TAG="${CNB_BRANCH}"
+            VERSION="${TAG#v}"
+            SERVER_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server"
+            AGENT_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent"
+            docker build \
+              --file Dockerfile \
+              --target release-server-prebuilt \
+              --build-arg "TARGETARCH=arm64" \
+              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${SERVER_IMAGE}:${TAG}-linux-arm64" .
+            docker push "${SERVER_IMAGE}:${TAG}-linux-arm64"
+            docker build \
+              --file Dockerfile \
+              --target release-agent-prebuilt \
+              --build-arg "TARGETARCH=arm64" \
+              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${AGENT_IMAGE}:${TAG}-linux-arm64" .
+            docker push "${AGENT_IMAGE}:${TAG}-linux-arm64"
+
+        - name: resolve-arm64
+          type: cnb:resolve
+          options:
+            key: docker-arm64
+
+    - name: docker-manifest
+      runner:
+        tags: cnb:arch:amd64
+      services:
+        - docker
+      stages:
+        - name: await-amd64
+          type: cnb:await
+          options:
+            key: docker-amd64
+
+        - name: await-arm64
+          type: cnb:await
+          options:
+            key: docker-arm64
+
+        - name: manifest-server-stable
+          if: |
+            printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          image: cnbcool/manifest:latest
+          settings:
+            target:
+              - ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:${CNB_BRANCH}
+              - ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:latest
+            template: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:${CNB_BRANCH}-OS-ARCH
+            platforms:
+              - linux/amd64
+              - linux/arm64
+
+        - name: manifest-server-prerelease
+          if: |
+            ! printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          image: cnbcool/manifest:latest
+          settings:
+            target: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:${CNB_BRANCH}
+            template: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server:${CNB_BRANCH}-OS-ARCH
+            platforms:
+              - linux/amd64
+              - linux/arm64
+
+        - name: manifest-agent-stable
+          if: |
+            printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          image: cnbcool/manifest:latest
+          settings:
+            target:
+              - ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${CNB_BRANCH}
+              - ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:latest
+            template: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${CNB_BRANCH}-OS-ARCH
+            platforms:
+              - linux/amd64
+              - linux/arm64
+
+        - name: manifest-agent-prerelease
+          if: |
+            ! printf '%s' "${CNB_BRANCH#v}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'
+          image: cnbcool/manifest:latest
+          settings:
+            target: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${CNB_BRANCH}
+            template: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${CNB_BRANCH}-OS-ARCH
+            platforms:
+              - linux/amd64
+              - linux/arm64

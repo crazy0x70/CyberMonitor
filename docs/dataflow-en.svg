@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 470" role="img" aria-labelledby="title desc">
+  <title id="title">CyberMonitor Architecture &amp; End-to-End Data Flow</title>
+  <desc id="desc">Illustrates how CyberMonitor agents collect tiered system, probe, and SMART telemetry, transmit over single-port gRPC/HTTP to the control server, store data locally in embedded files and TSDB, and fan out to the status page, admin console, alert channels, and AI assistant.</desc>
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .h1 { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .sub { font-size: 11.5px; fill: #64748b; }
+      .col-title { font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .col-sub { font-size: 10.5px; fill: #64748b; }
+      .card-title { font-size: 12.5px; font-weight: 600; fill: #0f172a; }
+      .card-text { font-size: 10.8px; fill: #475569; }
+      .mini-title { font-size: 10.5px; font-weight: 600; fill: #1e293b; }
+      .mini-sub { font-size: 9.8px; fill: #64748b; }
+      .edge-main { font-size: 11px; font-weight: 600; fill: #1f5dff; }
+      .edge-sub { font-size: 10.5px; fill: #475569; }
+      .badge-text { font-size: 10.5px; font-weight: 600; fill: #1d4ed8; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1f5dff" />
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+  </defs>
+
+  <!-- Outer container (self-contained light surface for GitHub light & dark modes) -->
+  <rect x="8" y="8" width="1164" height="454" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+
+  <!-- Header -->
+  <text x="32" y="40" class="font-sans h1">CyberMonitor Architecture &amp; Data Flow</text>
+  <text x="32" y="60" class="font-sans sub">Single-Port Transport · Tiered Low-Overhead Sampling · Zero External Database · Real-Time Fan-Out</text>
+
+  <!-- Column 1: Agent Nodes -->
+  <rect x="30" y="82" width="296" height="354" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+  <text x="48" y="108" class="font-sans col-title">Monitored Nodes · Agent</text>
+  <text x="48" y="126" class="font-sans col-sub">Linux · macOS · Windows · FreeBSD · Docker</text>
+
+  <!-- Agent Sub-card 1 -->
+  <rect x="46" y="144" width="264" height="78" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+  <rect x="46" y="144" width="4" height="78" rx="2" fill="#1f5dff" />
+  <text x="60" y="165" class="font-sans card-title">Real-Time System &amp; GPU (1s)</text>
+  <text x="60" y="185" class="font-sans card-text">CPU · RAM · Disk · Bandwidth · Conns</text>
+  <text x="60" y="203" class="font-sans card-text">GPU Util · VRAM · Temp · Power · Engines</text>
+
+  <!-- Agent Sub-card 2 -->
+  <rect x="46" y="234" width="264" height="78" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+  <rect x="46" y="234" width="4" height="78" rx="2" fill="#0284c7" />
+  <text x="60" y="255" class="font-sans card-title">Async Network Probes (Scheduled)</text>
+  <text x="60" y="275" class="font-sans card-text">ICMP / TCP latency &amp; packet loss</text>
+  <text x="60" y="293" class="font-sans card-text">Background worker; never stalls 1s ticks</text>
+
+  <!-- Agent Sub-card 3 -->
+  <rect x="46" y="324" width="264" height="94" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+  <rect x="46" y="324" width="4" height="94" rx="2" fill="#0d9488" />
+  <text x="60" y="345" class="font-sans card-title">Hardware &amp; SMART (1d / 7d / 30d)</text>
+  <text x="60" y="365" class="font-sans card-text">OS · Arch · Virt (KVM / LXC / VMware)</text>
+  <text x="60" y="383" class="font-sans card-text">Disk models · Type · Cap · Power-on hours</text>
+  <text x="60" y="401" class="font-sans card-text">Cumulative &amp; live per-disk R/W</text>
+
+  <!-- Transport Arrows: Agent <-> Server -->
+  <text x="378" y="176" text-anchor="middle" class="font-sans edge-main">gRPC Primary</text>
+  <text x="378" y="192" text-anchor="middle" class="font-sans edge-sub">HTTP Fallback</text>
+  <line x1="332" y1="206" x2="422" y2="206" stroke="#1f5dff" stroke-width="2" marker-end="url(#arrow-blue)" />
+  <rect x="336" y="218" width="84" height="22" rx="11" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1" />
+  <text x="378" y="233" text-anchor="middle" class="font-mono badge-text">:25012</text>
+
+  <text x="378" y="294" text-anchor="middle" class="font-sans edge-sub">Config &amp; Update</text>
+  <line x1="424" y1="308" x2="334" y2="308" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-slate)" />
+  <text x="378" y="328" text-anchor="middle" class="font-sans edge-sub">Per-Node Token</text>
+
+  <!-- Column 2: CyberMonitor Server -->
+  <rect x="430" y="82" width="340" height="354" rx="12" fill="#ffffff" stroke="#1f5dff" stroke-width="1.5" />
+  <text x="448" y="108" class="font-sans col-title">CyberMonitor Control Server</text>
+  <text x="448" y="126" class="font-sans col-sub">Single Binary · Embedded UI · Zero External DB</text>
+
+  <!-- Server Sub-card 1: Ingest & State -->
+  <rect x="446" y="144" width="308" height="74" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1" />
+  <text x="460" y="165" class="font-sans card-title">Ingest Auth &amp; State Engine</text>
+  <text x="460" y="185" class="font-sans card-text">Registration · Rate limit · Static &amp; SMART merge</text>
+  <text x="460" y="203" class="font-sans card-text">Offline detection · Quota counter · Sanitization</text>
+
+  <!-- Server Sub-card 2: Alert Engine -->
+  <rect x="446" y="228" width="308" height="62" rx="8" fill="#fffbeb" stroke="#fde68a" stroke-width="1" />
+  <text x="460" y="249" class="font-sans card-title">Windowed Hysteresis Alert Engine</text>
+  <text x="460" y="269" class="font-sans card-text">70% fire / 30% clear · Offline · Expiry · Quota</text>
+
+  <!-- Server Sub-card 3: Storage -->
+  <rect x="446" y="300" width="308" height="118" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="460" y="321" class="font-sans card-title">Embedded Storage <tspan class="font-mono">data/</tspan></text>
+
+  <rect x="458" y="332" width="138" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="466" y="347" class="font-mono mini-title">state.json</text>
+  <text x="466" y="361" class="font-sans mini-sub">Config · Profiles · Quota</text>
+
+  <rect x="604" y="332" width="138" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="612" y="347" class="font-mono mini-title">history/network/</text>
+  <text x="612" y="361" class="font-sans mini-sub">Latency &amp; Loss TSDB</text>
+
+  <rect x="458" y="374" width="138" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="466" y="389" class="font-mono mini-title">history/resource/</text>
+  <text x="466" y="403" class="font-sans mini-sub">Resource TSDB (1/7/30d)</text>
+
+  <rect x="604" y="374" width="138" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="612" y="389" class="font-mono mini-title">history/offline/</text>
+  <text x="612" y="403" class="font-sans mini-sub">Offline Event Sessions</text>
+
+  <!-- Non-crossing fan-out curves: Server -> Outputs -->
+  <path d="M 770 168 C 798 168, 798 122, 822 122" fill="none" stroke="#1f5dff" stroke-width="1.8" marker-end="url(#arrow-blue)" />
+  <path d="M 770 198 C 798 198, 798 212, 822 212" fill="none" stroke="#1f5dff" stroke-width="1.8" marker-end="url(#arrow-blue)" />
+  <path d="M 770 262 C 798 262, 798 302, 822 302" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-slate)" />
+  <path d="M 770 364 C 798 364, 798 394, 822 394" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-slate)" />
+
+  <!-- Column 3: Outputs & Integrations -->
+  <!-- Output 1: Public Status Page -->
+  <rect x="828" y="82" width="322" height="80" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="828" y="82" width="4" height="80" rx="2" fill="#1f5dff" />
+  <text x="844" y="105" class="font-sans col-title">Public Status Page <tspan class="font-mono col-sub">/</tspan></text>
+  <text x="844" y="126" class="font-sans card-text">1s WebSocket push · Sanitized public view</text>
+  <text x="844" y="144" class="font-sans card-text">Disk/GPU detail modals · 1H / 1D / 1W charts</text>
+
+  <!-- Output 2: Admin Console -->
+  <rect x="828" y="172" width="322" height="80" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="828" y="172" width="4" height="80" rx="2" fill="#2563eb" />
+  <text x="844" y="195" class="font-sans col-title">Admin Console <tspan class="font-mono col-sub">/&lt;admin-path&gt;</tspan></text>
+  <text x="844" y="216" class="font-sans card-text">JWT · GitHub / OIDC · Turnstile protection</text>
+  <text x="844" y="234" class="font-sans card-text">Groups &amp; quotas · Probes/Alerts · Updates</text>
+
+  <!-- Output 3: Alert Channels & Bot -->
+  <rect x="828" y="262" width="322" height="80" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="828" y="262" width="4" height="80" rx="2" fill="#d97706" />
+  <text x="844" y="285" class="font-sans col-title">Alert Channels &amp; Bot</text>
+  <text x="844" y="306" class="font-sans card-text">Telegram (Alerts + /status /ai bot commands)</text>
+  <text x="844" y="324" class="font-sans card-text">Feishu · DingTalk · WeCom · Slack · Bark · SMTP</text>
+
+  <!-- Output 4: AI Ops Assistant -->
+  <rect x="828" y="352" width="322" height="84" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+  <rect x="828" y="352" width="4" height="84" rx="2" fill="#0d9488" />
+  <text x="844" y="375" class="font-sans col-title">AI Operations Assistant</text>
+  <text x="844" y="396" class="font-sans card-text">Live hardware + 1H / 1D / 7D TSDB trends</text>
+  <text x="844" y="414" class="font-sans card-text">OpenAI &amp; OpenAI-compatible APIs</text>
+</svg>
