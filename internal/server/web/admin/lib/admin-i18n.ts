@@ -701,7 +701,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["仅下行", "Download only"],
   ["已配置的 Agent Token 不能清空；如需更换请输入新值。", "A configured Agent token cannot be emptied; enter a new value to replace it."],
   ["已配置（输入新值可更换）", "Configured (enter a new value to replace)"],
-  ["当前 Token 已回显，可选中复制；输入新值并保存即完成更换，更换后新接入 Agent 需使用新 Token。", "The current token is shown and can be copied; enter a new value and save to replace it. New agents must use the new token afterward."],
+  ["当前 Token 默认隐藏，可点击右侧按钮显示或复制；输入新值并保存即完成更换，更换后新接入 Agent 需使用新 Token。", "The current token is hidden by default. Use the inline buttons to reveal or copy it, or enter a new value and save to replace it. New agents must use the new token afterward."],
   ["国家地区分组导航", "Country/region group navigation"],
   ["展示页按节点地区代码（C&R）二级分组。", "Group the monitor page by node region code (C&R) as a second level."],
   ["已放弃本地修改，已重置为服务端当前配置。", "Local changes discarded; reset to the current server configuration."],
@@ -1176,6 +1176,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ],
   ["重装恢复命令", "Reinstall recovery command"],
   ["复制", "Copy"],
+  ["显示内容", "Reveal value"],
+  ["隐藏内容", "Hide value"],
   ["复制 Linux/macOS 重连命令", "Copy Linux/macOS reconnect command"],
   ["复制 Windows 重连命令", "Copy Windows reconnect command"],
   [

@@ -6,7 +6,6 @@ import {
   Input,
   InputArea,
   Select,
-  SensitiveInput,
   Switch,
 } from "@cloudflare/kumo";
 import {
@@ -23,6 +22,7 @@ import {
   AdminSectionPanel,
 } from "@/components/admin-section-panel";
 import { AdminSaveBar } from "@/components/admin-save-bar";
+import { SensitiveInput } from "@/components/sensitive-input";
 import type {
   ConfigImportResponse,
   SettingsView,
@@ -1401,7 +1401,7 @@ export default function BasicSettings({
               htmlFor="agent-token"
               hint={
                 settings?.agent_token_set
-                  ? "当前 Token 已回显，可选中复制；输入新值并保存即完成更换，更换后新接入 Agent 需使用新 Token。"
+                  ? "当前 Token 默认隐藏，可点击右侧按钮显示或复制；输入新值并保存即完成更换，更换后新接入 Agent 需使用新 Token。"
                   : "建议使用高强度随机 Token，修改后新接入 Agent 需使用新 Token。"
               }
             >

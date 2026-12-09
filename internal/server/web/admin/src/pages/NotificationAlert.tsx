@@ -8,7 +8,6 @@ import {
   Input,
   LayerCard,
   Select,
-  SensitiveInput,
   Switch,
 } from "@cloudflare/kumo";
 import {
@@ -34,6 +33,7 @@ import { AdminDataTable, adminStatusBadgeClass } from "@/components/admin-data-t
 import { AdminSaveBar } from "@/components/admin-save-bar";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
+import { SensitiveInput } from "@/components/sensitive-input";
 import { AlertRuleDrawer } from "@/components/alert-rule-drawer";
 import {
   BarkIcon,
