@@ -520,8 +520,8 @@ func sfPostNotifyJSONCheck(ctx context.Context, endpoint string, payload any, al
 		return err
 	}
 	var resp struct {
-		Code, ErrCode        int
-		Message, Msg, ErrMsg string
+		Code, StatusCode, ErrCode           *int
+		Message, Msg, StatusMessage, ErrMsg string
 	}
 	if json.Unmarshal(body, &resp) != nil {
 		if logNonJSON {
@@ -529,9 +529,24 @@ func sfPostNotifyJSONCheck(ctx context.Context, endpoint string, payload any, al
 		}
 		return errors.New(label + "响应非 JSON，投递结果未知")
 	}
+	if codeField == "code/StatusCode" {
+		if resp.Code == nil && resp.StatusCode == nil {
+			return fmt.Errorf("%s响应缺少 %s 字段，投递结果未知: %s", label, codeField, sfSampleBody(body))
+		}
+		if resp.Code != nil && *resp.Code != okCode {
+			return fmt.Errorf("%s返回错误 code=%d: %s", label, *resp.Code, strings.TrimSpace(sfFirstNonEmpty(resp.Msg, resp.Message, resp.StatusMessage)))
+		}
+		if resp.StatusCode != nil && *resp.StatusCode != okCode {
+			return fmt.Errorf("%s返回错误 StatusCode=%d: %s", label, *resp.StatusCode, strings.TrimSpace(sfFirstNonEmpty(resp.StatusMessage, resp.Msg, resp.Message)))
+		}
+		return nil
+	}
 	code, msg := sfIf(codeField == "errcode", resp.ErrCode, resp.Code), sfIf(codeField == "errcode", resp.ErrMsg, sfFirstNonEmpty(resp.Msg, resp.Message))
-	if code != okCode {
-		return fmt.Errorf("%s返回错误 %s=%d: %s", label, codeField, code, strings.TrimSpace(msg))
+	if code == nil {
+		return fmt.Errorf("%s响应缺少 %s 字段，投递结果未知: %s", label, codeField, sfSampleBody(body))
+	}
+	if *code != okCode {
+		return fmt.Errorf("%s返回错误 %s=%d: %s", label, codeField, *code, strings.TrimSpace(msg))
 	}
 	return nil
 }
@@ -588,7 +603,7 @@ func sfNewFeishuNotifier(ch NotifyChannel) (Notifier, error) {
 				mac := hmac.New(sha256.New, []byte(fmt.Sprintf("%d\n%s", ts, signSecret)))
 				payload["timestamp"], payload["sign"] = strconv.FormatInt(ts, 10), base64.StdEncoding.EncodeToString(mac.Sum(nil))
 			}
-			return sfPostNotifyJSONCheck(ctx, webhook, payload, allowPrivate, "飞书", "code", 0, true)
+			return sfPostNotifyJSONCheck(ctx, webhook, payload, allowPrivate, "飞书", "code/StatusCode", 0, true)
 		})
 	})
 }
