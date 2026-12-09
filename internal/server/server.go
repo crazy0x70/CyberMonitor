@@ -451,7 +451,7 @@ type scFleetFP struct {
 type scNodeCacheEntry struct {
 	nodeID, group, alias                                 string
 	hasNode, publicVisible                               bool
-	nodeHash, profileHash, scopeHash, groupHash, seenGen uint64
+	nodeHash, profileHash, profileMetaHash, scopeHash, groupHash, seenGen uint64
 	tags, groups, scopedTestIDs                          []string
 	sortKey                                              scNaturalKey
 	raw                                                  [2][]byte
@@ -4579,12 +4579,13 @@ func scMix64(x uint64) uint64 {
 func scStrHdr(s string) uint64 {
 	return uint64(uintptr(unsafe.Pointer(unsafe.StringData(s)))) ^ uint64(len(s))<<48
 }
-func scHashProfile(id string, p *NodeProfile, tickU int64, tickW, snapW *[32][2]int64, chk bool) (uint64, bool) {
+func scHashProfile(id string, p *NodeProfile, tickU int64, tickW, snapW *[32][2]int64, chk, includeUpdatedAt bool) (uint64, uint64, bool) {
 	v := scStrHdr(id)
 	if p == nil {
-		return scMix64(v), true
+		h := scMix64(v)
+		return h, h, true
 	}
-	v ^= maphash.Bytes(scMapHashSeed, unsafe.Slice((*byte)(unsafe.Pointer(p)), unsafe.Sizeof(*p)))
+	v ^= maphash.Bytes(scMapHashSeed, unsafe.Slice((*byte)(unsafe.Pointer(p)), unsafe.Offsetof(p.UpdatedAt)))
 	scWhen(p.AlertEnabled != nil && *p.AlertEnabled, func() { v ^= 0x517cc1b727220a95 })
 	for i, t := range p.Tags {
 		v ^= scStrHdr(t) * (0x9e3779b97f4a7c15 + uint64(i))
@@ -4595,6 +4596,10 @@ func scHashProfile(id string, p *NodeProfile, tickU int64, tickW, snapW *[32][2]
 	for i := range p.TestSelections {
 		sel := &p.TestSelections[i]
 		v ^= (scStrHdr(sel.TestID) ^ uint64(sel.IntervalSec)) * (0x94d049bb133111eb + uint64(i))
+	}
+	meta := scMix64(v)
+	if includeUpdatedAt {
+		v ^= uint64(p.UpdatedAt) * 0x517cc1b727220a95
 	}
 	rd := normalizeTrafficResetDay(p.TrafficResetDay)
 	cs, ncs := snapW[rd][0], snapW[rd][1]
@@ -4610,7 +4615,7 @@ func scHashProfile(id string, p *NodeProfile, tickU int64, tickW, snapW *[32][2]
 	} else if p.TrafficLimitBytes > 0 {
 		v ^= uint64(cs) * 0x517cc1b727220a95
 	}
-	return scMix64(v), needRec
+	return scMix64(v), meta, needRec
 }
 func scHashSettings(h *maphash.Hash, st *Settings) (sfp, sh, gh uint64) {
 	h.Reset()
@@ -4698,7 +4703,7 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 	gen, orderDirty, allProf, active, dirtyCnt, dirty, oldHash, oldLen := c.g, !c.valid, true, 0, 0, (*scNodeCacheEntry)(nil), [2]uint64{}, [2]int{}
 	profUnch := c.valid && c.fleetFP.profileCount == fp.profileCount && c.fleetFP.profXOR == fp.profXOR && c.fleetFP.profAdd == fp.profAdd
 	fastProf := profUnch && c.allNodesHaveProfile
-	commit := func(e *scNodeCacheEntry, id string, hasNode bool, nh, ph uint64, p *NodeProfile, v NodeView, pubVis, profReuse bool) {
+	commit := func(e *scNodeCacheEntry, id string, hasNode bool, nh, ph, pmh uint64, p *NodeProfile, v NodeView, pubVis, profReuse bool) {
 		if e == nil {
 			e = &scNodeCacheEntry{nodeID: id}
 			c.nodes[id], orderDirty = e, true
@@ -4724,7 +4729,7 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 		e.raw[1] = c.marshalViewLocked(e.raw[1], &c.tmpView)
 		e.rawHash[1] = maphash.Bytes(scMapHashSeed, e.raw[1])
 		scWhen(e.alias != v.Alias || (len(e.sortKey) == 0 && v.Alias != ""), func() { e.sortKey = scNatKey(v.Alias) })
-		e.hasNode, e.nodeHash, e.profileHash, e.scopeHash, e.groupHash = hasNode, nh, ph, scopeHash, groupHash
+		e.hasNode, e.nodeHash, e.profileHash, e.profileMetaHash, e.scopeHash, e.groupHash = hasNode, nh, ph, pmh, scopeHash, groupHash
 		e.group, e.tags, e.groups, e.alias, e.publicVisible, e.seenGen = v.Group, v.Tags, v.Groups, v.Alias, pubVis, gen
 		dirtyCnt, dirty, active = dirtyCnt+1, e, active+1
 	}
@@ -4734,15 +4739,15 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 		if e != nil && e.seenGen == gen {
 			continue
 		}
-		p, ph := (*NodeProfile)(nil), uint64(0)
+		p, ph, pmh := (*NodeProfile)(nil), uint64(0), uint64(0)
 		if !(fastProf && e != nil && e.hasNode) {
 			p = s.profiles[id]
 			allProf = allProf && p != nil
 		}
 		if profUnch && e != nil && e.hasNode {
-			ph = e.profileHash
+			ph, pmh = e.profileHash, e.profileMetaHash
 		} else {
-			ph, _ = scHashProfile(id, p, 0, wins, wins, false)
+			ph, pmh, _ = scHashProfile(id, p, 0, wins, wins, false, false)
 		}
 		if e != nil && e.hasNode && e.nodeHash == sc.nh && e.profileHash == ph && e.scopeHash == scopeHash && e.groupHash == groupHash {
 			e.seenGen, active = gen, active+1
@@ -4752,7 +4757,7 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 			p = s.profiles[id]
 			allProf = allProf && p != nil
 		}
-		node, profReuse, np := s.nodes[id], e != nil && e.hasNode && e.profileHash == ph, p
+		node, profReuse, np := s.nodes[id], e != nil && e.hasNode && e.profileMetaHash == pmh, p
 		scWhen(np == nil, func() { np = scDefaultProfile() })
 		grp, tags, groups := "", []string(nil), []string(nil)
 		if profReuse {
@@ -4772,7 +4777,7 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 		scWhen(!(profReuse && e.groupHash == groupHash), func() {
 			pubVis = nodePublicVisibleSetsLocked(c.groupNames, c.tagKeys, c.treeMode, view.HiddenFromDisplay, view.HiddenFromCR, view.HiddenFromAll, view.Groups)
 		})
-		commit(e, id, true, sc.nh, ph, p, view, pubVis, profReuse)
+		commit(e, id, true, sc.nh, ph, pmh, p, view, pubVis, profReuse)
 	}
 	if len(s.profiles) > len(s.nodes) || !allProf {
 		for id, p := range s.profiles {
@@ -4781,13 +4786,13 @@ func (s *Store) scRebuildCacheLocked(c *scSnapshotCache, now time.Time, fp scFle
 			if p == nil || tr == "" || scHas(s.nodes, id) || scHas(s.nodes, tr) || (e != nil && e.seenGen == gen) {
 				continue
 			}
-			ph, _ := scHashProfile(tr, p, 0, wins, wins, false)
+			ph, pmh, _ := scHashProfile(tr, p, 0, wins, wins, false, true)
 			if e != nil && !e.hasNode && e.profileHash == ph && e.scopeHash == scopeHash && e.groupHash == groupHash {
 				e.seenGen, active = gen, active+1
 				continue
 			}
 			if view, ok := profileOnlyNodeView(tr, p); ok {
-				commit(e, tr, false, 0, ph, p, view, false, false)
+				commit(e, tr, false, 0, ph, pmh, p, view, false, false)
 			}
 		}
 	}
@@ -4917,7 +4922,7 @@ func (s *Store) scTickInspect(tickNow, snapNow time.Time, needAdmin, needPublic 
 		if !needSnap && res.needReconcile {
 			break
 		}
-		ph, needRec := scHashProfile(id, p, tickU, tickW, snapW, !res.needReconcile)
+		ph, _, needRec := scHashProfile(id, p, tickU, tickW, snapW, !res.needReconcile, !scHas(s.nodes, id))
 		res.needReconcile, fp.profXOR, fp.profAdd = res.needReconcile || needRec, fp.profXOR^ph, fp.profAdd+ph*0x9e3779b97f4a7c15
 	}
 	if !needSnap {
