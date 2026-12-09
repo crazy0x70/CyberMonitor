@@ -997,8 +997,10 @@ export default function ProbeSettings({
                 name="probe-name"
                 aria-label="名称"
                 autoComplete="off"
-                className="w-full"
-                variant={formError?.field === "name" ? "error" : "default"}
+                className={cn(
+                  "w-full",
+                  formError?.field === "name" && "!ring-kumo-danger",
+                )}
                 aria-invalid={formError?.field === "name"}
                 aria-describedby={formError?.field === "name" ? "probe-name-error" : undefined}
                 value={formState.name}
@@ -1052,8 +1054,10 @@ export default function ProbeSettings({
                 aria-label="地址"
                 autoComplete="off"
                 spellCheck={false}
-                className="data-text w-full"
-                variant={formError?.field === "host" ? "error" : "default"}
+                className={cn(
+                  "data-text w-full",
+                  formError?.field === "host" && "!ring-kumo-danger",
+                )}
                 aria-invalid={formError?.field === "host"}
                 aria-describedby={formError?.field === "host" ? "probe-host-error" : undefined}
                 value={formState.host}
@@ -1086,8 +1090,10 @@ export default function ProbeSettings({
                   max={MAX_TCP_PORT}
                   autoComplete="off"
                   inputMode="numeric"
-                  className="data-text w-full"
-                  variant={formError?.field === "port" ? "error" : "default"}
+                  className={cn(
+                    "data-text w-full",
+                    formError?.field === "port" && "!ring-kumo-danger",
+                  )}
                   aria-invalid={formError?.field === "port"}
                   aria-describedby={formError?.field === "port" ? "probe-port-error" : undefined}
                   value={formState.port}
@@ -1114,8 +1120,10 @@ export default function ProbeSettings({
                 max={MAX_TCP_INTERVAL}
                 autoComplete="off"
                 inputMode="numeric"
-                className="w-full tabular-nums"
-                variant={formError?.field === "intervalSec" ? "error" : "default"}
+                className={cn(
+                  "w-full tabular-nums",
+                  formError?.field === "intervalSec" && "!ring-kumo-danger",
+                )}
                 aria-invalid={formError?.field === "intervalSec"}
                 aria-describedby={
                   formError?.field === "intervalSec" ? "probe-interval-error" : undefined

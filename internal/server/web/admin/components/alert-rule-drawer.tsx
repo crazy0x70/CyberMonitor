@@ -482,8 +482,10 @@ export function AlertRuleDrawer({
               name="alert-rule-name"
               aria-label="名称"
               autoComplete="off"
-              variant={ruleErrors.name ? "error" : "default"}
-              className="w-full text-sm max-sm:text-base"
+              className={cn(
+                "w-full text-sm max-sm:text-base",
+                Boolean(ruleErrors.name) && "!ring-kumo-danger",
+              )}
               value={form.name}
               placeholder="例如：CPU 使用率过高"
               disabled={busy || isOfflineRule}
@@ -618,8 +620,10 @@ export function AlertRuleDrawer({
                   step="any"
                   inputMode="decimal"
                   autoComplete="off"
-                  variant={ruleErrors.threshold ? "error" : "default"}
-                  className="w-[96px] text-right text-sm tabular-nums max-sm:text-base"
+                  className={cn(
+                    "w-[96px] text-right text-sm tabular-nums max-sm:text-base",
+                    Boolean(ruleErrors.threshold) && "!ring-kumo-danger",
+                  )}
                   value={form.threshold}
                   disabled={busy}
                   aria-invalid={Boolean(ruleErrors.threshold)}

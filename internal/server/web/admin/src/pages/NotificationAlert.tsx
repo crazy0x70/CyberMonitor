@@ -1270,8 +1270,10 @@ export default function NotificationAlert({
                       min={1}
                       autoComplete="off"
                       inputMode="numeric"
-                      variant={offlineMinutesError ? "error" : "default"}
-                      className="w-[96px] text-right text-sm tabular-nums max-sm:text-base"
+                      className={cn(
+                        "w-[96px] text-right text-sm tabular-nums max-sm:text-base",
+                        Boolean(offlineMinutesError) && "!ring-kumo-danger",
+                      )}
                       aria-invalid={Boolean(offlineMinutesError)}
                       aria-describedby={offlineMinutesError ? "offline-minutes-error" : undefined}
                       value={offlineMinutes}
