@@ -8,7 +8,6 @@ import {
   KumoLocaleProvider,
   LayerCard,
   Sidebar,
-  Toasty,
   TooltipProvider,
   useSidebar,
   type KumoTranslationsPartial,
@@ -37,6 +36,7 @@ import {
   AdminSkeletonSettings,
 } from "@/components/admin-skeleton";
 import { MorphIcon } from "@/components/morph-icon";
+import { AdminToaster } from "@/components/admin-toaster";
 import { adminToastManager, toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
 import {
@@ -1956,7 +1956,7 @@ export default function App() {
   return (
     <TooltipProvider>
       <KumoLocaleProvider translations={kumoTranslations}>
-        <Toasty toastManager={adminToastManager}>
+        <AdminToaster toastManager={adminToastManager}>
           {!token ? (
             <Suspense fallback={<SectionLoader label={t("正在加载登录页…")} />}>
               <LoginPage
@@ -2174,7 +2174,7 @@ export default function App() {
               </Dialog.Root>
             </>
           )}
-        </Toasty>
+        </AdminToaster>
       </KumoLocaleProvider>
     </TooltipProvider>
   );

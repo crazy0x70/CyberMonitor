@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
-import { createKumoToastManager } from "@cloudflare/kumo";
+import { Toast } from "@cloudflare/kumo/primitives/toast";
+
+export type AdminToastVariant = "success" | "error" | "warning" | "info" | "default";
 
 export type AdminToastOptions = {
   description?: ReactNode;
@@ -7,10 +9,11 @@ export type AdminToastOptions = {
   timeout?: number;
 };
 
-export const adminToastManager = createKumoToastManager();
+export const adminToastManager = Toast.createToastManager();
+export type AdminToastManager = typeof adminToastManager;
 
 function dispatchToast(
-  variant: "success" | "error" | "warning" | "info" | "default",
+  variant: AdminToastVariant,
   title: ReactNode,
   opts?: AdminToastOptions,
 ) {
@@ -19,7 +22,7 @@ function dispatchToast(
     description: opts?.description,
     ...(opts?.id !== undefined ? { id: opts.id } : {}),
     ...(opts?.timeout !== undefined ? { timeout: opts.timeout } : {}),
-    variant,
+    type: variant,
   });
 }
 
