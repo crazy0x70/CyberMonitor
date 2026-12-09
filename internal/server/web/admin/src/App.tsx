@@ -1833,6 +1833,19 @@ export default function App() {
             />
           </Suspense>
         );
+      case "probes":
+        return (
+          <Suspense fallback={<SectionLoader label={t("正在加载探测设置…")} />}>
+            <ProbeSettingsPage
+              groupTree={settings?.group_tree || []}
+              nodes={nodes}
+              onDirtyChange={setHasUnsavedPageChanges}
+              onSave={(testCatalog) => updateSettings("probes", { test_catalog: testCatalog })}
+              saving={savingPage === "probes"}
+              testCatalog={settings?.test_catalog || []}
+            />
+          </Suspense>
+        );
       case "alerts":
         return (
           <Suspense fallback={<SectionLoader label={t("正在加载通知告警…")} variant="settings" />}>
@@ -1873,19 +1886,6 @@ export default function App() {
 
   const staticPageContent = useMemo(() => {
     switch (currentPage) {
-      case "probes":
-        return (
-          <Suspense fallback={<SectionLoader label={t("正在加载探测设置…")} />}>
-            <ProbeSettingsPage
-              groupTree={settings?.group_tree || []}
-              nodes={nodes}
-              onDirtyChange={setHasUnsavedPageChanges}
-              onSave={(testCatalog) => updateSettings("probes", { test_catalog: testCatalog })}
-              saving={savingPage === "probes"}
-              testCatalog={settings?.test_catalog || []}
-            />
-          </Suspense>
-        );
       case "settings":
         return (
           <Suspense fallback={<SectionLoader label={t("正在加载基础设置…")} variant="settings" />}>
@@ -1942,7 +1942,6 @@ export default function App() {
     handleImport,
     handleSystemUpdate,
     navigateToPage,
-    nodes,
     refreshingSystemUpdate,
     savingPage,
     settings,
