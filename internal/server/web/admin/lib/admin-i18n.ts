@@ -799,9 +799,40 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["30 天", "30 days"],
   ["选择保留期…", "Select retention…"],
   [
-    "每 30 秒记录节点 CPU、内存、网络，供 AI 运维助手分析历史；修改后立即生效，缩短保留期会删除更早的数据。",
-    "CPU, memory and network are recorded every 30 seconds per node for the AI operations assistant to analyse history. Changes apply immediately; shortening retention deletes older data.",
+    "每 30 秒记录节点 CPU、内存、网络，供 AI 运维助手分析历史；保存后生效，缩短保留期会删除更早的数据。",
+    "CPU, memory and network are recorded every 30 seconds per node for the AI operations assistant to analyse history. Changes take effect after saving; shortening retention deletes older data.",
   ],
+  [
+    "站点 Icon 需为 http/https 或以 / 开头的相对路径。",
+    "Site icon must be an http/https URL or a relative path starting with /.",
+  ],
+  ["站点 Icon 不能使用协议相对 URL。", "Site icon cannot use a protocol-relative URL."],
+  ["站点 Icon 不能包含路径穿越。", "Site icon cannot contain path traversal."],
+  ["站点 Icon 地址格式无效。", "Invalid site icon URL."],
+  [
+    "首页背景图需为 http/https 或以 / 开头的相对路径。",
+    "Home background must be an http/https URL or a relative path starting with /.",
+  ],
+  ["首页背景图不能使用协议相对 URL。", "Home background cannot use a protocol-relative URL."],
+  ["首页背景图不能包含路径穿越。", "Home background cannot contain path traversal."],
+  ["首页背景图地址格式无效。", "Invalid home background URL."],
+  [
+    "启用 Turnstile 时必须同时填写 Secret Key。",
+    "A Secret Key is required when enabling Turnstile.",
+  ],
+  [
+    "更换 Site Key 时必须同时填写新的 Secret Key。",
+    "A new Secret Key is required when changing Site Key.",
+  ],
+  [
+    "填写 Secret Key 时必须同时填写 Site Key。",
+    "A Site Key is required when providing a Secret Key.",
+  ],
+  [
+    "Agent 对接地址需为 http:// 或 https:// 地址。",
+    "Agent endpoint must be an http:// or https:// URL.",
+  ],
+  ["Agent 对接地址格式无效。", "Invalid Agent endpoint URL."],
   ["WS 连接（后台 / 前台）", "WS connections (admin / public)"],
   ["1 小时", "1 hour"],
   ["24 小时", "24 hours"],

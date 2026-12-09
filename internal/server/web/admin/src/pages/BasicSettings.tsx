@@ -34,6 +34,7 @@ import type {
 import { draftSignature, useAsyncAction, useDirtyNotification, useDraftReconcile } from "@/lib/admin-hooks";
 import { AdminApiError, adminAppLocation, fetchSystemStatus } from "@/lib/admin-api";
 import {
+  adminFieldErrorClass,
   adminNarrowPageShellClass,
   adminTextButtonClass,
 } from "@/lib/admin-ui";
@@ -92,6 +93,101 @@ function isValidHTTPURL(raw: string): boolean {
     return parsed.protocol === "http:" || parsed.protocol === "https:";
   } catch {
     return false;
+  }
+}
+
+function hasPathTraversal(rawPath: string): boolean {
+  const pathOnly = rawPath.split("?")[0] || "";
+  for (const segment of pathOnly.split("/")) {
+    let current = segment;
+    for (let round = 0; round < 3; round += 1) {
+      try {
+        const decoded = decodeURIComponent(current);
+        if (decoded === current) {
+          break;
+        }
+        current = decoded;
+      } catch {
+        return true;
+      }
+    }
+    if (current === "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validatePublicImageURL(
+  raw: string,
+  fieldLabel: "站点 Icon" | "首页背景图",
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const prefix = fieldLabel === "站点 Icon" ? "站点 Icon " : "首页背景图";
+  if (trimmed.startsWith("//")) {
+    return `${prefix}不能使用协议相对 URL。`;
+  }
+  if (/[\\\u0000-\u001f\u007f\s]/.test(trimmed) || trimmed.includes("#")) {
+    return `${prefix}地址格式无效。`;
+  }
+  if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return `${prefix}需为 http/https 或以 / 开头的相对路径。`;
+      }
+      if (
+        parsed.username ||
+        parsed.password ||
+        parsed.hash ||
+        !parsed.hostname ||
+        parsed.hostname.includes("%")
+      ) {
+        return `${prefix}地址格式无效。`;
+      }
+      if (hasPathTraversal(parsed.pathname)) {
+        return `${prefix}不能包含路径穿越。`;
+      }
+      return null;
+    } catch {
+      return `${prefix}地址格式无效。`;
+    }
+  }
+  if (!trimmed.startsWith("/") && !trimmed.startsWith("./")) {
+    return `${prefix}需为 http/https 或以 / 开头的相对路径。`;
+  }
+  if (hasPathTraversal(trimmed)) {
+    return `${prefix}不能包含路径穿越。`;
+  }
+  return null;
+}
+
+function validateAgentEndpointInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "Agent 对接地址需为 http:// 或 https:// 地址。";
+    }
+    if (
+      !parsed.hostname ||
+      parsed.hostname.includes("%") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return "Agent 对接地址格式无效。";
+    }
+    return null;
+  } catch {
+    return "Agent 对接地址格式无效。";
   }
 }
 
@@ -292,6 +388,8 @@ const basicFieldSectionMap: Record<string, string> = {
   homeSubtitle: "site",
   locale: "site",
   regionGroupEnabled: "site",
+  // system：resource_history_days
+  resourceHistoryDays: "system",
 };
 
 // F3 第 4 条：服务端错误文案关键词 → 分区。文档点名的关键词为 turnstile、login_fail、
@@ -314,7 +412,69 @@ const BASIC_SERVER_ERROR_KEYWORD_SECTIONS: ReadonlyArray<readonly [string, strin
   ["admin_pass", "credentials"],
   ["site_icon", "site"],
   ["site_background_image", "site"],
+  ["resource_history_days", "system"],
 ];
+
+type BasicSettingsErrorField =
+  | "agentEndpoint"
+  | "siteIcon"
+  | "siteBackgroundImage"
+  | "turnstileSiteKey"
+  | "turnstileSecretKey"
+  | "resourceHistoryDays";
+
+type BasicSettingsFieldErrors = Partial<Record<BasicSettingsErrorField, string>>;
+
+function BasicFieldError({ id, message }: { id: string; message?: string }) {
+  if (!message) {
+    return null;
+  }
+  return (
+    <p id={id} className={adminFieldErrorClass} aria-live="polite">
+      {message}
+    </p>
+  );
+}
+
+const BASIC_ERROR_FIELD_ELEMENT_IDS: Record<BasicSettingsErrorField, string> = {
+  agentEndpoint: "agent-endpoint",
+  siteIcon: "site-icon",
+  siteBackgroundImage: "site-background-image",
+  turnstileSiteKey: "turnstile-site-key",
+  turnstileSecretKey: "turnstile-secret-key",
+  resourceHistoryDays: "resource-history-days",
+};
+
+function basicFieldErrorsFromMessage(message: string): BasicSettingsFieldErrors {
+  const trimmed = message.trim();
+  if (!trimmed) {
+    return {};
+  }
+  const normalized = trimmed.toLowerCase();
+  const next: BasicSettingsFieldErrors = {};
+  if (normalized.includes("site_icon")) {
+    next.siteIcon = trimmed;
+  }
+  if (normalized.includes("site_background_image")) {
+    next.siteBackgroundImage = trimmed;
+  }
+  if (normalized.includes("agent_endpoint") || normalized.includes("agent endpoint")) {
+    next.agentEndpoint = trimmed;
+  }
+  if (normalized.includes("resource_history_days")) {
+    next.resourceHistoryDays = trimmed;
+  }
+  if (normalized.includes("turnstile")) {
+    if (normalized.includes("turnstile_secret_key") || normalized.includes("secret key")) {
+      next.turnstileSecretKey = trimmed;
+    } else if (normalized.includes("turnstile_site_key")) {
+      next.turnstileSiteKey = trimmed;
+    } else {
+      next.turnstileSecretKey = trimmed;
+    }
+  }
+  return next;
+}
 
 // 服务端错误文案 → 存在校验错误的分区列表；无命中的关键词则返回空数组。
 function basicErrorSectionsFromMessage(message: string): string[] {
@@ -366,6 +526,7 @@ export default function BasicSettings({
   });
   // F3 第 4 条：保存被服务端拒绝时按错误文案映射出的出错分区（侧栏红点数据源）。
   const [validationErrorSections, setValidationErrorSections] = useState<readonly string[]>([]);
+  const [fieldErrors, setFieldErrors] = useState<BasicSettingsFieldErrors>({});
   // 「检查」请求失败标记：版本行副标题显示「检查失败」（F3 system 分区版式）。
   const [lastCheckFailed, setLastCheckFailed] = useState(false);
   const {
@@ -469,6 +630,7 @@ export default function BasicSettings({
   const discardDraftChanges = () => {
     discardDraft();
     setValidationErrorSections([]);
+    setFieldErrors({});
   };
 
   // F3 卡片 3「运行信息」：进入 system 分区时从 F7 system/status 拉一次；
@@ -503,6 +665,24 @@ export default function BasicSettings({
       return;
     }
     setBasicDraft((current) => ({ ...current, [field]: value }));
+    const keysToClear: BasicSettingsErrorField[] =
+      field === "turnstileSiteKey" || field === "turnstileSecretKey"
+        ? ["turnstileSiteKey", "turnstileSecretKey"]
+        : field in BASIC_ERROR_FIELD_ELEMENT_IDS
+          ? [field as BasicSettingsErrorField]
+          : [];
+    if (keysToClear.length > 0) {
+      setFieldErrors((current) => {
+        if (!keysToClear.some((key) => Boolean(current[key]))) {
+          return current;
+        }
+        const next = { ...current };
+        for (const key of keysToClear) {
+          delete next[key];
+        }
+        return next;
+      });
+    }
   };
 
   const handleTextFieldChange =
@@ -608,7 +788,12 @@ export default function BasicSettings({
     hasOIDCAllowlist;
   const hasConfiguredOAuthProvider = githubReadyForAuth || oidcReadyForAuth;
 
-  const validateBasicSettings = (): { error: string; section: string } | null => {
+  const validateBasicSettings = (): {
+    error: string;
+    section: string;
+    fieldErrors?: BasicSettingsFieldErrors;
+    firstField?: BasicSettingsErrorField;
+  } | null => {
     const trimmedAdminPath = adminPath.trim();
     if (!trimmedAdminPath) {
       return { error: "后台路径不能为空。", section: "credentials" };
@@ -696,13 +881,87 @@ export default function BasicSettings({
         section: "security",
       };
     }
+    const savedTurnstileSiteKey = (settings?.turnstile_site_key || "").trim();
+    const nextTurnstileSiteKey = turnstileSiteKey.trim();
+    const nextTurnstileSecretKey = turnstileSecretKey.trim();
+    if (nextTurnstileSiteKey && !nextTurnstileSecretKey) {
+      if (!savedTurnstileSiteKey) {
+        const error = "启用 Turnstile 时必须同时填写 Secret Key。";
+        return {
+          error,
+          section: "security",
+          fieldErrors: { turnstileSecretKey: error },
+          firstField: "turnstileSecretKey",
+        };
+      }
+      if (nextTurnstileSiteKey !== savedTurnstileSiteKey) {
+        const error = "更换 Site Key 时必须同时填写新的 Secret Key。";
+        return {
+          error,
+          section: "security",
+          fieldErrors: { turnstileSecretKey: error },
+          firstField: "turnstileSecretKey",
+        };
+      }
+    } else if (!nextTurnstileSiteKey && nextTurnstileSecretKey) {
+      const error = "填写 Secret Key 时必须同时填写 Site Key。";
+      return {
+        error,
+        section: "security",
+        fieldErrors: { turnstileSiteKey: error },
+        firstField: "turnstileSiteKey",
+      };
+    }
+    const agentEndpointError = validateAgentEndpointInput(agentEndpoint);
+    if (agentEndpointError) {
+      return {
+        error: agentEndpointError,
+        section: "agent",
+        fieldErrors: { agentEndpoint: agentEndpointError },
+        firstField: "agentEndpoint",
+      };
+    }
     if (settings?.agent_token_set && !agentToken.trim()) {
       return {
         error: "已配置的 Agent Token 不能清空；如需更换请输入新值。",
         section: "agent",
       };
     }
+    const siteErrors: BasicSettingsFieldErrors = {};
+    const siteIconError = validatePublicImageURL(siteIcon, "站点 Icon");
+    if (siteIconError) {
+      siteErrors.siteIcon = siteIconError;
+    }
+    const siteBackgroundError = validatePublicImageURL(siteBackgroundImage, "首页背景图");
+    if (siteBackgroundError) {
+      siteErrors.siteBackgroundImage = siteBackgroundError;
+    }
+    if (siteIconError || siteBackgroundError) {
+      return {
+        error: siteIconError || siteBackgroundError || "",
+        section: "site",
+        fieldErrors: siteErrors,
+        firstField: siteIconError ? "siteIcon" : "siteBackgroundImage",
+      };
+    }
     return null;
+  };
+
+  const applyClientValidationFailure = (
+    validationError: NonNullable<ReturnType<typeof validateBasicSettings>>,
+  ) => {
+    setFieldErrors(validationError.fieldErrors ?? {});
+    setValidationErrorSections([validationError.section]);
+    if (validationError.section !== activeSection) {
+      onRequestSectionChange?.(validationError.section);
+    }
+    if (validationError.firstField) {
+      const targetId = BASIC_ERROR_FIELD_ELEMENT_IDS[validationError.firstField];
+      window.requestAnimationFrame(() => {
+        document.getElementById(targetId)?.focus();
+      });
+    }
+    toast.error(validationError.error);
   };
 
   const persistSettings = () => {
@@ -711,12 +970,8 @@ export default function BasicSettings({
     }
     const validationError = validateBasicSettings();
     if (validationError) {
-      setValidationErrorSections([validationError.section]);
-      if (validationError.section !== activeSection) {
-        onRequestSectionChange?.(validationError.section);
-      }
       setIsConfirmOpen(false);
-      toast.error(validationError.error);
+      applyClientValidationFailure(validationError);
       return;
     }
     const previousPath = settings?.admin_path || "";
@@ -727,12 +982,13 @@ export default function BasicSettings({
         try {
           const next = await onSave(buildPayload());
           setValidationErrorSections([]);
+          setFieldErrors({});
           return next;
         } catch (error) {
-          const errorSections = basicErrorSectionsFromMessage(
-            error instanceof Error ? error.message : "",
-          );
+          const message = error instanceof Error ? error.message : "";
+          const errorSections = basicErrorSectionsFromMessage(message);
           setValidationErrorSections(errorSections);
+          setFieldErrors(basicFieldErrorsFromMessage(message));
           if (errorSections.length > 0 && !errorSections.includes(activeSection || "")) {
             onRequestSectionChange?.(errorSections[0]);
           }
@@ -1345,31 +1601,49 @@ export default function BasicSettings({
         <AdminSectionPanel label="Cloudflare Turnstile">
           <AdminGroupedCard>
             <AdminGroupedFieldRow label="Site Key" htmlFor="turnstile-site-key">
-              <Input
-                id="turnstile-site-key"
-                name="turnstile-site-key"
-                aria-label="Site Key"
-                autoComplete="off"
-                className="w-full data-text text-sm max-sm:text-base"
-                value={turnstileSiteKey}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("turnstileSiteKey")}
-                placeholder="0x4AAAAA…"
-              />
+              <div className="w-full space-y-1.5">
+                <Input
+                  id="turnstile-site-key"
+                  name="turnstile-site-key"
+                  aria-label="Site Key"
+                  autoComplete="off"
+                  className={cn(
+                    "w-full data-text text-sm max-sm:text-base",
+                    Boolean(fieldErrors.turnstileSiteKey) && "!ring-kumo-danger",
+                  )}
+                  aria-invalid={Boolean(fieldErrors.turnstileSiteKey) || undefined}
+                  aria-describedby={
+                    fieldErrors.turnstileSiteKey ? "turnstile-site-key-error" : undefined
+                  }
+                  value={turnstileSiteKey}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("turnstileSiteKey")}
+                  placeholder="0x4AAAAA…"
+                />
+                <BasicFieldError id="turnstile-site-key-error" message={fieldErrors.turnstileSiteKey} />
+              </div>
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="Secret Key" htmlFor="turnstile-secret-key">
-              <div className="w-full">
+              <div className="w-full space-y-1.5">
                 <SensitiveInput
                   id="turnstile-secret-key"
                   name="turnstile-secret-key"
                   aria-label="Secret Key"
                   autoComplete="off"
-                  className="w-full data-text text-sm max-sm:text-base"
+                  className={cn(
+                    "w-full data-text text-sm max-sm:text-base",
+                    Boolean(fieldErrors.turnstileSecretKey) && "!ring-kumo-danger",
+                  )}
+                  aria-invalid={Boolean(fieldErrors.turnstileSecretKey) || undefined}
+                  aria-describedby={
+                    fieldErrors.turnstileSecretKey ? "turnstile-secret-key-error" : undefined
+                  }
                   value={turnstileSecretKey}
                   disabled={isBusy}
                   onChange={handleTextFieldChange("turnstileSecretKey")}
                   placeholder={settings?.turnstile_site_key ? "已配置（留空保持不变）" : "0x4AAAAA…"}
                 />
+                <BasicFieldError id="turnstile-secret-key-error" message={fieldErrors.turnstileSecretKey} />
               </div>
             </AdminGroupedFieldRow>
           </AdminGroupedCard>
@@ -1381,20 +1655,30 @@ export default function BasicSettings({
         <AdminSectionPanel label="接入配置" className="space-y-4">
           <AdminGroupedCard>
             <AdminGroupedFieldRow label="Agent 对接地址" htmlFor="agent-endpoint">
-              <Input
-                id="agent-endpoint"
-                name="agent-endpoint"
-                aria-label="Agent 对接地址"
-                type="url"
-                autoComplete="off"
-                inputMode="url"
-                spellCheck={false}
-                className="w-full text-sm max-sm:text-base"
-                value={agentEndpoint}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("agentEndpoint")}
-                placeholder={settings?.agent_endpoint_suggestion || "例如：https://monitor.example.com…"}
-              />
+              <div className="w-full space-y-1.5">
+                <Input
+                  id="agent-endpoint"
+                  name="agent-endpoint"
+                  aria-label="Agent 对接地址"
+                  type="url"
+                  autoComplete="off"
+                  inputMode="url"
+                  spellCheck={false}
+                  className={cn(
+                    "w-full text-sm max-sm:text-base",
+                    Boolean(fieldErrors.agentEndpoint) && "!ring-kumo-danger",
+                  )}
+                  aria-invalid={Boolean(fieldErrors.agentEndpoint) || undefined}
+                  aria-describedby={
+                    fieldErrors.agentEndpoint ? "agent-endpoint-error" : undefined
+                  }
+                  value={agentEndpoint}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("agentEndpoint")}
+                  placeholder={settings?.agent_endpoint_suggestion || "例如：https://monitor.example.com…"}
+                />
+                <BasicFieldError id="agent-endpoint-error" message={fieldErrors.agentEndpoint} />
+              </div>
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow
               label="Agent Token"
@@ -1453,36 +1737,57 @@ export default function BasicSettings({
               />
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="站点 Icon" htmlFor="site-icon">
-              <Input
-                id="site-icon"
-                name="site-icon"
-                aria-label="站点 Icon"
-                type="url"
-                autoComplete="off"
-                inputMode="url"
-                spellCheck={false}
-                className="w-full text-sm max-sm:text-base"
-                value={siteIcon}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("siteIcon")}
-                placeholder="https://…"
-              />
+              <div className="w-full space-y-1.5">
+                <Input
+                  id="site-icon"
+                  name="site-icon"
+                  aria-label="站点 Icon"
+                  type="url"
+                  autoComplete="off"
+                  inputMode="url"
+                  spellCheck={false}
+                  className={cn(
+                    "w-full text-sm max-sm:text-base",
+                    Boolean(fieldErrors.siteIcon) && "!ring-kumo-danger",
+                  )}
+                  aria-invalid={Boolean(fieldErrors.siteIcon) || undefined}
+                  aria-describedby={fieldErrors.siteIcon ? "site-icon-error" : undefined}
+                  value={siteIcon}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("siteIcon")}
+                  placeholder="https://…"
+                />
+                <BasicFieldError id="site-icon-error" message={fieldErrors.siteIcon} />
+              </div>
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="首页背景图" htmlFor="site-background-image">
-              <Input
-                id="site-background-image"
-                name="site-background-image"
-                aria-label="首页背景图"
-                type="url"
-                autoComplete="off"
-                inputMode="url"
-                spellCheck={false}
-                className="w-full text-sm max-sm:text-base"
-                value={siteBackgroundImage}
-                disabled={isBusy}
-                onChange={handleTextFieldChange("siteBackgroundImage")}
-                placeholder="https://…"
-              />
+              <div className="w-full space-y-1.5">
+                <Input
+                  id="site-background-image"
+                  name="site-background-image"
+                  aria-label="首页背景图"
+                  type="url"
+                  autoComplete="off"
+                  inputMode="url"
+                  spellCheck={false}
+                  className={cn(
+                    "w-full text-sm max-sm:text-base",
+                    Boolean(fieldErrors.siteBackgroundImage) && "!ring-kumo-danger",
+                  )}
+                  aria-invalid={Boolean(fieldErrors.siteBackgroundImage) || undefined}
+                  aria-describedby={
+                    fieldErrors.siteBackgroundImage ? "site-background-image-error" : undefined
+                  }
+                  value={siteBackgroundImage}
+                  disabled={isBusy}
+                  onChange={handleTextFieldChange("siteBackgroundImage")}
+                  placeholder="https://…"
+                />
+                <BasicFieldError
+                  id="site-background-image-error"
+                  message={fieldErrors.siteBackgroundImage}
+                />
+              </div>
             </AdminGroupedFieldRow>
             <AdminGroupedFieldRow label="首页标题" htmlFor="home-title">
               <Input
@@ -1801,22 +2106,25 @@ export default function BasicSettings({
             />
           </AdminSectionPanel>
 
-          {/* 资源历史保留：节点 CPU / 内存 / 网络每 30 秒记录一个点，仅供 AI 运维助手分析；改设置即时生效。 */}
+          {/* 资源历史保留：节点 CPU / 内存 / 网络每 30 秒记录一个点，仅供 AI 运维助手分析；保存后生效。 */}
           <AdminSectionPanel label="资源历史" title="资源历史">
             <AdminGroupedCard>
               <AdminGroupedFieldRow
                 label="资源历史保留"
                 htmlFor="resource-history-days"
-                hint="每 30 秒记录节点 CPU、内存、网络，供 AI 运维助手分析历史；修改后立即生效，缩短保留期会删除更早的数据。"
+                hint="每 30 秒记录节点 CPU、内存、网络，供 AI 运维助手分析历史；保存后生效，缩短保留期会删除更早的数据。"
               >
-                <div className="w-full sm:w-40">
+                <div className="w-full space-y-1.5 sm:w-40">
                   <Select
                     id="resource-history-days"
                     aria-label="资源历史保留"
                     value={resourceHistoryDays}
                     disabled={isBusy}
                     placeholder="选择保留期…"
-                    className="w-full text-sm"
+                    className={cn(
+                      "w-full text-sm",
+                      Boolean(fieldErrors.resourceHistoryDays) && "!ring-kumo-danger",
+                    )}
                     renderValue={(value) =>
                       resourceHistoryDayOptions.find((item) => item.value === value)?.label || value
                     }
@@ -1833,6 +2141,10 @@ export default function BasicSettings({
                       </Select.Option>
                     ))}
                   </Select>
+                  <BasicFieldError
+                    id="resource-history-days-error"
+                    message={fieldErrors.resourceHistoryDays}
+                  />
                 </div>
               </AdminGroupedFieldRow>
             </AdminGroupedCard>
@@ -1878,14 +2190,11 @@ export default function BasicSettings({
           onSave={() => {
             const validationError = validateBasicSettings();
             if (validationError) {
-              setValidationErrorSections([validationError.section]);
-              if (validationError.section !== activeSection) {
-                onRequestSectionChange?.(validationError.section);
-              }
-              toast.error(validationError.error);
+              applyClientValidationFailure(validationError);
               return;
             }
             setValidationErrorSections([]);
+            setFieldErrors({});
             setIsConfirmOpen(true);
           }}
           onDiscard={discardDraftChanges}
