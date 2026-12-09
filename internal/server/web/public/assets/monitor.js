@@ -38,6 +38,8 @@ const PUBLIC_I18N = {
     netTotal: "累计",
     netRate: "实时",
     groupTabsLabel: "节点分组导航",
+    skipToMain: "跳转到主要内容",
+    regionGroupLabel: "国家与地区 (C&R)",
     emptyWaitingTitle: "等待节点接入",
     emptyWaitingBody: "请启动 Agent 并指向当前管理端地址。",
     emptyGroupTitle: "当前分组暂无节点",
@@ -174,6 +176,8 @@ const PUBLIC_I18N = {
     netTotal: "Total",
     netRate: "Live",
     groupTabsLabel: "Node group navigation",
+    skipToMain: "Skip to main content",
+    regionGroupLabel: "Country & Region (C&R)",
     emptyWaitingTitle: "Waiting for nodes",
     emptyWaitingBody: "Start the Agent and point it to this control server.",
     emptyGroupTitle: "No nodes in this group",
@@ -1548,17 +1552,21 @@ function resolveOriginTarget(currentLocation = document.baseURI || location.href
   };
 }
 
+function recordSnapshotFetchFailure() {
+  state.consecutiveSyncFailures += 1;
+  if (!state.hasReceivedSnapshot) {
+    state.initialLoadFailed = true;
+    scheduleRender();
+  }
+  updateConnectionBanner();
+}
+
 async function fetchPublicSnapshot() {
   if (state.snapshotFetchInflight) {
     return state.snapshotFetchInflight;
   }
   if (isBrowserOffline()) {
-    state.consecutiveSyncFailures += 1;
-    if (!state.hasReceivedSnapshot) {
-      state.initialLoadFailed = true;
-      scheduleRender();
-    }
-    updateConnectionBanner();
+    recordSnapshotFetchFailure();
     return false;
   }
   const promise = (async () => {
@@ -1573,12 +1581,7 @@ async function fetchPublicSnapshot() {
         signal: controller?.signal,
       });
       if (!resp.ok) {
-        state.consecutiveSyncFailures += 1;
-        if (!state.hasReceivedSnapshot) {
-          state.initialLoadFailed = true;
-          scheduleRender();
-        }
-        updateConnectionBanner();
+        recordSnapshotFetchFailure();
         return false;
       }
       const payload = await resp.json();
@@ -1591,13 +1594,9 @@ async function fetchPublicSnapshot() {
         updateConnectionBanner();
         return true;
       }
+      recordSnapshotFetchFailure();
     } catch {
-      state.consecutiveSyncFailures += 1;
-      if (!state.hasReceivedSnapshot) {
-        state.initialLoadFailed = true;
-        scheduleRender();
-      }
-      updateConnectionBanner();
+      recordSnapshotFetchFailure();
       return false;
     } finally {
       if (timeoutId !== null) {
@@ -3721,6 +3720,11 @@ function renderGroupTabs(groups) {
       link.dataset.group = group;
       link.href = buildViewURL(group, state.statusFilter);
       link.textContent = formatGroupLabel(group);
+      if (group === REGION_GROUP) {
+        const regionLabel = t("regionGroupLabel");
+        link.title = regionLabel;
+        link.setAttribute("aria-label", regionLabel);
+      }
       link.addEventListener("click", (event) => {
         if (!shouldHandleLocalNavigation(event)) {
           return;
@@ -4239,7 +4243,11 @@ function summaryMetricsHTML() {
         <div class="summary-metric${item.boxClass}">
           <div class="summary-inline">
             <span class="summary-label">${escapeHTML(item.label)}</span>
-            <span class="summary-text" data-field="${item.key}-meta">--</span>
+            <span class="summary-text" data-field="${item.key}-meta">${
+              item.key === "net"
+                ? '<span data-field="net-tx">--</span><span class="summary-net-sep" aria-hidden="true"> · </span><span data-field="net-rx">--</span>'
+                : "--"
+            }</span>
             <span class="summary-value" data-field="${item.key}-summary">--</span>
           </div>
           <div class="summary-bar-line">
@@ -5264,14 +5272,12 @@ function updateCard(card, node, nodeId) {
     hasMemTotal ? `${formatBytes(mem.used || 0)} / ${formatBytes(memTotal)}` : "--"
   );
   setText(fields.diskMeta, formatDiskMeta(node, stats, diskAgg));
-  // 每个方向内部用不换行空格连接，窄卡换行只发生在「·」处，不把数值与单位拆开
+  // 拆分为独立上/下行片段：桌面端由分隔符连接，窄屏隐藏分隔符并按片段换行避免行尾悬空「·」
   const nowrap = (text) => text.replace(/ /g, "\u00a0");
   const txRate = isOffline ? 0 : net.tx_bytes_per_sec;
   const rxRate = isOffline ? 0 : net.rx_bytes_per_sec;
-  setText(
-    fields.netMeta,
-    `${nowrap(`↑ ${formatRate(txRate)}`)} · ${nowrap(`↓ ${formatRate(rxRate)}`)}`
-  );
+  setText(fields.netTx, nowrap(`↑ ${formatRate(txRate)}`));
+  setText(fields.netRx, nowrap(`↓ ${formatRate(rxRate)}`));
 
   card._nodeId = nodeId;
   card._lastNode = node;
