@@ -332,7 +332,7 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 	targets, nodeIDs := make(map[groupKey]*targetAcc), slices.Sorted(maps.Keys(nodeStats))
 	nodes := make([]ProbeNodeOverview, 0, sfIf(withNodes, len(nodeIDs), 0))
 	for _, nodeID := range nodeIDs {
-		series, seenTargets := nodeStats[nodeID], make(map[sfProbeCatalogKey]struct{})
+		series, seenTargets := nodeStats[nodeID], make(map[groupKey]struct{})
 		var nodeAcc sfProbeStatsAcc
 		for _, key := range slices.Sorted(maps.Keys(series)) {
 			entry := series[key]
@@ -345,11 +345,6 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 				continue
 			}
 			c := sfCanonicalProbeKey(parsed.Type, parsed.Host, parsed.Port)
-			if withNodes {
-				if _, ok := catalogNames[c]; ok && nodeAcc.add(entry) {
-					seenTargets[c] = struct{}{}
-				}
-			}
 			if entry.AvailSamples == 0 && entry.LossCount == 0 && entry.LatencyCount == 0 && len(entry.Latencies) == 0 {
 				continue
 			}
@@ -363,6 +358,10 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 			}
 			if acc.add(entry) {
 				acc.nodes[nodeID] = struct{}{}
+				if withNodes {
+					nodeAcc.add(entry)
+					seenTargets[gk] = struct{}{}
+				}
 			}
 		}
 		if withNodes {
