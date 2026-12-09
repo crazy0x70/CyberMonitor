@@ -39,8 +39,8 @@ const (
 
 var (
 	notifyGlobalSendSem                                      = make(chan struct{}, 16)
-	sfNotifyClient                                           = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(10*time.Second, 8*time.Second, false, false, false, nil) })
-	sfNotifyClientAllowPrivate                               = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(10*time.Second, 8*time.Second, true, false, false, nil) })
+	sfNotifyClient                                           = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(10*time.Second, 8*time.Second, false, false, nil) })
+	sfNotifyClientAllowPrivate                               = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(10*time.Second, 8*time.Second, true, false, nil) })
 	notifySendHTTP                                           = func(req *http.Request) (*http.Response, error) { return sfNotifyClient().Do(req) }
 	notifySendHTTPAllowPrivate                               = func(req *http.Request) (*http.Response, error) { return sfNotifyClientAllowPrivate().Do(req) }
 	notifyValidateWebhookURL                                 = validateWebhookURL
@@ -124,7 +124,11 @@ func (t *proxyAwareRestrictedTransport) RoundTrip(req *http.Request) (*http.Resp
 		}
 		return nil, errors.New("http: nil Request.URL")
 	}
-	proxyURL, err := http.ProxyFromEnvironment(req)
+	var proxyURL *url.URL
+	var err error
+	if t.proxied != nil && t.proxied.Proxy != nil {
+		proxyURL, err = t.proxied.Proxy(req)
+	}
 	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -183,7 +187,7 @@ func validatePublicCallbackHost(ctx context.Context, rawHost string, resolver ca
 	return nil
 }
 
-func sfNewHTTPClient(timeout, respHeaderTimeout time.Duration, allowPrivate, useProxy, http2 bool, wrapDialErr func(error) error) *http.Client {
+func sfNewHTTPClient(timeout, respHeaderTimeout time.Duration, allowPrivate, http2 bool, wrapDialErr func(error) error) *http.Client {
 	dial := sfIf(allowPrivate, defaultCallbackDialer, restrictedCallbackDialContext(defaultCallbackResolver, defaultCallbackDialer))
 	if wrapDialErr != nil {
 		base := dial
@@ -207,14 +211,14 @@ func sfNewHTTPClient(timeout, respHeaderTimeout time.Duration, allowPrivate, use
 		}
 	}
 	var rt http.RoundTripper
-	if useProxy && !allowPrivate {
+	if allowPrivate {
+		rt = mkTr(dial, http.ProxyFromEnvironment)
+	} else {
 		rt = &proxyAwareRestrictedTransport{
 			direct:      mkTr(dial, nil),
 			proxied:     mkTr(defaultCallbackDialer, http.ProxyFromEnvironment),
 			wrapDialErr: wrapDialErr,
 		}
-	} else {
-		rt = mkTr(dial, sfIf(useProxy, http.ProxyFromEnvironment, nil))
 	}
 	return &http.Client{Timeout: timeout, Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }

@@ -24,7 +24,7 @@ const (
 
 var (
 	telegramConfigWatchInterval = 250 * time.Millisecond
-	sfDefaultTelegramBotClient  = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(12*time.Second, 0, false, true, false, nil) })
+	sfDefaultTelegramBotClient  = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(12*time.Second, 0, false, false, nil) })
 	sfTelegramMenuCmds          = []map[string]string{
 		{"command": "cmall", "description": "查看所有服务器统计"}, {"command": "server", "description": "查看服务器列表"},
 		{"command": "status", "description": "查看服务器状态 /status 服务器ID"}, {"command": "alarmson", "description": "开启告警 /alarmson 服务器ID"},
@@ -135,7 +135,7 @@ func startTelegramBot(ctx context.Context, store *Store) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		restricted, allowPriv := sfNewHTTPClient(15*time.Second, 0, false, true, false, nil), sfNewHTTPClient(15*time.Second, 0, true, true, false, nil)
+		restricted, allowPriv := sfNewHTTPClient(15*time.Second, 0, false, false, nil), sfNewHTTPClient(15*time.Second, 0, true, false, nil)
 		defer restricted.CloseIdleConnections()
 		defer allowPriv.CloseIdleConnections()
 		offset, lastTarget, menuPending := int64(0), "", false

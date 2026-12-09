@@ -32,7 +32,7 @@ const (
 )
 
 var (
-	sfAIHTTPClient             = sfNewHTTPClient(18*time.Second, 0, false, true, true, sfDecorateAIPrivateErr)
+	sfAIHTTPClient             = sfNewHTTPClient(18*time.Second, 0, false, true, sfDecorateAIPrivateErr)
 	sfAIAllowPrivateHTTPClient = noRedirectHTTPClient(18 * time.Second)
 )
 
