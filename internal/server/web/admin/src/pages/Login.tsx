@@ -118,10 +118,14 @@ export default function Login({
 }: LoginProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [usernameError, setUsernameError] = useState("");
+  const [passwordError, setPasswordError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [lockTimeLeft, setLockTimeLeft] = useState(retryAfterSec);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileError, setTurnstileError] = useState("");
+  const usernameInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileWidgetIDRef = useRef<string | number | null>(null);
 
@@ -249,13 +253,26 @@ export default function Login({
     if (!passwordLoginEnabled || submitting || (errorType === "locked" && lockTimeLeft > 0)) {
       return;
     }
+    const trimmedUsername = username.trim();
+    const nextUsernameError = trimmedUsername ? "" : "请输入账号。";
+    const nextPasswordError = password.length > 0 ? "" : "请输入密码。";
+    setUsernameError(nextUsernameError);
+    setPasswordError(nextPasswordError);
+    if (nextUsernameError) {
+      usernameInputRef.current?.focus();
+      return;
+    }
+    if (nextPasswordError) {
+      passwordInputRef.current?.focus();
+      return;
+    }
     if (turnstileSiteKey && !turnstileToken) {
       setTurnstileError("请先完成人机验证。");
       return;
     }
     setSubmitting(true);
     try {
-      await onLogin(username.trim(), password, turnstileToken);
+      await onLogin(trimmedUsername, password, turnstileToken);
     } finally {
       setSubmitting(false);
     }
@@ -387,6 +404,7 @@ export default function Login({
           {passwordLoginEnabled ? (
             <form onSubmit={handleSubmit} className="space-y-4">
               <Input
+                ref={usernameInputRef}
                 id="username"
                 label="账号"
                 autoComplete="username"
@@ -394,12 +412,18 @@ export default function Login({
                 size="lg"
                 className="h-11 w-full"
                 value={username}
-                onChange={(event) => setUsername(event.target.value)}
+                error={usernameError || undefined}
+                aria-invalid={Boolean(usernameError) || undefined}
+                onChange={(event) => {
+                  setUsername(event.target.value);
+                  setUsernameError("");
+                }}
                 disabled={errorType === "locked" && lockTimeLeft > 0}
                 spellCheck={false}
               />
 
               <Input
+                ref={passwordInputRef}
                 id="password"
                 label="密码"
                 type="password"
@@ -408,7 +432,12 @@ export default function Login({
                 size="lg"
                 className="data-text h-11 w-full"
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                error={passwordError || undefined}
+                aria-invalid={Boolean(passwordError) || undefined}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setPasswordError("");
+                }}
                 disabled={errorType === "locked" && lockTimeLeft > 0}
               />
 

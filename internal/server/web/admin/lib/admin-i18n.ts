@@ -101,6 +101,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["主机监控", "Host monitoring"],
   ["账号", "Username"],
   ["密码", "Password"],
+  ["请输入账号。", "Enter your username."],
+  ["请输入密码。", "Enter your password."],
   ["人机验证", "Human verification"],
   ["Turnstile 脚本加载失败", "Turnstile script failed to load"],
   ["Turnstile 加载失败", "Turnstile failed to load"],
