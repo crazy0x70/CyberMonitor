@@ -61,7 +61,7 @@ func readResponseBodyLimited(body io.Reader) ([]byte, error) {
 }
 func sfTruncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
-		return sfIf(maxBytes <= 0, "", s)
+		return scIf(maxBytes <= 0, "", s)
 	}
 	cut := 0
 	for i := range s {
@@ -80,32 +80,32 @@ func aiRequestErrorMessage(err error) string {
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		err = urlErr.Err
 	}
-	return sfTruncateUTF8Bytes(sfDefaultStr(err.Error(), "请求失败"), 180)
+	return sfTruncateUTF8Bytes(scDefaultedTrim(err.Error(), "请求失败"), 180)
 }
 func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string, headers map[string]string, body []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, sfIf[io.Reader](body != nil, bytes.NewReader(body), nil))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, scIf[io.Reader](body != nil, bytes.NewReader(body), nil))
 	if err != nil {
 		return err
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := sfIf(client != nil, client, sfAIHTTPClient).Do(req)
+	resp, err := scIf(client != nil, client, sfAIHTTPClient).Do(req)
 	if err != nil {
-		return sfIf(sfIsTimeoutErr(err), errors.New("AI 请求超时（超过 18s），请检查网络连通性、模型响应速度或代理配置"), fmt.Errorf("AI 请求失败: %s", aiRequestErrorMessage(err)))
+		return scIf(sfIsTimeoutErr(err), errors.New("AI 请求超时（超过 18s），请检查网络连通性、模型响应速度或代理配置"), fmt.Errorf("AI 请求失败: %s", aiRequestErrorMessage(err)))
 	}
 	defer resp.Body.Close()
 	const maxSuccess = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSuccess+1))
 	if err != nil {
-		return sfIf(sfIsTimeoutErr(err), errors.New("读取 AI 响应超时（超过 18s），请稍后重试"), fmt.Errorf("读取 AI 响应失败: %w", err))
+		return scIf(sfIsTimeoutErr(err), errors.New("读取 AI 响应超时（超过 18s），请稍后重试"), fmt.Errorf("读取 AI 响应失败: %w", err))
 	}
 	env, envMsg := struct{ Error *struct{ Message string } }{}, ""
 	if json.Unmarshal(raw, &env) == nil && env.Error != nil {
 		envMsg = strings.TrimSpace(sfTruncateUTF8Bytes(env.Error.Message, maxHTTPErrorBodyBytes))
 	}
 	if resp.StatusCode >= 300 {
-		return sfIf(resp.StatusCode < 400, fmt.Errorf("AI 响应重定向(%d)，已拒绝跟随重定向，请检查 Base URL（如使用 https:// 或完整路径）", resp.StatusCode), fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, sfDefaultStr(envMsg, strings.TrimSpace(sfTruncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes)))))
+		return scIf(resp.StatusCode < 400, fmt.Errorf("AI 响应重定向(%d)，已拒绝跟随重定向，请检查 Base URL（如使用 https:// 或完整路径）", resp.StatusCode), fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, scDefaultedTrim(envMsg, strings.TrimSpace(sfTruncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes)))))
 	}
 	if err := sfFirstErr(
 		sfRuleCheck{len(raw) > maxSuccess, fmt.Sprintf("AI 响应超过 %d 字节上限，已截断", maxSuccess)},
@@ -282,8 +282,8 @@ func mergeAISettings(existing, fallback AISettings) (AISettings, error) {
 	if fallback, err = normalizeAISettings(fallback); err != nil {
 		return AISettings{}, err
 	}
-	existing.CommandProvider, existing.Prompt = sfDefaultStr(existing.CommandProvider, fallback.CommandProvider), sfDefaultStr(existing.Prompt, fallback.Prompt)
-	existing.OpenAI.APIKey, existing.OpenAI.BaseURL, existing.OpenAI.Model = sfDefaultStr(existing.OpenAI.APIKey, fallback.OpenAI.APIKey), sfDefaultStr(existing.OpenAI.BaseURL, fallback.OpenAI.BaseURL), sfDefaultStr(existing.OpenAI.Model, fallback.OpenAI.Model)
+	existing.CommandProvider, existing.Prompt = scDefaultedTrim(existing.CommandProvider, fallback.CommandProvider), scDefaultedTrim(existing.Prompt, fallback.Prompt)
+	existing.OpenAI.APIKey, existing.OpenAI.BaseURL, existing.OpenAI.Model = scDefaultedTrim(existing.OpenAI.APIKey, fallback.OpenAI.APIKey), scDefaultedTrim(existing.OpenAI.BaseURL, fallback.OpenAI.BaseURL), scDefaultedTrim(existing.OpenAI.Model, fallback.OpenAI.Model)
 	if len(existing.OpenAICompatibles) == 0 {
 		existing.OpenAICompatibles = fallback.OpenAICompatibles
 	}
@@ -291,7 +291,7 @@ func mergeAISettings(existing, fallback AISettings) (AISettings, error) {
 }
 func normalizeAISettings(s AISettings) (AISettings, error) {
 	p, id := sfParseAISelector(s.CommandProvider)
-	s.CommandProvider, s.Prompt, s.OpenAI = sfDefaultStr(sfIf(p == aiProviderOpenAICompatible && id != "", p+":"+id, p), aiProviderOpenAI), strings.TrimSpace(s.Prompt), sfTrimAICfg(s.OpenAI)
+	s.CommandProvider, s.Prompt, s.OpenAI = scDefaultedTrim(scIf(p == aiProviderOpenAICompatible && id != "", p+":"+id, p), aiProviderOpenAI), strings.TrimSpace(s.Prompt), sfTrimAICfg(s.OpenAI)
 	seen, out := make(map[string]struct{}), make([]AIProviderProfile, 0, len(s.OpenAICompatibles))
 	for _, item := range s.OpenAICompatibles {
 		item.ID, item.Name, item.AIProviderConfig = strings.TrimSpace(item.ID), strings.TrimSpace(item.Name), sfTrimAICfg(item.AIProviderConfig)
@@ -336,12 +336,12 @@ func validateAIBaseURLPolicy(raw string, allowPrivate bool) error {
 		return errors.New("AI base url 不允许包含查询参数或锚点")
 	}
 	if err := validateHTTPBaseURL(trimmed); err != nil {
-		return errors.New(sfIf(errors.Is(err, errHTTPBaseURLScheme), "AI base url 需为 http 或 https", "AI base url 无效"))
+		return errors.New(scIf(errors.Is(err, errHTTPBaseURLScheme), "AI base url 需为 http 或 https", "AI base url 无效"))
 	}
 	if !allowPrivate {
 		if err := validateHTTPCallbackURLPolicy(trimmed, false); err != nil {
 			var target *privateTargetError
-			return sfIf(errors.As(err, &target), sfDecorateAIPrivateErr(err), errors.New("AI base url 无效"))
+			return scIf(errors.As(err, &target), sfDecorateAIPrivateErr(err), errors.New("AI base url 无效"))
 		}
 	}
 	return nil
@@ -374,7 +374,7 @@ func validateAISettings(s AISettings) error {
 func applyAIProviderDefaults(provider string, cfg AIProviderConfig) AIProviderConfig {
 	cfg = sfTrimAICfg(cfg)
 	if provider == aiProviderOpenAI {
-		cfg.BaseURL, cfg.Model = sfDefaultStr(cfg.BaseURL, "https://api.openai.com/v1"), sfDefaultStr(cfg.Model, "gpt-5.2")
+		cfg.BaseURL, cfg.Model = scDefaultedTrim(cfg.BaseURL, "https://api.openai.com/v1"), scDefaultedTrim(cfg.Model, "gpt-5.2")
 	}
 	cfg.BaseURL = normalizeAIBaseURL(cfg.BaseURL)
 	return cfg
@@ -418,7 +418,7 @@ func resolveAIProviderSelectionWithOptions(settings AISettings, selector string,
 			}
 			prof = settings.OpenAICompatibles[0]
 		}
-		sel = sfAIProviderSelection{p, sfDefaultStr(prof.Name, "OpenAI 兼容提供商"), prof.AIProviderConfig}
+		sel = sfAIProviderSelection{p, scDefaultedTrim(prof.Name, "OpenAI 兼容提供商"), prof.AIProviderConfig}
 	case aiProviderOpenAI:
 		sel = sfAIProviderSelection{p, "OpenAI", settings.OpenAI}
 	default:
@@ -490,7 +490,7 @@ func sfOpenAIDoJSON(ctx context.Context, provider string, cfg AIProviderConfig, 
 	if body != nil {
 		headers["Content-Type"] = "application/json"
 	}
-	return aiDoJSON(ctx, sfIf(cfg.AllowPrivateBaseURL, sfAIAllowPrivateHTTPClient, sfAIHTTPClient), method, baseURL+path, headers, body, out)
+	return aiDoJSON(ctx, scIf(cfg.AllowPrivateBaseURL, sfAIAllowPrivateHTTPClient, sfAIHTTPClient), method, baseURL+path, headers, body, out)
 }
 func testAIProvider(ctx context.Context, provider string, config AIProviderConfig) error {
 	if provider != aiProviderOpenAI && provider != aiProviderOpenAICompatible {
@@ -573,7 +573,7 @@ func buildAISnapshot(ctx context.Context, store *Store) sfAISnapshot {
 func sfSortByPriority[T any](items []T, score func(T) int, id func(T) string) {
 	sort.SliceStable(items, func(i, j int) bool {
 		si, sj := score(items[i]), score(items[j])
-		return sfIf(si != sj, si > sj, id(items[i]) < id(items[j]))
+		return scIf(si != sj, si > sj, id(items[i]) < id(items[j]))
 	})
 }
 func buildAISnapshotForQuestion(ctx context.Context, store *Store, question string) sfAISnapshot {
@@ -619,7 +619,7 @@ func buildAISnapshotForQuestion(ctx context.Context, store *Store, question stri
 			return sfAIServerSummary{}
 		}
 		completed.Add(1)
-		return sfBuildAIServerSummary(ctx, node, sfIf(len(nodes) > 80 && idx >= 80, (*history.OfflineStore)(nil), offlineStore), store, now, compact)
+		return sfBuildAIServerSummary(ctx, node, scIf(len(nodes) > 80 && idx >= 80, (*history.OfflineStore)(nil), offlineStore), store, now, compact)
 	}), func(s sfAIServerSummary) bool { return s.ServerID == "" })
 	snap := sfAISnapshot{GeneratedAt: now.Format("2006-01-02 15:04:05"), Servers: servers}
 	if compact {
@@ -632,7 +632,7 @@ func buildAISnapshotForQuestion(ctx context.Context, store *Store, question stri
 	return sfBoundAISnapshot(snap, overview, qLower, maxAISnapshotJSONBytes)
 }
 func sfAIPriorityScore(qLower, id, name, host, group string, groups []string, status string, failingProbe bool, cpu, mem, disk float64) int {
-	score := int(max(cpu, max(mem, disk))) + sfIf(status == "offline", 1000, 0) + sfIf(failingProbe, 500, 0) + sfIf(cpu >= 80 || mem >= 85 || disk >= 85, 200, 0)
+	score := int(max(cpu, max(mem, disk))) + scIf(status == "offline", 1000, 0) + scIf(failingProbe, 500, 0) + scIf(cpu >= 80 || mem >= 85 || disk >= 85, 200, 0)
 	if qLower != "" {
 		match := func(raw string) bool {
 			tok := strings.ToLower(strings.TrimSpace(raw))
@@ -707,7 +707,7 @@ func sfBuildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hi
 		AgentVersion: strings.TrimSpace(st.AgentVersion), CPUModel: strings.TrimSpace(st.CPU.Model), CPUCores: st.CPU.Cores,
 		CPUUsage: st.CPU.UsagePercent, Load1: st.CPU.Load1, MemUsage: st.Memory.UsedPercent, MemTotalBytes: st.Memory.Total,
 		DiskUsed: diskPct, DiskTotalBytes: diskTotalB, DiskUsedBytes: diskUsedB, DiskType: resolveDiskType(node, st),
-		NetSpeedMbps: sfIf(node.NetSpeedMbps > 0, float64(node.NetSpeedMbps), st.NetSpeedMbps),
+		NetSpeedMbps: scIf(node.NetSpeedMbps > 0, float64(node.NetSpeedMbps), st.NetSpeedMbps),
 		NetRecvBytes: st.Network.BytesRecv, NetSendBytes: st.Network.BytesSent, RxBytesPerSec: st.Network.RxBytesPerSec, TxBytesPerSec: st.Network.TxBytesPerSec,
 		ProcessCount: st.ProcessCount, TCPConns: st.TCPConns, UDPConns: st.UDPConns, UptimeSec: st.UptimeSec,
 		LastSeen: node.LastSeen, FirstSeen: node.FirstSeen, ExpireAt: node.ExpireAt, RenewIntervalSec: node.RenewIntervalSec,
@@ -734,7 +734,7 @@ func sfBuildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hi
 			out.GPUs = append(out.GPUs, sfAIGPUSummary{strings.TrimSpace(g.Name), strings.TrimSpace(g.Vendor), g.UtilizationPercent, g.MemoryUsed, g.MemoryTotal, g.TemperatureC, g.PowerW})
 		}
 		for _, d := range st.DiskDetails {
-			out.Disks = append(out.Disks, sfAIDiskSummary{strings.TrimSpace(d.Name), strings.TrimSpace(d.Model), strings.TrimSpace(d.Type), d.System, d.Total, d.UsedPercent, sfClonePtr(d.PowerOnHours)})
+			out.Disks = append(out.Disks, sfAIDiskSummary{strings.TrimSpace(d.Name), strings.TrimSpace(d.Model), strings.TrimSpace(d.Type), d.System, d.Total, d.UsedPercent, scClonePtr(d.PowerOnHours)})
 		}
 		for _, k := range resUnavail {
 			if k = strings.TrimSpace(k); k != "" {
@@ -749,7 +749,7 @@ func sfBuildAIServerSummary(ctx context.Context, node NodeView, offlineStore *hi
 }
 func resolveVirtualization(node NodeView, stats metrics.NodeStats) string {
 	v := sfFirstNonEmpty(node.Virtualization, stats.Virtualization)
-	return sfIf(metrics.IsPhysicalHostMarker(v), "", v)
+	return scIf(metrics.IsPhysicalHostMarker(v), "", v)
 }
 func resolveDiskType(node NodeView, stats metrics.NodeStats) string {
 	if v := sfFirstNonEmpty(node.DiskType, stats.DiskType); v != "" {
@@ -861,12 +861,12 @@ func sfFloatSeriesStats(values []*float64) (latest, avg, mx *float64) {
 			v := *raw
 			latest, sum, count = &v, sum+v, count+1
 			if mx == nil || v > *mx {
-				mx = sfPtr(v)
+				mx = scPtr(v)
 			}
 		}
 	}
 	if count > 0 {
-		avg = sfPtr(sum / float64(count))
+		avg = scPtr(sum / float64(count))
 	}
 	return latest, avg, mx
 }
@@ -888,14 +888,14 @@ func sfBuildAINetTrends(currentByKey map[string]metrics.NetworkTestResult, nodeH
 		kind, host, port, name := id.Type, id.Host, id.Port, id.Name
 		var cur *metrics.NetworkTestResult
 		if test, ok := currentByKey[key]; ok {
-			cur, kind, host, name, port = &test, sfDefaultStr(strings.ToLower(strings.TrimSpace(test.Type)), kind), sfDefaultStr(test.Host, host), sfDefaultStr(test.Name, name), sfIf(test.Port > 0, test.Port, port)
+			cur, kind, host, name, port = &test, scDefaultedTrim(strings.ToLower(strings.TrimSpace(test.Type)), kind), scDefaultedTrim(test.Host, host), scDefaultedTrim(test.Name, name), scIf(test.Port > 0, test.Port, port)
 		}
 		winStart, winEnd := entry.Times[0], entry.Times[len(entry.Times)-1]
-		latestAt := sfIf(entry.LastAt > 0, entry.LastAt, winEnd)
+		latestAt := scIf(entry.LastAt > 0, entry.LastAt, winEnd)
 		latestLat, avgLat, maxLat := sfFloatSeriesStats(entry.Latency)
 		latestLoss, avgLoss, _ := sfFloatSeriesStats(entry.Loss)
-		if cur != nil && sfIf(cur.CheckedAt > 0, cur.CheckedAt, latestAt) >= latestAt {
-			latestAt, latestLat, latestLoss = sfIf(cur.CheckedAt > 0, cur.CheckedAt, latestAt), history.CloneFloatPtr(cur.LatencyMs), history.NormalizeFloat(cur.PacketLoss)
+		if cur != nil && scIf(cur.CheckedAt > 0, cur.CheckedAt, latestAt) >= latestAt {
+			latestAt, latestLat, latestLoss = scIf(cur.CheckedAt > 0, cur.CheckedAt, latestAt), history.CloneFloatPtr(cur.LatencyMs), history.NormalizeFloat(cur.PacketLoss)
 		}
 		hint := "healthy"
 		switch {
@@ -917,5 +917,5 @@ func sfBuildAINetTrends(currentByKey map[string]metrics.NetworkTestResult, nodeH
 	return trends
 }
 func resolveNodeDisplayName(node NodeView) string {
-	return sfDefaultStr(sfFirstNonEmpty(node.Alias, node.Stats.NodeName, node.Stats.Hostname, node.Stats.NodeID), "未命名节点")
+	return scDefaultedTrim(sfFirstNonEmpty(node.Alias, node.Stats.NodeName, node.Stats.Hostname, node.Stats.NodeID), "未命名节点")
 }

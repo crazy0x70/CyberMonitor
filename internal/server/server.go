@@ -144,11 +144,8 @@ var (
 	scHashedAdminAsset     = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
 	scPublicIndexHTML      = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/public/index.html")) })
 	scAdminIndexHTML       = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/dist/admin/index.html")) })
-	sharedWebhookClient    = sync.OnceValue(func() *http.Client {
-		return scNewWebhookClient(restrictedCallbackDialContext(defaultCallbackResolver, defaultCallbackDialer))
-	})
-	sharedWebhookClientAllowPrivate = sync.OnceValue(func() *http.Client { return scNewWebhookClient(defaultCallbackDialer) })
-	scAgentReleaseCache             = struct {
+	scJSONContentType      = []string{"application/json; charset=utf-8"}
+	scAgentReleaseCache    = struct {
 		sync.Mutex
 		entries map[string]scAgentReleaseCacheEntry
 	}{entries: map[string]scAgentReleaseCacheEntry{}}
@@ -4363,9 +4360,6 @@ func (e *privateTargetError) target() string {
 	}
 	return e.Host
 }
-func scNewWebhookClient(dial callbackDialContext) *http.Client {
-	return &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{DialContext: dial, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 6 * time.Second, ExpectContinueTimeout: time.Second, IdleConnTimeout: 60 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-}
 func noRedirectHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -4952,7 +4946,7 @@ func (s *Store) scSnapshotBufSeq(now time.Time, admin bool) (*scSharedBuf, strin
 	return scIf(admin, r.adminBuf, r.publicBuf), scIf(admin, r.tokenSalt, ""), r.snapSeq
 }
 func scWriteRawJSON(w http.ResponseWriter, status int, payload []byte) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header()["Content-Type"] = scJSONContentType
 	w.WriteHeader(status)
 	_, _ = w.Write(payload)
 }
@@ -5809,11 +5803,11 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		return scOK, nil
 	}))
 	adminMux.HandleFunc("/api/v1/login/config", scAPI(http.MethodGet, func(_ http.ResponseWriter, _ *http.Request) (any, error) {
-		view, st := store.SettingsView(), store.Credentials()
+		st := store.Credentials()
 		enabled := turnstileConfigured(st.TurnstileSiteKey, st.TurnstileSecretKey)
 		payload := map[string]any{"turnstile_enabled": enabled}
 		maps.Copy(payload, buildAdminLoginConfig(store))
-		scWhen(enabled, func() { payload["turnstile_site_key"] = scTrim(view.TurnstileSiteKey) })
+		scWhen(enabled, func() { payload["turnstile_site_key"] = scTrim(st.TurnstileSiteKey) })
 		return payload, nil
 	}))
 	adminMux.HandleFunc("/api/v1/admin/session", scAPI(http.MethodGet, func(_ http.ResponseWriter, r *http.Request) (any, error) {

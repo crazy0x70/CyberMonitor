@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -562,7 +564,7 @@ func TestCoreWebSocketHubCloseAllQuotaAndNoRedirectWebhook(t *testing.T) {
 		t.Fatalf("expected AddWithOnClose to return error after CloseAll")
 	}
 
-	// 2. sharedWebhookClientAllowPrivate returns http.ErrUseLastResponse (does NOT follow redirects).
+	// 2. Live notify HTTP clients return http.ErrUseLastResponse (do NOT follow redirects), and restricted client rejects loopback.
 	var targetHits atomic.Int32
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHits.Add(1)
@@ -574,13 +576,19 @@ func TestCoreWebSocketHubCloseAllQuotaAndNoRedirectWebhook(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 
-	resp, err := sharedWebhookClientAllowPrivate().Get(redirSrv.URL)
+	resp, err := sfNotifyClientAllowPrivate().Get(redirSrv.URL)
 	if err != nil {
 		t.Fatalf("expected 307 response without transport error, got %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusTemporaryRedirect || targetHits.Load() != 0 {
 		t.Fatalf("expected 307 without following redirect, got status=%d targetHits=%d", resp.StatusCode, targetHits.Load())
+	}
+	if err := sfNotifyClient().CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("expected sfNotifyClient CheckRedirect=ErrUseLastResponse, got %v", err)
+	}
+	if _, err := sfNotifyClient().Get(redirSrv.URL); err == nil {
+		t.Fatalf("expected sfNotifyClient to reject loopback target")
 	}
 }
 
@@ -768,4 +776,134 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestCoreLoginConfigTurnstileAndOAuth(t *testing.T) {
+	store := newTestStore(t)
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub failed: %v", err)
+	}
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	_, adminMux, err := newRouteMuxes(routeDeps{
+		cfg:       Config{JWTSecret: "test-jwt-secret"},
+		store:     store,
+		hub:       hub,
+		agentAPI:  newAgentAPI(store, hub),
+		splitMode: true,
+		webRoot:   webRoot,
+	})
+	if err != nil {
+		t.Fatalf("newRouteMuxes failed: %v", err)
+	}
+
+	getConfig := func() map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		adminMux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/login/config", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal login config failed: %v", err)
+		}
+		return out
+	}
+
+	// 1. Default: turnstile disabled, site key omitted, password login enabled.
+	cfg1 := getConfig()
+	if cfg1["turnstile_enabled"] != false {
+		t.Fatalf("expected turnstile_enabled=false, got %#v", cfg1)
+	}
+	if _, hasKey := cfg1["turnstile_site_key"]; hasKey {
+		t.Fatalf("expected turnstile_site_key omitted when disabled, got %#v", cfg1)
+	}
+	if cfg1["password_login_enabled"] != true {
+		t.Fatalf("expected password_login_enabled=true, got %#v", cfg1)
+	}
+
+	// 2. Configured Turnstile with surrounding whitespace + GitHub OAuth ready.
+	store.mu.Lock()
+	store.settings.TurnstileSiteKey = "  0x4AAA_SITE_KEY  "
+	store.settings.TurnstileSecretKey = "  0x4BBB_SECRET  "
+	store.settings.AdminAuth = AdminAuthSettings{
+		PasswordLoginEnabled: true,
+		GitHub: OAuth2ProviderSettings{
+			Enabled:       true,
+			DisplayName:   "Corp GitHub",
+			ClientID:      "cid",
+			ClientSecret:  "csec",
+			AllowedLogins: []string{"alice"},
+		},
+	}
+	store.mu.Unlock()
+
+	cfg2 := getConfig()
+	if cfg2["turnstile_enabled"] != true || cfg2["turnstile_site_key"] != "0x4AAA_SITE_KEY" {
+		t.Fatalf("expected trimmed turnstile_site_key and enabled=true, got %#v", cfg2)
+	}
+	provs, _ := cfg2["oauth_providers"].([]any)
+	if len(provs) != 1 {
+		t.Fatalf("expected 1 oauth provider, got %#v", cfg2["oauth_providers"])
+	}
+}
+
+func BenchmarkAdminLoginConfig(b *testing.B) {
+	store := sfBenchStore(b)
+	store.settings.TurnstileSiteKey = " 0x4AAA_BENCH_SITE "
+	store.settings.TurnstileSecretKey = " 0x4BBB_BENCH_SECRET "
+	for i := range 10 {
+		store.settings.NotifyChannels = append(store.settings.NotifyChannels, NotifyChannel{
+			ID:      fmt.Sprintf("ch-%d", i),
+			Name:    fmt.Sprintf("Channel %d", i),
+			Type:    notifyChannelTypeFeishu,
+			Enabled: true,
+			Secrets: map[string]string{"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/abc"},
+		})
+		store.settings.AlertRules = append(store.settings.AlertRules, AlertRule{
+			ID:         fmt.Sprintf("rule-%d", i),
+			Name:       fmt.Sprintf("Rule %d", i),
+			Metric:     "cpu",
+			Op:         alertOpGT,
+			Threshold:  80,
+			Enabled:    true,
+			ChannelIDs: []string{fmt.Sprintf("ch-%d", i)},
+		})
+	}
+	for i := range 25 {
+		store.settings.TestCatalog = append(store.settings.TestCatalog, TestCatalogItem{
+			ID:   fmt.Sprintf("probe-%d", i),
+			Name: fmt.Sprintf("Target-%d", i),
+			Type: "icmp",
+			Host: fmt.Sprintf("198.51.100.%d", i+1),
+		})
+	}
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		b.Fatalf("fs.Sub failed: %v", err)
+	}
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	_, adminMux, err := newRouteMuxes(routeDeps{
+		cfg:       Config{JWTSecret: "bench-jwt-secret"},
+		store:     store,
+		hub:       hub,
+		agentAPI:  newAgentAPI(store, hub),
+		splitMode: true,
+		webRoot:   webRoot,
+	})
+	if err != nil {
+		b.Fatalf("newRouteMuxes failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/login/config", nil)
+	w := &sfDiscardResponseWriter{hdr: make(http.Header, 4)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.status, w.bytes = 0, 0
+		adminMux.ServeHTTP(w, req)
+		if w.status != http.StatusOK || w.bytes == 0 {
+			b.Fatalf("unexpected response: status=%d bytes=%d", w.status, w.bytes)
+		}
+	}
 }

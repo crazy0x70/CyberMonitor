@@ -55,15 +55,7 @@ type sfProbeCatalogKey struct {
 
 func sfCanonicalProbeKey(testType, host string, port int) sfProbeCatalogKey {
 	kind := strings.ToLower(strings.TrimSpace(testType))
-	return sfProbeCatalogKey{kind, strings.ToLower(strings.TrimSpace(host)), sfIf(kind == "icmp", 0, port)}
-}
-
-var sfJSONContentType = []string{"application/json; charset=utf-8"}
-
-func sfWriteRawJSON(w http.ResponseWriter, payload []byte) {
-	w.Header()["Content-Type"] = sfJSONContentType
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
+	return sfProbeCatalogKey{kind, strings.ToLower(strings.TrimSpace(host)), scIf(kind == "icmp", 0, port)}
 }
 func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.NetworkOverviewStats) []ProbeTargetOverview {
 	targets, _ := sfAggregateProbeOverview(nodeStats, nil, false)
@@ -88,7 +80,7 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 	var mu sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			sfWriteErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			scWriteErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		rawRange := ""
@@ -102,10 +94,10 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 		now := time.Now()
 		rangeKey, from, to, err := parsePublicHistoryRange(rawRange, now)
 		if err != nil {
-			sfWriteErr(w, http.StatusBadRequest, "invalid range")
+			scWriteErr(w, http.StatusBadRequest, "invalid range")
 			return
 		}
-		slot, gen := sfIf(rangeKey == "1h", 0, sfIf(rangeKey == "24h", 1, 2)), store.ProbesOverviewGen()
+		slot, gen := scIf(rangeKey == "1h", 0, scIf(rangeKey == "24h", 1, 2)), store.ProbesOverviewGen()
 		hit := func() []byte {
 			if c := slots[slot].Load(); c != nil && c.gen == gen && now.Before(c.expiresAt) {
 				return c.payload
@@ -113,13 +105,13 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 			return nil
 		}
 		if p := hit(); p != nil {
-			sfWriteRawJSON(w, p)
+			scWriteRawJSON(w, http.StatusOK, p)
 			return
 		}
 		mu.Lock()
 		if p := hit(); p != nil {
 			mu.Unlock()
-			sfWriteRawJSON(w, p)
+			scWriteRawJSON(w, http.StatusOK, p)
 			return
 		}
 		flight := inFlight[slot]
@@ -159,7 +151,7 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 		select {
 		case <-flight.done:
 			if !flight.failed {
-				sfWriteRawJSON(w, flight.payload)
+				scWriteRawJSON(w, http.StatusOK, flight.payload)
 				return
 			}
 		case <-r.Context().Done():
@@ -172,7 +164,7 @@ func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc
 			}
 			mu.Unlock()
 		}
-		sfWriteErr(w, http.StatusInternalServerError, "query probes overview failed")
+		scWriteErr(w, http.StatusInternalServerError, "query probes overview failed")
 	}
 }
 func sfComputeProbesOverview(queryCtx context.Context, store *Store, sem chan struct{}, rangeKey string, from, to time.Time) (ProbesOverviewResponse, int, bool) {
@@ -287,7 +279,7 @@ func (a *sfProbeStatsAcc) add(st *history.NetworkOverviewStats) bool {
 			latSum += v
 		}
 	}
-	if total, ok := sfIf(st.AvailSamples > 0, st.AvailSamples, max(st.LossCount, latCount)), sfIf(st.AvailSamples > 0, st.AvailOK, latCount); total == 0 {
+	if total, ok := scIf(st.AvailSamples > 0, st.AvailSamples, max(st.LossCount, latCount)), scIf(st.AvailSamples > 0, st.AvailOK, latCount); total == 0 {
 		return false
 	} else {
 		a.samples, a.okSamples, a.latencySum, a.latencyCount, a.lossSum, a.lossCount = a.samples+total, a.okSamples+ok, a.latencySum+latSum, a.latencyCount+latCount, a.lossSum+st.LossSum, a.lossCount+st.LossCount
@@ -301,15 +293,15 @@ func (a *sfProbeStatsAcc) metrics() sfProbeMetrics {
 		m.AvailabilityPct = float64(a.okSamples) / float64(a.samples) * 100
 	}
 	if a.latencyCount > 0 {
-		m.AvgLatencyMs = sfPtr(a.latencySum / float64(a.latencyCount))
+		m.AvgLatencyMs = scPtr(a.latencySum / float64(a.latencyCount))
 	}
 	if len(a.latencies.samples) > 0 {
 		sorted := slices.Clone(a.latencies.samples)
 		slices.Sort(sorted)
-		m.P95LatencyMs = sfPtr(sorted[max(1, min(len(sorted), int(math.Ceil(0.95*float64(len(sorted))-1e-9))))-1])
+		m.P95LatencyMs = scPtr(sorted[max(1, min(len(sorted), int(math.Ceil(0.95*float64(len(sorted))-1e-9))))-1])
 	}
 	if a.lossCount > 0 {
-		m.AvgLossPct = sfPtr(a.lossSum / float64(a.lossCount))
+		m.AvgLossPct = scPtr(a.lossSum / float64(a.lossCount))
 	}
 	return m
 }
@@ -330,7 +322,7 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 		}
 	}
 	targets, nodeIDs := make(map[groupKey]*targetAcc), slices.Sorted(maps.Keys(nodeStats))
-	nodes := make([]ProbeNodeOverview, 0, sfIf(withNodes, len(nodeIDs), 0))
+	nodes := make([]ProbeNodeOverview, 0, scIf(withNodes, len(nodeIDs), 0))
 	for _, nodeID := range nodeIDs {
 		series, seenTargets := nodeStats[nodeID], make(map[groupKey]struct{})
 		var nodeAcc sfProbeStatsAcc
@@ -348,7 +340,7 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 			if entry.AvailSamples == 0 && entry.LossCount == 0 && entry.LatencyCount == 0 && len(entry.Latencies) == 0 {
 				continue
 			}
-			gk := groupKey{c.Type, c.Host, sfIf(c.Host == "", strings.ToLower(strings.TrimSpace(parsed.Name)), ""), c.Port}
+			gk := groupKey{c.Type, c.Host, scIf(c.Host == "", strings.ToLower(strings.TrimSpace(parsed.Name)), ""), c.Port}
 			acc := targets[gk]
 			if acc == nil {
 				acc = &targetAcc{name: parsed.Name, nodes: make(map[string]struct{})}
@@ -375,7 +367,7 @@ func sfAggregateProbeOverview(nodeStats map[string]map[string]*history.NetworkOv
 	out := make([]ProbeTargetOverview, len(keys))
 	for i, k := range keys {
 		acc := targets[k]
-		out[i] = ProbeTargetOverview{sfDefaultStr(catalogNames[sfCanonicalProbeKey(k.Type, k.Host, k.Port)], acc.name), k.Type, k.Host, k.Port, len(acc.nodes), acc.metrics()}
+		out[i] = ProbeTargetOverview{scDefaultedTrim(catalogNames[sfCanonicalProbeKey(k.Type, k.Host, k.Port)], acc.name), k.Type, k.Host, k.Port, len(acc.nodes), acc.metrics()}
 	}
 	return out, nodes
 }

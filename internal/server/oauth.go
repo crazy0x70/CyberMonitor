@@ -73,7 +73,7 @@ func sfContainsTrimmed(values []string, target string) bool {
 	return target != "" && slices.ContainsFunc(values, func(v string) bool { return strings.TrimSpace(v) == target })
 }
 func adminOAuthRedirectURI(r *http.Request, trusted bool) string {
-	return fmt.Sprintf("%s://%s%s/api/v1/login/oauth/callback", sfIf(requestIsSecure(r, trusted), "https", "http"), sfDefaultStr(requestExternalHost(r, trusted), "127.0.0.1"), forwardedPrefix(r, trusted))
+	return fmt.Sprintf("%s://%s%s/api/v1/login/oauth/callback", scIf(requestIsSecure(r, trusted), "https", "http"), scDefaultedTrim(requestExternalHost(r, trusted), "127.0.0.1"), forwardedPrefix(r, trusted))
 }
 func mergeAdminAuthSettings(existing, fallback AdminAuthSettings) AdminAuthSettings {
 	existing, fallback = normalizeAdminAuthSettings(existing), normalizeAdminAuthSettings(fallback)
@@ -89,9 +89,9 @@ func cloneAdminAuthSettings(s AdminAuthSettings) AdminAuthSettings {
 }
 func sfNormalizeAdminAuthFields(s AdminAuthSettings) AdminAuthSettings {
 	s = cloneAdminAuthSettings(s)
-	s.GitHub.DisplayName, s.GitHub.ClientID, s.GitHub.ClientSecret = sfDefaultStr(s.GitHub.DisplayName, "GitHub"), strings.TrimSpace(s.GitHub.ClientID), strings.TrimSpace(s.GitHub.ClientSecret)
+	s.GitHub.DisplayName, s.GitHub.ClientID, s.GitHub.ClientSecret = scDefaultedTrim(s.GitHub.DisplayName, "GitHub"), strings.TrimSpace(s.GitHub.ClientID), strings.TrimSpace(s.GitHub.ClientSecret)
 	s.GitHub.Scopes, s.GitHub.AllowedLogins, s.GitHub.AllowedEmails, s.GitHub.AllowedEmailDomains = sfNormalizeList(s.GitHub.Scopes, []string{"read:user", "user:email"}, false), sfNormalizeList(s.GitHub.AllowedLogins, nil, true), sfNormalizeList(s.GitHub.AllowedEmails, nil, true), sfNormalizeDomains(s.GitHub.AllowedEmailDomains)
-	s.OIDC.DisplayName, s.OIDC.IssuerURL, s.OIDC.ClientID, s.OIDC.ClientSecret = sfDefaultStr(s.OIDC.DisplayName, "OpenID Connect"), strings.TrimRight(strings.TrimSpace(s.OIDC.IssuerURL), "/"), strings.TrimSpace(s.OIDC.ClientID), strings.TrimSpace(s.OIDC.ClientSecret)
+	s.OIDC.DisplayName, s.OIDC.IssuerURL, s.OIDC.ClientID, s.OIDC.ClientSecret = scDefaultedTrim(s.OIDC.DisplayName, "OpenID Connect"), strings.TrimRight(strings.TrimSpace(s.OIDC.IssuerURL), "/"), strings.TrimSpace(s.OIDC.ClientID), strings.TrimSpace(s.OIDC.ClientSecret)
 	s.OIDC.Scopes, s.OIDC.AllowedSubjects, s.OIDC.AllowedEmails, s.OIDC.AllowedEmailDomains = sfNormalizeList(s.OIDC.Scopes, []string{"openid", "email", "profile"}, false), sfNormalizeList(s.OIDC.AllowedSubjects, nil, false), sfNormalizeList(s.OIDC.AllowedEmails, nil, true), sfNormalizeDomains(s.OIDC.AllowedEmailDomains)
 	return s
 }
@@ -134,7 +134,7 @@ func sfNormalizeList(values, fallback []string, lower bool) []string {
 	}
 	seen, out := make(map[string]struct{}, len(values)), make([]string, 0, len(values))
 	for _, v := range values {
-		item := sfIf(lower, strings.ToLower(strings.TrimSpace(v)), strings.TrimSpace(v))
+		item := scIf(lower, strings.ToLower(strings.TrimSpace(v)), strings.TrimSpace(v))
 		if _, ok := seen[item]; item != "" && !ok {
 			seen[item] = struct{}{}
 			out = append(out, item)
@@ -179,12 +179,12 @@ func buildAdminLoginConfig(store *Store) map[string]any {
 }
 func sfOAuthGate(w http.ResponseWriter, r *http.Request, store *Store, ratePrefix string, trusted bool) (string, bool) {
 	if r.Method != http.MethodGet {
-		sfWriteErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		scWriteErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return "", false
 	}
 	ip := clientIPFromRequest(r, trusted)
 	if !store.allowAgentRate(ratePrefix+ip, time.Minute, adminOAuthStartRateLimit, time.Now(), true) {
-		sfWriteErr(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		scWriteErr(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
 		return "", false
 	}
 	return ip, true
@@ -200,7 +200,7 @@ func handleAdminOAuthStart(store *Store, jwtSecret string, trusted bool) http.Ha
 		oauthCfg, _, nonce, err := sfOAuthConfigForProvider(r.Context(), providerID, normalizeAdminAuthSettings(creds.AdminAuth), adminOAuthRedirectURI(r, trusted))
 		if err != nil {
 			log.Printf("管理员 OAuth start 失败: provider=%s client=%s err=%v", providerID, clientIP, err)
-			sfWriteErr(w, http.StatusBadRequest, "OAuth 提供方暂不可用")
+			scWriteErr(w, http.StatusBadRequest, "OAuth 提供方暂不可用")
 			return
 		}
 		state, err := randomToken(32)
@@ -213,7 +213,7 @@ func handleAdminOAuthStart(store *Store, jwtSecret string, trusted bool) http.Ha
 			data, err = json.Marshal(sfAdminOAuthState{providerID, state, verifier, nonce, sfSanitizeAdminReturnTo(rawRet, store.AdminPath()), exp.Unix()})
 		}
 		if err != nil {
-			sfWriteErr(w, http.StatusInternalServerError, "state error")
+			scWriteErr(w, http.StatusInternalServerError, "state error")
 			return
 		}
 		body := base64.RawURLEncoding.EncodeToString(data)
@@ -378,18 +378,18 @@ func sfFetchGitHubIdentity(ctx context.Context, token *oauth2.Token) (adminOAuth
 		if email == "" {
 			continue
 		}
-		anyEmail = sfDefaultStr(anyEmail, email)
+		anyEmail = scDefaultedTrim(anyEmail, email)
 		if item.Verified {
 			if !slices.Contains(id.VerifiedEmails, email) {
 				id.VerifiedEmails = append(id.VerifiedEmails, email)
 			}
-			verified = sfDefaultStr(verified, email)
+			verified = scDefaultedTrim(verified, email)
 		}
 		if item.Primary {
 			primary, primaryVerified = email, item.Verified
 		}
 	}
-	if best := sfFirstNonEmpty(sfIf(primaryVerified, primary, ""), verified); best != "" {
+	if best := sfFirstNonEmpty(scIf(primaryVerified, primary, ""), verified); best != "" {
 		id.Email, id.EmailVerified = best, true
 	} else if best = sfFirstNonEmpty(primary, id.Email, anyEmail); best != "" {
 		id.Email, id.EmailVerified = best, false
@@ -443,17 +443,17 @@ func matchOAuthEmail(identity adminOAuthIdentity, allowedEmails, allowedDomains 
 		}
 		unverifiedMatch = unverifiedMatch || emailHit || domainHit
 	}
-	return errors.New(sfIf((requireVerified && !anyVerified) || unverifiedMatch, "email not verified", "email not allowed"))
+	return errors.New(scIf((requireVerified && !anyVerified) || unverifiedMatch, "email not verified", "email not allowed"))
 }
 func sfSanitizeAdminReturnTo(raw, adminPath string) string {
 	norm, err := normalizeAdminPath(adminPath)
-	adminPath = sfIf(err == nil, norm, "/admin")
+	adminPath = scIf(err == nil, norm, "/admin")
 	v := strings.TrimSpace(raw)
 	p, err := url.Parse(v)
 	if v == "" || strings.Contains(v, "\\") || strings.HasPrefix(v, "//") || err != nil || p.IsAbs() || p.Host != "" {
 		return adminPath
 	}
-	p.Path = sfIf(p.Path == "", adminPath, p.Path)
+	p.Path = scIf(p.Path == "", adminPath, p.Path)
 	if slices.ContainsFunc(strings.Split(p.Path, "/"), func(s string) bool { return s == "." || s == ".." }) || (p.Path != adminPath && !strings.HasPrefix(p.Path, adminPath+"/")) {
 		return adminPath
 	}
