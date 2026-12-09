@@ -16,7 +16,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { Badge, Banner, Button, Dialog, Input, LayerCard } from "@cloudflare/kumo";
+import { Badge, Button, Dialog, Input, LayerCard } from "@cloudflare/kumo";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -25,7 +25,6 @@ import {
   PlusIcon,
   TrashIcon,
   TreeStructureIcon,
-  WarningCircleIcon,
 } from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
@@ -65,7 +64,6 @@ type DraftTreeAnalysis = {
     groupErrors: Record<string, string>;
     tagErrors: Record<string, string>;
   };
-  generalValidationMessage: string;
 };
 
 type EditableTagNode = {
@@ -199,13 +197,6 @@ function analyzeDraftTree(tree: EditableGroupNode[]): DraftTreeAnalysis {
   const tagErrors: Record<string, string> = {};
   const seenGroups = new Set<string>();
 
-  if (tree.length === 0) {
-    validationIssues.push({
-      key: "group-empty",
-      message: "至少需要保留一个分组。",
-    });
-  }
-
   tree.forEach((group, groupIndex) => {
     const groupName = String(group.name || "").trim();
     const groupLabel = groupName || `第 ${groupIndex + 1} 个分组`;
@@ -302,8 +293,6 @@ function analyzeDraftTree(tree: EditableGroupNode[]): DraftTreeAnalysis {
   return {
     validationIssues,
     validationLookup: { groupErrors, tagErrors },
-    generalValidationMessage:
-      validationIssues.find((issue) => !issue.target)?.message || "",
   };
 }
 
@@ -540,7 +529,6 @@ export default function GroupManagement({
   const {
     validationIssues,
     validationLookup,
-    generalValidationMessage,
   } = draftTreeAnalysis;
 
   const usageStats = useMemo(() => {
@@ -995,16 +983,6 @@ export default function GroupManagement({
 
       {/* A-03 / F1 第 1 条：删除顶部「分组 / 标签 / 节点归属」统计卡。 */}
       <AdminPanel title="分组列表">
-        {generalValidationMessage ? (
-          <div className="pb-4">
-            <Banner
-              variant="error"
-              size="sm"
-              icon={<WarningCircleIcon weight="fill" />}
-              description={<span aria-live="polite">{generalValidationMessage}</span>}
-            />
-          </div>
-        ) : null}
         <DndContext
           sensors={sensors}
           collisionDetection={treeCollisionDetection}

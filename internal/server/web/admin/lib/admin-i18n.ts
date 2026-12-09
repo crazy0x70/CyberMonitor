@@ -417,7 +417,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["请输入有效的 https 地址。", "Enter a valid https URL."],
   ["请输入有效的 http 或 https 地址。", "Enter a valid http or https URL."],
   ["端口需为 1 - 65535。", "Port must be between 1 and 65535."],
-  ["至少需要保留一个分组。", "Keep at least one group."],
   ["服务端分组配置已更新，当前未保存修改已保留。", "Server-side group configuration changed. Your unsaved edits were kept."],
   ["分组", "Group"],
   ["标签", "Tag"],
