@@ -1570,14 +1570,16 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 	if a := cmp.Or(storedStats.NodeAlias, storedStats.NodeName, storedStats.Hostname); p.Alias == "" && a != "" {
 		p.Alias, persist = a, true
 	}
-	if nm := normalizeGroupName(scTrim(storedStats.NodeGroup)); storedStats.NodeGroup != "" && !p.GroupSeeded && nm != "" && (slices.ContainsFunc(s.settings.GroupTree, func(n GroupNode) bool { return n.Name == nm }) || slices.Contains(s.settings.Groups, nm)) {
-		p.Group = cmp.Or(p.Group, storedStats.NodeGroup)
-		if len(p.Groups) == 0 {
-			p.Groups = normalizeGroupSelections(selectionsFromGroupTags(storedStats.NodeGroup, nil))
-			g, t := primaryGroupTagsFromSelections(p.Groups)
-			p.Group, p.Tags = cmp.Or(g, p.Group), t
+	if !p.GroupSeeded {
+		if len(p.Groups) > 0 {
+			p.GroupSeeded, persist = true, true
+		} else if g, t, ok := parseSeededNodeGroup(storedStats.NodeGroup); ok {
+			s.ensureSeededGroupInSettingsLocked(g, t)
+			p.Groups = []string{canonicalGroupSelection(g, t)}
+			p.Group, p.Tags = g, scIf(t != "", []string{t}, nil)
+			p.GroupSeeded, persist = true, true
+			s.markAgentConfigRefreshLocked(stats.NodeID)
 		}
-		p.GroupSeeded, persist = true, true
 	}
 	persist = s.applyAutoRenewLocked(p, now) || persist
 	if accept {
@@ -3246,6 +3248,7 @@ func (s *Store) UpdateSettings(u SettingsUpdate) (SettingsView, error) {
 				if next, changed := fn(p.Groups); changed {
 					p.Groups = next
 					p.Group, p.Tags = primaryGroupTagsFromSelections(next)
+					p.GroupSeeded = true
 					scWhen(refresh, func() { s.markAgentConfigRefreshLocked(id) })
 				}
 			}
@@ -7170,6 +7173,33 @@ func buildGroupTree(groups []string) []GroupNode {
 		}
 	}
 	return normalizeGroupTree(root)
+}
+func parseSeededNodeGroup(raw string) (string, string, bool) {
+	g, t := parseGroupSelection(cleanAgentText(raw, 120))
+	if g == "" || strings.ContainsAny(g, ":/") {
+		return "", "", false
+	}
+	if t != "" {
+		t = normalizeGroupName(t)
+		if t == "" || strings.ContainsAny(t, ":/") {
+			return "", "", false
+		}
+	}
+	return g, t, true
+}
+func (s *Store) ensureSeededGroupInSettingsLocked(group, tag string) {
+	idx := slices.IndexFunc(s.settings.GroupTree, func(n GroupNode) bool { return normalizeGroupName(n.Name) == group })
+	changed := false
+	if idx < 0 {
+		node := GroupNode{Name: group}
+		scAppendIf(tag != "", &node.Children, GroupNode{Name: tag})
+		s.settings.GroupTree, changed = append(s.settings.GroupTree, node), true
+	} else if tag != "" && !slices.ContainsFunc(s.settings.GroupTree[idx].Children, func(c GroupNode) bool { return normalizeGroupName(c.Name) == tag }) {
+		s.settings.GroupTree[idx].Children, changed = append(s.settings.GroupTree[idx].Children, GroupNode{Name: tag}), true
+	}
+	if changed || !slices.Contains(s.settings.Groups, group) {
+		s.settings.Groups = flattenGroupTree(s.settings.GroupTree)
+	}
 }
 func normalizeTestCatalog(items []TestCatalogItem) ([]TestCatalogItem, error) {
 	if len(items) > maxTestCatalogItems {
