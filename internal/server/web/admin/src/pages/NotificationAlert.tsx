@@ -51,6 +51,7 @@ import {
 } from "@/lib/admin-hooks";
 import { testNotifyChannelDraft } from "@/lib/admin-api";
 import { getErrorMessage } from "@/lib/admin-format";
+import { toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
 import {
   adminDrawerSectionTitleClass,
@@ -521,7 +522,9 @@ export default function NotificationAlert({
   const [initialDraft] = useState(() => makeAlertSettingsDraft(settings));
   const [offlineMinutes, setOfflineMinutes] = useState(initialDraft.offlineMinutes);
   const [channels, setChannels] = useState<ChannelDraft[]>(initialDraft.channels);
-  const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
+  const [channelForm, setChannelForm] = useState<ChannelDraft | null>(null);
+  const [channelFormBaseline, setChannelFormBaseline] = useState("");
+  const [channelFormErrors, setChannelFormErrors] = useState<Record<string, string>>({});
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
   // 抽屉内「发送测试」的内联结果（按钮上方显示：成功「已送达 · N ms」/ 失败错误原文）。
   const [drawerTestResult, setDrawerTestResult] = useState<ChannelTestResult | null>(null);
@@ -558,18 +561,25 @@ export default function NotificationAlert({
     rules.map(ruleDirtySignature),
   ]);
 
-  const editingChannel = channels.find((channel) => channel.id === editingChannelId) || null;
+  const isNewChannelForm = Boolean(
+    channelForm && !channels.some((channel) => channel.id === channelForm.id),
+  );
+  const channelDrawerDirty =
+    channelForm !== null && channelDirtySignature(channelForm) !== channelFormBaseline;
 
   const [sourceSignature, absorbSourceSignature, discardDraft] = useDraftReconcile({
     draftSignature: currentDraftSignature,
     nextSourceSignature: alertSettingsSignature(makeAlertSettingsDraft(settings)),
-    isBusy: isBusy || ruleDrawerDirty,
+    isBusy: isBusy || ruleDrawerDirty || channelDrawerDirty,
     resetDraft: () => {
       const draft = makeAlertSettingsDraft(settings);
       setOfflineMinutes(draft.offlineMinutes);
       setChannels(draft.channels);
       setRules(draft.rules);
-      setEditingChannelId(null);
+      setChannelForm(null);
+      setChannelFormBaseline("");
+      setChannelFormErrors({});
+      setDrawerTestResult(null);
       setRuleForm(null);
       setRuleDrawerDirty(false);
     },
@@ -580,7 +590,7 @@ export default function NotificationAlert({
   });
   // A-03：isDirty 由「草稿签名 ≠ 已吸收的服务端签名」派生——改回原值后保存条自动消失。
   const isDirty = sourceSignature !== currentDraftSignature;
-  useDirtyNotification(onDirtyChange, isDirty || ruleDrawerDirty);
+  useDirtyNotification(onDirtyChange, isDirty || ruleDrawerDirty || channelDrawerDirty);
 
   // 与侧栏共用 ADMIN_PAGE_SECTIONS 这一份分区定义；非法 section 回落第一分区。
   const alertSections = adminPageSections("alerts");
@@ -706,9 +716,15 @@ export default function NotificationAlert({
     const separator = firstField.indexOf(":");
     const channelId = firstField.slice(0, separator);
     const fieldKey = firstField.slice(separator + 1);
-    if (editingChannelId !== channelId) {
-      setEditingChannelId(channelId);
-      setDrawerTestResult(null);
+    const targetChannel = channels.find((item) => item.id === channelId);
+    if (targetChannel) {
+      const prefix = `${channelId}:`;
+      const initialErrors = Object.fromEntries(
+        Object.entries(validation.errors)
+          .filter(([key, message]) => key.startsWith(prefix) && Boolean(message))
+          .map(([key, message]) => [key.slice(prefix.length), message]),
+      );
+      openChannelDrawer(targetChannel, initialErrors);
     }
     focusFieldElement(`notify-channel-${fieldKey}`);
     return false;
@@ -754,91 +770,126 @@ export default function NotificationAlert({
     });
   };
 
-  // ---- 渠道草稿编辑 ----
+  // ---- 渠道草稿编辑（抽屉内独立编辑，「完成」校验通过后再写回 channels） ----
 
-  const patchChannel = (channelId: string, patch: Partial<ChannelDraft>) => {
-    setChannels((current) =>
-      current.map((channel) => (channel.id === channelId ? { ...channel, ...patch } : channel)),
-    );
-    if (channelId === editingChannelId) {
-      setDrawerTestResult(null);
-    }
+  const patchChannelForm = (patch: Partial<ChannelDraft>) => {
+    setChannelForm((current) => (current ? { ...current, ...patch } : current));
+    setDrawerTestResult(null);
   };
 
-  const openChannelDrawer = (channelId: string) => {
-    setEditingChannelId(channelId);
+  const openChannelDrawer = (
+    channel: ChannelDraft,
+    initialErrors: Record<string, string> = {},
+  ) => {
+    setChannelForm(channel);
+    setChannelFormBaseline(channelDirtySignature(channel));
+    setChannelFormErrors(initialErrors);
     setDrawerTestResult(null);
   };
 
   // 列表行打开抽屉（P1）：必填项不全时直接把错误显示在对应字段下方，
   // 用户一打开就知道缺什么，而不是等到保存校验才看到。
   const openChannelDrawerFromRow = (channel: ChannelDraft) => {
-    const missing = channelMissingFields(channel);
-    if (missing.length > 0) {
-      setFieldErrors((current) => {
-        const next = { ...current };
-        for (const field of missing) {
-          const key = channelFieldErrorKey(channel.id, field.key);
-          if (!next[key]) {
-            next[key] = field.requiredError || `请输入${field.label}。`;
-          }
-        }
-        return next;
-      });
+    const prefix = `${channel.id}:`;
+    const initialErrors: Record<string, string> = {};
+    for (const [key, message] of Object.entries(fieldErrors)) {
+      if (key.startsWith(prefix) && message) {
+        initialErrors[key.slice(prefix.length)] = message;
+      }
     }
-    openChannelDrawer(channel.id);
+    for (const field of channelMissingFields(channel)) {
+      if (!initialErrors[field.key]) {
+        initialErrors[field.key] = field.requiredError || `请输入${field.label}。`;
+      }
+    }
+    openChannelDrawer(channel, initialErrors);
   };
 
   const closeChannelDrawer = () => {
-    setEditingChannelId(null);
+    setChannelForm(null);
+    setChannelFormBaseline("");
+    setChannelFormErrors({});
     setDrawerTestResult(null);
   };
 
+  const handleChannelDone = () => {
+    if (isBusy || !channelForm) {
+      return;
+    }
+    const errors = validateChannelDraft(channelForm);
+    const firstErrorKey = Object.keys(errors)[0];
+    if (firstErrorKey) {
+      setChannelFormErrors(errors);
+      focusFieldElement(`notify-channel-${firstErrorKey}`);
+      return;
+    }
+    const committed = channelForm;
+    setChannels((current) => {
+      const index = current.findIndex((item) => item.id === committed.id);
+      if (index < 0) {
+        return [...current, committed];
+      }
+      const next = [...current];
+      next[index] = committed;
+      return next;
+    });
+    clearChannelFieldErrors(committed.id);
+    closeChannelDrawer();
+  };
+
   const handleChannelFieldValueChange = (
-    channel: ChannelDraft,
     field: ChannelFieldSpec,
     value: string,
   ) => {
     if (isBusy) {
       return;
     }
-    if (field.secret) {
-      patchChannel(channel.id, {
-        secrets: { ...channel.secrets, [field.key]: value },
-      });
-    } else {
-      patchChannel(channel.id, {
-        config: { ...channel.config, [field.key]: value },
-      });
-    }
-    const errorKey = channelFieldErrorKey(channel.id, field.key);
-    setFieldErrors((current) =>
-      current[errorKey] ? { ...current, [errorKey]: "" } : current,
+    setChannelForm((current) => {
+      if (!current) {
+        return current;
+      }
+      return field.secret
+        ? { ...current, secrets: { ...current.secrets, [field.key]: value } }
+        : { ...current, config: { ...current.config, [field.key]: value } };
+    });
+    setDrawerTestResult(null);
+    setChannelFormErrors((current) =>
+      current[field.key] ? { ...current, [field.key]: "" } : current,
     );
   };
 
   // B-08 / D-04：可选密钥「清除」——标记进 secretsClear，输入框清空并禁用，
   // 保存时由服务端从已存值中删除；「撤销」取消标记恢复输入。
-  const handleChannelSecretClear = (channel: ChannelDraft, field: ChannelFieldSpec) => {
+  const handleChannelSecretClear = (field: ChannelFieldSpec) => {
     if (isBusy) {
       return;
     }
-    if (channel.secretsClear.includes(field.key)) {
-      return;
-    }
-    patchChannel(channel.id, {
-      secretsClear: [...channel.secretsClear, field.key],
-      secrets: { ...channel.secrets, [field.key]: "" },
+    setChannelForm((current) => {
+      if (!current || current.secretsClear.includes(field.key)) {
+        return current;
+      }
+      return {
+        ...current,
+        secretsClear: [...current.secretsClear, field.key],
+        secrets: { ...current.secrets, [field.key]: "" },
+      };
     });
+    setDrawerTestResult(null);
   };
 
-  const handleChannelSecretClearUndo = (channel: ChannelDraft, field: ChannelFieldSpec) => {
+  const handleChannelSecretClearUndo = (field: ChannelFieldSpec) => {
     if (isBusy) {
       return;
     }
-    patchChannel(channel.id, {
-      secretsClear: channel.secretsClear.filter((key) => key !== field.key),
-    });
+    setChannelForm((current) =>
+      current
+        ? {
+            ...current,
+            secretsClear: current.secretsClear.filter((key) => key !== field.key),
+          }
+        : current,
+    );
+    setDrawerTestResult(null);
   };
 
   const clearChannelFieldErrors = (channelId: string) => {
@@ -858,7 +909,9 @@ export default function NotificationAlert({
     if (isBusy) {
       return;
     }
-    patchChannel(channel.id, { enabled });
+    setChannels((current) =>
+      current.map((item) => (item.id === channel.id ? { ...item, enabled } : item)),
+    );
   };
 
   const addChannel = (type: NotifyChannelType) => {
@@ -877,8 +930,7 @@ export default function NotificationAlert({
       secretsClear: [],
       lastTest: null,
     };
-    setChannels((current) => [...current, draft]);
-    openChannelDrawer(draft.id);
+    openChannelDrawer(draft);
   };
 
   const removeChannelNow = (channelId: string) => {
@@ -1031,14 +1083,7 @@ export default function NotificationAlert({
     }
     const errors = validateChannelDraft(channel);
     if (Object.keys(errors).length > 0) {
-      setFieldErrors((current) => {
-        const next = { ...current };
-        for (const [fieldKey, message] of Object.entries(errors)) {
-          next[channelFieldErrorKey(channel.id, fieldKey)] = message;
-        }
-        return next;
-      });
-      openChannelDrawer(channel.id);
+      openChannelDrawer(channel, errors);
       focusFieldElement(`notify-channel-${Object.keys(errors)[0]}`);
       return;
     }
@@ -1058,25 +1103,19 @@ export default function NotificationAlert({
     });
   };
 
-  // 抽屉「发送测试」：用当前草稿；结果内联显示在按钮上方。
+  // 抽屉「发送测试」：用当前抽屉草稿；结果内联显示在按钮上方，不修改父级渠道配置。
   const handleDrawerTest = (channel: ChannelDraft) => {
     if (isBusy) {
       return;
     }
     const errors = validateChannelDraft(channel);
-    if (Object.keys(errors).length > 0) {
-      setFieldErrors((current) => {
-        const next = { ...current };
-        for (const [fieldKey, message] of Object.entries(errors)) {
-          next[channelFieldErrorKey(channel.id, fieldKey)] = message;
-        }
-        return next;
-      });
-      const firstFieldKey = Object.keys(errors)[0];
+    const firstFieldKey = Object.keys(errors)[0];
+    if (firstFieldKey) {
+      setChannelFormErrors(errors);
       focusFieldElement(`notify-channel-${firstFieldKey}`);
       return;
     }
-    clearChannelFieldErrors(channel.id);
+    setChannelFormErrors({});
     setDrawerTestResult(null);
     void runAction({
       action: async () => {
@@ -1094,8 +1133,15 @@ export default function NotificationAlert({
       fallbackError: "测试发送失败",
       setBusy: (on) => setTestingChannelId(on ? channel.id : null),
       onSuccess: (result) => {
-        setDrawerTestResult(result);
-        applyTestResult(channel.id, result);
+        const stamped: ChannelTestResult = {
+          ...result,
+          at: result.at || Math.floor(Date.now() / 1000),
+        };
+        setDrawerTestResult(stamped);
+        setChannelForm((current) =>
+          current && current.id === channel.id ? { ...current, lastTest: stamped } : current,
+        );
+        applyTestResult(channel.id, stamped);
       },
     });
   };
@@ -1544,30 +1590,37 @@ export default function NotificationAlert({
       ) : null}
 
       <AdminDrawer
-        open={editingChannel !== null}
+        open={channelForm !== null}
         onOpenChange={(open) => {
-          if (!open && !isBusy) {
+          if (!open) {
+            if (isBusy) {
+              return;
+            }
+            if (channelDrawerDirty) {
+              toast.warning("通知渠道有未保存修改，请点击「完成」或「取消」。");
+              return;
+            }
             closeChannelDrawer();
           }
         }}
         title={
-          editingChannel ? (
-            <span data-admin-i18n-skip={editingChannel.name.trim() ? true : undefined}>
-              {channelDisplayName(editingChannel)}
+          channelForm ? (
+            <span data-admin-i18n-skip={channelForm.name.trim() ? true : undefined}>
+              {channelDisplayName(channelForm)}
             </span>
           ) : null
         }
         description={
-          editingChannel ? (
+          channelForm ? (
             <span className="inline-flex items-center gap-1.5">
-              <span>{CHANNEL_TYPE_META[editingChannel.type].label}</span>
+              <span>{CHANNEL_TYPE_META[channelForm.type].label}</span>
               <span aria-hidden="true">·</span>
-              <span className="data-text" data-admin-i18n-skip="">{editingChannel.id}</span>
+              <span className="data-text" data-admin-i18n-skip="">{channelForm.id}</span>
             </span>
           ) : null
         }
         footer={
-          editingChannel ? (
+          channelForm ? (
             <div>
               {drawerTestResult ? (
                 <p
@@ -1585,31 +1638,41 @@ export default function NotificationAlert({
                 </p>
               ) : null}
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="secondary-destructive"
-                  icon={TrashIcon}
-                  disabled={isBusy}
-                  onClick={() => removeChannel(editingChannel.id)}
-                >
-                  删除
-                </Button>
-                <div className="ml-auto flex gap-2">
+                {!isNewChannelForm ? (
+                  <Button
+                    type="button"
+                    variant="secondary-destructive"
+                    icon={TrashIcon}
+                    disabled={isBusy}
+                    onClick={() => removeChannel(channelForm.id)}
+                  >
+                    删除
+                  </Button>
+                ) : null}
+                <div className="ml-auto flex flex-wrap justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={isBusy}
+                    onClick={closeChannelDrawer}
+                  >
+                    取消
+                  </Button>
                   <Button
                     type="button"
                     variant="secondary"
                     icon={PaperPlaneTiltIcon}
-                    loading={testingChannelId === editingChannel.id}
+                    loading={testingChannelId === channelForm.id}
                     disabled={isBusy}
-                    onClick={() => handleDrawerTest(editingChannel)}
+                    onClick={() => handleDrawerTest(channelForm)}
                   >
-                    {testingChannelId === editingChannel.id ? "测试中…" : "发送测试"}
+                    {testingChannelId === channelForm.id ? "测试中…" : "发送测试"}
                   </Button>
                   <Button
                     type="button"
                     variant="primary"
                     disabled={isBusy}
-                    onClick={closeChannelDrawer}
+                    onClick={handleChannelDone}
                   >
                     完成
                   </Button>
@@ -1619,9 +1682,9 @@ export default function NotificationAlert({
           ) : null
         }
       >
-        {editingChannel
+        {channelForm
           ? (() => {
-              const channel = editingChannel;
+              const channel = channelForm;
               const meta = CHANNEL_TYPE_META[channel.type];
               const spec = CHANNEL_TYPE_SPECS[channel.type];
               return (
@@ -1640,7 +1703,7 @@ export default function NotificationAlert({
                           placeholder={meta.label}
                           disabled={isBusy}
                           onChange={(event) =>
-                            patchChannel(channel.id, { name: event.target.value })
+                            patchChannelForm({ name: event.target.value })
                           }
                         />
                       </div>
@@ -1663,7 +1726,7 @@ export default function NotificationAlert({
                         checked={channel.enabled}
                         disabled={isBusy}
                         onCheckedChange={(checked) =>
-                          handleChannelEnabledChange(channel, Boolean(checked))
+                          patchChannelForm({ enabled: Boolean(checked) })
                         }
                       />
                     </AdminGroupedSwitchRow>
@@ -1683,7 +1746,7 @@ export default function NotificationAlert({
                         checked={channel.config.allow_private === "true"}
                         disabled={isBusy}
                         onCheckedChange={(on) =>
-                          patchChannel(channel.id, {
+                          patchChannelForm({
                             config: {
                               ...channel.config,
                               allow_private: on ? "true" : "",
@@ -1701,8 +1764,7 @@ export default function NotificationAlert({
                           (field.secret ? channel.secrets[field.key] : channel.config[field.key]) ||
                           ""
                         );
-                        const error =
-                          fieldErrors[channelFieldErrorKey(channel.id, field.key)] || "";
+                        const error = channelFormErrors[field.key] || "";
                         const fieldID = `notify-channel-${field.key}`;
                         const configured = field.secret ? Boolean(channel.secretsSet[field.key]) : false;
                         // B-08 / D-04：可选密钥（非必填的敏感字段）在已配置时可「清除」。
@@ -1729,11 +1791,7 @@ export default function NotificationAlert({
                                 checked={checked}
                                 disabled={isBusy}
                                 onCheckedChange={(on) =>
-                                  handleChannelFieldValueChange(
-                                    channel,
-                                    field,
-                                    on ? "true" : "",
-                                  )
+                                  handleChannelFieldValueChange(field, on ? "true" : "")
                                 }
                               />
                             </AdminGroupedSwitchRow>
@@ -1760,7 +1818,7 @@ export default function NotificationAlert({
                                   }
                                   onValueChange={(next) => {
                                     if (next !== null) {
-                                      handleChannelFieldValueChange(channel, field, next);
+                                      handleChannelFieldValueChange(field, next);
                                     }
                                   }}
                                 >
@@ -1798,14 +1856,16 @@ export default function NotificationAlert({
                                       aria-label={field.label}
                                       autoComplete="off"
                                       spellCheck={false}
-                                      variant={error ? "error" : "default"}
-                                      className="w-full data-text text-sm placeholder:font-sans max-sm:text-base"
+                                      className={cn(
+                                        "w-full data-text text-sm placeholder:font-sans max-sm:text-base",
+                                        Boolean(error) && "!ring-kumo-danger focus:ring-kumo-danger/50",
+                                      )}
                                       aria-invalid={Boolean(error)}
                                       aria-describedby={error ? `${fieldID}-error` : undefined}
                                       value={clearing ? "" : value}
                                       disabled={isBusy || clearing}
                                       onChange={(event) =>
-                                        handleChannelFieldValueChange(channel, field, event.target.value)
+                                        handleChannelFieldValueChange(field, event.target.value)
                                       }
                                       placeholder={
                                         clearing
@@ -1827,14 +1887,16 @@ export default function NotificationAlert({
                                     max={field.numericRange ? field.numericRange.max : undefined}
                                     autoComplete="off"
                                     spellCheck={false}
-                                    variant={error ? "error" : "default"}
-                                    className="w-full text-sm max-sm:text-base"
+                                    className={cn(
+                                      "w-full text-sm max-sm:text-base",
+                                      Boolean(error) && "!ring-kumo-danger focus:ring-kumo-danger/50",
+                                    )}
                                     aria-invalid={Boolean(error)}
                                     aria-describedby={error ? `${fieldID}-error` : undefined}
                                     value={value}
                                     disabled={isBusy}
                                     onChange={(event) =>
-                                      handleChannelFieldValueChange(channel, field, event.target.value)
+                                      handleChannelFieldValueChange(field, event.target.value)
                                     }
                                     placeholder={field.placeholder}
                                   />
@@ -1853,8 +1915,8 @@ export default function NotificationAlert({
                                     disabled={isBusy}
                                     onClick={() =>
                                       clearing
-                                        ? handleChannelSecretClearUndo(channel, field)
-                                        : handleChannelSecretClear(channel, field)
+                                        ? handleChannelSecretClearUndo(field)
+                                        : handleChannelSecretClear(field)
                                     }
                                   >
                                     {clearing ? "撤销" : "清除"}

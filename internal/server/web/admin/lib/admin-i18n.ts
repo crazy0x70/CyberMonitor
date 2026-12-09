@@ -1164,6 +1164,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["中设置后直接复制使用。", " first before copying."],
   ["探测目标有未保存修改，请点击「完成」或「取消」。", "Probe target has unsaved changes. Click Done or Cancel."],
   ["服务商配置有未保存修改，请点击「完成」或「取消」。", "Provider settings have unsaved changes. Click Done or Cancel."],
+  ["通知渠道有未保存修改，请点击「完成」或「取消」。", "Channel settings have unsaved changes. Click Done or Cancel."],
   ["服务商类型：", "Provider type:"],
   // Agent 按既有 Node ID 重装重连（节点管理快速接入与节点详情抽屉）
   ["接入目标", "Onboarding target"],
