@@ -714,6 +714,21 @@ func sfNewWecomNotifier(ch NotifyChannel) (Notifier, error) {
 	})
 }
 
+type sfUnencryptedPlainAuth struct{ username, password, host string }
+
+func (a sfUnencryptedPlainAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
+	return "PLAIN", []byte("\x00" + a.username + "\x00" + a.password), nil
+}
+func (a sfUnencryptedPlainAuth) Next(_ []byte, more bool) ([]byte, error) {
+	return nil, sfIf(more, errors.New("unexpected server challenge"), nil)
+}
+func sfEmailAuth(security, username, password, host string) smtp.Auth {
+	return sfIf[smtp.Auth](security == "none", sfUnencryptedPlainAuth{username, password, host}, smtp.PlainAuth("", username, password, host))
+}
+
 type emailNotifier struct {
 	host, security, username, password, from, fromName string
 	port                                               int
@@ -806,7 +821,7 @@ func (n *emailNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 		}
 	}
 	if n.username != "" {
-		if err := client.Auth(smtp.PlainAuth("", n.username, n.password, n.host)); err != nil {
+		if err := client.Auth(sfEmailAuth(n.security, n.username, n.password, n.host)); err != nil {
 			return fail("邮件认证失败", err)
 		}
 	}
