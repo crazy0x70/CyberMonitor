@@ -510,17 +510,40 @@ func listAIModels(ctx context.Context, provider string, config AIProviderConfig)
 	}
 	return sfNormalizeList(raw, nil, false), nil
 }
+func sfChatCompletionParams(model string) (tokenParam string, tokenLimit int, includeTemp bool) {
+	base := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	hasFamily := func(p string) bool {
+		return base == p || strings.HasPrefix(base, p+"-") || strings.HasPrefix(base, p+".")
+	}
+	if hasFamily("gpt-5") && strings.Contains(base, "-chat") {
+		return "max_completion_tokens", 512, true
+	}
+	if hasFamily("gpt-5") || hasFamily("o1") || hasFamily("o3") || hasFamily("o4") {
+		return "max_completion_tokens", 2048, false
+	}
+	return "max_tokens", 512, true
+}
 func callOpenAICompatible(ctx context.Context, config AIProviderConfig, systemPrompt, userPrompt string) (string, error) {
-	data, err := json.Marshal(map[string]any{
-		"model": config.Model, "temperature": 0.2, "max_tokens": 512,
+	tokenParam, tokenLimit, includeTemp := sfChatCompletionParams(config.Model)
+	reqBody := map[string]any{
+		"model":    config.Model,
+		tokenParam: tokenLimit,
 		"messages": []map[string]string{{"role": "system", "content": systemPrompt}, {"role": "user", "content": userPrompt}},
-	})
+	}
+	if includeTemp {
+		reqBody["temperature"] = 0.2
+	}
+	data, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", err
 	}
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
@@ -532,10 +555,17 @@ func callOpenAICompatible(ctx context.Context, config AIProviderConfig, systemPr
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("AI 未返回结果")
 	}
-	if answer := strings.TrimSpace(parsed.Choices[0].Message.Content); answer != "" {
+	choice := parsed.Choices[0]
+	if answer := strings.TrimSpace(choice.Message.Content); answer != "" {
 		return answer, nil
 	}
-	return "", errors.New(sfIf(strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent) != "", "模型仅返回推理内容未输出回答，推理消耗了全部 max_tokens=512 预算", "AI 未返回有效内容"))
+	if strings.TrimSpace(choice.Message.ReasoningContent) != "" {
+		return "", fmt.Errorf("模型仅返回推理内容未输出回答，推理消耗了全部 %s=%d 预算", tokenParam, tokenLimit)
+	}
+	if strings.EqualFold(strings.TrimSpace(choice.FinishReason), "length") {
+		return "", fmt.Errorf("模型输出达到长度上限（%s=%d）但未返回回答内容，可能是推理消耗了全部预算", tokenParam, tokenLimit)
+	}
+	return "", errors.New("AI 未返回有效内容")
 }
 func buildAISnapshot(ctx context.Context, store *Store) sfAISnapshot {
 	return buildAISnapshotForQuestion(ctx, store, "")
