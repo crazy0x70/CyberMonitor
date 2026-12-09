@@ -189,7 +189,7 @@ export function adminOAuthLoginLocation(providerID: string, returnTo = "") {
 
 function adminSocketURL() {
   const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${protocol}://${window.location.host}${apiPath("/ws")}`;
+  return `${protocol}://${window.location.host}${apiPath("/ws")}?scope=admin`;
 }
 
 async function apiFetch(path: string, init: RequestInit = {}) {
@@ -487,12 +487,64 @@ export function connectAdminSocket(
   let nextReconnectDelayMs = reconnectDelayMs;
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let connectingTimer: ReturnType<typeof setTimeout> | null = null;
   let staleTimer: ReturnType<typeof setTimeout> | null = null;
   let probeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastMessageAt = 0;
   let connectStartedAt = 0;
   let hasClosedOnce = false;
+  let hasReceivedInitialSnapshot = false;
+  let pausedOnServer = false;
+  let pageHidden = false;
+  let sessionCheckInFlight = false;
+  let liveLockAbort: AbortController | null = null;
   let closed = false;
+
+  const isDocumentHidden = () =>
+    typeof document !== "undefined" && document.visibilityState === "hidden";
+
+  const acquireLiveLock = () => {
+    if (closed || pageHidden || liveLockAbort) {
+      return;
+    }
+    if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
+      return;
+    }
+    try {
+      const controller = new AbortController();
+      liveLockAbort = controller;
+      void navigator.locks
+        .request(
+          "cybermonitor-admin-live-ws",
+          { mode: "shared", signal: controller.signal },
+          () =>
+            new Promise<void>((resolve) => {
+              if (controller.signal.aborted) {
+                resolve();
+                return;
+              }
+              controller.signal.addEventListener("abort", () => resolve(), { once: true });
+            }),
+        )
+        .catch(() => {
+          // 页面离开释放锁或环境不支持时忽略。
+        });
+    } catch {
+      liveLockAbort = null;
+    }
+  };
+
+  const releaseLiveLock = () => {
+    if (!liveLockAbort) {
+      return;
+    }
+    try {
+      liveLockAbort.abort();
+    } catch {
+      // 忽略释放锁时的中止异常。
+    }
+    liveLockAbort = null;
+  };
 
   // 回调由调用方提供，抛错（例如已卸载组件）不得中断重连。
   const emitStatus = (status: AdminSocketStatus, detail?: AdminSocketStatusDetail) => {
@@ -500,6 +552,13 @@ export function connectAdminSocket(
       options.onStatus?.(status, detail);
     } catch {
       // 状态回调异常不影响建连 / 重连流程，直接忽略。
+    }
+  };
+
+  const clearConnectingTimer = () => {
+    if (connectingTimer) {
+      clearTimeout(connectingTimer);
+      connectingTimer = null;
     }
   };
 
@@ -524,8 +583,52 @@ export function connectAdminSocket(
     }
   };
 
+  const armConnectingTimer = (
+    targetSocket: WebSocket,
+    timeoutMs = STUCK_CONNECTING_TIMEOUT_MS,
+  ) => {
+    clearConnectingTimer();
+    if (
+      closed ||
+      pageHidden ||
+      isDocumentHidden() ||
+      socket !== targetSocket ||
+      targetSocket.readyState !== WebSocket.CONNECTING
+    ) {
+      return;
+    }
+    connectingTimer = setTimeout(() => {
+      connectingTimer = null;
+      if (
+        closed ||
+        pageHidden ||
+        isDocumentHidden() ||
+        socket !== targetSocket ||
+        targetSocket.readyState !== WebSocket.CONNECTING
+      ) {
+        return;
+      }
+      abortAndReconnect(targetSocket, true);
+    }, Math.max(1000, timeoutMs));
+  };
+
+  const sendControl = (
+    targetSocket: WebSocket | null,
+    type: "ping" | "pause" | "resume",
+  ): boolean => {
+    if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      targetSocket.send(JSON.stringify({ type }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const scheduleReconnect = () => {
-    if (closed || reconnectTimer) {
+    if (closed || pageHidden || reconnectTimer) {
       return;
     }
     const delay = nextReconnectDelayMs;
@@ -534,18 +637,23 @@ export function connectAdminSocket(
       : Math.min(reconnectMaxDelayMs, Math.max(reconnectDelayMs, nextReconnectDelayMs * 2));
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
+      if (closed || pageHidden) {
+        return;
+      }
       connect();
     }, delay);
   };
 
   const abortAndReconnect = (targetSocket: WebSocket, immediate: boolean) => {
-    if (closed || socket !== targetSocket) {
+    if (closed || pageHidden || socket !== targetSocket) {
       return;
     }
+    clearConnectingTimer();
     clearStaleTimer();
     clearProbeTimer();
     clearReconnectTimer();
     socket = null;
+    pausedOnServer = false;
     try {
       targetSocket.close();
     } catch {
@@ -561,33 +669,45 @@ export function connectAdminSocket(
     scheduleReconnect();
   };
 
-  const probeSocket = (targetSocket: WebSocket) => {
-    if (closed || socket !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+  const probeSocket = (
+    targetSocket: WebSocket,
+    controlType: "ping" | "resume" = "ping",
+  ) => {
+    if (
+      closed ||
+      pageHidden ||
+      socket !== targetSocket ||
+      targetSocket.readyState !== WebSocket.OPEN
+    ) {
       return;
     }
-    if (probeTimer) {
+    if (controlType === "resume") {
+      clearProbeTimer();
+      pausedOnServer = false;
+    } else if (probeTimer) {
       return;
     }
-    try {
-      targetSocket.send(JSON.stringify({ type: "ping" }));
-    } catch {
+    if (!sendControl(targetSocket, controlType)) {
       abortAndReconnect(targetSocket, true);
       return;
     }
     probeTimer = setTimeout(() => {
       probeTimer = null;
+      if (closed || pageHidden || isDocumentHidden()) {
+        return;
+      }
       abortAndReconnect(targetSocket, true);
     }, probeTimeoutMs);
   };
 
   const armStaleTimer = (targetSocket: WebSocket) => {
     clearStaleTimer();
-    if (closed || socket !== targetSocket) {
+    if (closed || pageHidden || isDocumentHidden() || socket !== targetSocket) {
       return;
     }
     staleTimer = setTimeout(() => {
       staleTimer = null;
-      if (closed || socket !== targetSocket) {
+      if (closed || pageHidden || isDocumentHidden() || socket !== targetSocket) {
         return;
       }
       if (targetSocket.readyState === WebSocket.OPEN) {
@@ -598,31 +718,82 @@ export function connectAdminSocket(
     }, staleTimeoutMs);
   };
 
+  const suspendTimersForHiddenTab = () => {
+    // 切换标签页时不暂停也不关闭 WebSocket，仅停止易受后台节流误杀的超时看门狗。
+    clearConnectingTimer();
+    clearStaleTimer();
+    clearProbeTimer();
+  };
+
+  const pauseForProcessFreeze = () => {
+    clearConnectingTimer();
+    clearStaleTimer();
+    clearProbeTimer();
+    clearReconnectTimer();
+    if (
+      socket &&
+      socket.readyState === WebSocket.OPEN &&
+      hasReceivedInitialSnapshot &&
+      !pausedOnServer
+    ) {
+      if (sendControl(socket, "pause")) {
+        pausedOnServer = true;
+      }
+    }
+  };
+
   const handleMessage = (currentSocket: WebSocket, event: MessageEvent) => {
     if (closed || socket !== currentSocket) {
       return;
     }
     lastMessageAt = Date.now();
     clearProbeTimer();
-    armStaleTimer(currentSocket);
     try {
       const payload = JSON.parse(event.data) as unknown;
-      if (isKeepalivePayload(payload)) {
-        return;
-      }
       if (isSnapshotPayload(payload)) {
+        hasReceivedInitialSnapshot = true;
         onSnapshot(payload);
+      } else if (isKeepalivePayload(payload)) {
+        // 保活帧与 ping 响应仅刷新时间与看门狗，无需触发快照更新。
       }
     } catch {
       // 解析失败的帧直接丢弃，保持连接与重连逻辑不受影响。
     }
+    if (!isDocumentHidden() && !pageHidden) {
+      armStaleTimer(currentSocket);
+    }
+  };
+
+  const verifyAdminSessionOnDisconnect = () => {
+    if (closed || sessionCheckInFlight) {
+      return;
+    }
+    sessionCheckInFlight = true;
+    void fetchSessionStatus()
+      .then((res) => {
+        if (closed) {
+          return;
+        }
+        if (res && res.authenticated === false) {
+          setStoredAdminToken("");
+          notifyAdminUnauthorized();
+          closeConnection();
+        }
+      })
+      .catch(() => {
+        // 离线或服务端重启期间检查失败，保持自动重连。
+      })
+      .finally(() => {
+        sessionCheckInFlight = false;
+      });
   };
 
   const connect = () => {
-    if (closed) {
+    if (closed || pageHidden) {
       return;
     }
     clearReconnectTimer();
+    clearConnectingTimer();
     clearStaleTimer();
     clearProbeTimer();
     let currentSocket: WebSocket;
@@ -637,7 +808,10 @@ export function connectAdminSocket(
     }
     let opened = false;
     socket = currentSocket;
+    hasReceivedInitialSnapshot = false;
+    pausedOnServer = false;
     connectStartedAt = Date.now();
+    armConnectingTimer(currentSocket);
 
     currentSocket.addEventListener("open", () => {
       if (closed || socket !== currentSocket) {
@@ -645,10 +819,14 @@ export function connectAdminSocket(
       }
       opened = true;
       hasClosedOnce = false;
+      pausedOnServer = false;
       lastMessageAt = Date.now();
       nextReconnectDelayMs = reconnectDelayMs;
+      clearConnectingTimer();
       clearProbeTimer();
-      armStaleTimer(currentSocket);
+      if (!isDocumentHidden() && !pageHidden) {
+        armStaleTimer(currentSocket);
+      }
       emitStatus("open");
     });
 
@@ -660,22 +838,31 @@ export function connectAdminSocket(
       if (socket !== currentSocket) {
         return;
       }
+      clearConnectingTimer();
       clearStaleTimer();
       clearProbeTimer();
       socket = null;
+      pausedOnServer = false;
+      if (closed || pageHidden) {
+        return;
+      }
+      verifyAdminSessionOnDisconnect();
+      if (isDocumentHidden()) {
+        // 后台标签页意外断连时静默自动重连，不弹出前台断线横幅，切回即在线。
+        scheduleReconnect();
+        return;
+      }
       // 先通知界面断线，再按退避重连；重连期间保持 closed（不切回
       // connecting），避免断线横幅每次重试闪烁。
-      if (!closed) {
-        const reconnectFailed = !opened && hasClosedOnce;
-        hasClosedOnce = true;
-        emitStatus("closed", { reconnectFailed });
-        scheduleReconnect();
-      }
+      const reconnectFailed = !opened && hasClosedOnce;
+      hasClosedOnce = true;
+      emitStatus("closed", { reconnectFailed });
+      scheduleReconnect();
     });
   };
 
-  const recoverConnection = (forceProbe: boolean) => {
-    if (closed) {
+  const recoverConnection = (forceProbe: boolean, fromWake = false) => {
+    if (closed || pageHidden) {
       return;
     }
     if (
@@ -684,23 +871,37 @@ export function connectAdminSocket(
       socket.readyState === WebSocket.CLOSING
     ) {
       clearReconnectTimer();
+      clearConnectingTimer();
       clearStaleTimer();
       clearProbeTimer();
       socket = null;
+      pausedOnServer = false;
+      if (fromWake) {
+        emitStatus("closed", { reconnectFailed: false });
+      }
       nextReconnectDelayMs = reconnectDelayMs;
       connect();
       return;
     }
     if (socket.readyState === WebSocket.CONNECTING) {
-      if (
-        forceProbe ||
-        (connectStartedAt > 0 && Date.now() - connectStartedAt >= STUCK_CONNECTING_TIMEOUT_MS)
-      ) {
+      const connectAge =
+        connectStartedAt > 0 ? Date.now() - connectStartedAt : Number.POSITIVE_INFINITY;
+      if (forceProbe || connectAge >= STUCK_CONNECTING_TIMEOUT_MS) {
         abortAndReconnect(socket, true);
+        return;
+      }
+      armConnectingTimer(socket, Math.max(1000, STUCK_CONNECTING_TIMEOUT_MS - connectAge));
+      if (fromWake) {
+        emitStatus("closed", { reconnectFailed: false });
       }
       return;
     }
     if (socket.readyState === WebSocket.OPEN) {
+      if (pausedOnServer) {
+        probeSocket(socket, "resume");
+        armStaleTimer(socket);
+        return;
+      }
       const silenceMs = lastMessageAt > 0 ? Date.now() - lastMessageAt : Number.POSITIVE_INFINITY;
       if (forceProbe || silenceMs >= WAKE_PROBE_MIN_SILENCE_MS) {
         probeSocket(socket);
@@ -711,45 +912,110 @@ export function connectAdminSocket(
   };
 
   const handleVisibilityChange = () => {
-    if (typeof document !== "undefined" && document.visibilityState === "visible") {
-      recoverConnection(false);
+    if (typeof document === "undefined") {
+      return;
     }
+    if (document.visibilityState === "hidden") {
+      suspendTimersForHiddenTab();
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      pageHidden = false;
+      acquireLiveLock();
+      recoverConnection(false, true);
+    }
+  };
+
+  const handleFreeze = () => {
+    pauseForProcessFreeze();
+  };
+
+  const handleResume = () => {
+    if (isDocumentHidden()) {
+      return;
+    }
+    pageHidden = false;
+    acquireLiveLock();
+    recoverConnection(false, true);
+  };
+
+  const handlePageHide = () => {
+    pageHidden = true;
+    pausedOnServer = false;
+    releaseLiveLock();
+    clearReconnectTimer();
+    clearConnectingTimer();
+    clearStaleTimer();
+    clearProbeTimer();
+    const activeSocket = socket;
+    socket = null;
+    try {
+      activeSocket?.close();
+    } catch {
+      // pagehide 挂起连接时忽略关闭异常。
+    }
+  };
+
+  const handlePageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted && !pageHidden) {
+      return;
+    }
+    pageHidden = false;
+    acquireLiveLock();
+    recoverConnection(false, true);
   };
 
   const handleOnline = () => {
     recoverConnection(true);
   };
 
+  const closeConnection = () => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    releaseLiveLock();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      document.removeEventListener("freeze", handleFreeze);
+      document.removeEventListener("resume", handleResume);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
+    }
+    clearReconnectTimer();
+    clearConnectingTimer();
+    clearStaleTimer();
+    clearProbeTimer();
+    const activeSocket = socket;
+    socket = null;
+    pausedOnServer = false;
+    try {
+      activeSocket?.close();
+    } catch {
+      // 主动关闭已断连 socket 时忽略异常。
+    }
+  };
+
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    document.addEventListener("freeze", handleFreeze);
+    document.addEventListener("resume", handleResume);
   }
   if (typeof window !== "undefined") {
     window.addEventListener("online", handleOnline);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
   }
 
+  acquireLiveLock();
   emitStatus("connecting");
   connect();
 
   return {
-    close() {
-      closed = true;
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-      }
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", handleOnline);
-      }
-      clearReconnectTimer();
-      clearStaleTimer();
-      clearProbeTimer();
-      const activeSocket = socket;
-      socket = null;
-      try {
-        activeSocket?.close();
-      } catch {
-        // 主动关闭已断连 socket 时忽略异常。
-      }
-    },
+    close: closeConnection,
   };
 }
 

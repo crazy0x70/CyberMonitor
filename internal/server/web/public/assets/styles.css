@@ -1339,8 +1339,8 @@ html[data-theme="dark"] .group-tab.active {
 
 .node-summary {
   display: grid;
-  /* 固定左列、右列与展开指示列宽度，保证所有节点行的 4 项指标列垂直精准对齐，便于 1 秒级快速扫视 */
-  grid-template-columns: minmax(0, 244px) minmax(0, 1fr) 124px 20px;
+  /* 固定左列与右列宽度，保证所有节点行的 4 项指标列垂直精准对齐，便于 1 秒级快速扫视 */
+  grid-template-columns: minmax(0, 244px) minmax(0, 1fr) 124px;
   align-items: center;
   gap: var(--space-3) 24px;
   padding: var(--space-3) 20px;
@@ -1612,41 +1612,6 @@ html[data-theme="dark"] .group-tab.active {
   font-size: var(--fs-xs);
   /* R8：--label-3 在白底 2.55:1 不达 AA，改 --label-2 */
   color: var(--label-2);
-}
-
-/* SF Symbols 风格折叠指示器：右端固定 20px 轨道，展开时弹簧旋转 180° */
-.summary-disclosure {
-  width: 20px;
-  height: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--r-full);
-  color: var(--label-3);
-  transition:
-    color var(--dur-2) var(--ease-out),
-    background-color var(--dur-2) var(--ease-out);
-}
-
-.summary-chevron {
-  width: 14px;
-  height: 14px;
-  display: block;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .node-card:hover .summary-disclosure {
-    color: var(--label-2);
-    background: var(--surface-sunken);
-  }
-}
-
-.node-card.is-expanded .summary-disclosure {
-  color: var(--label-1);
-}
-
-.node-card.is-expanded .summary-chevron {
-  transform: rotate(180deg);
 }
 
 /* P-06 第 6 条 + P-10（第 4 轮）：离线卡不再整卡降透明度（小字对比度只有约 2.3:1），
@@ -3018,11 +2983,7 @@ html[data-theme="dark"] .network-loading-state span::after {
 
   /* M-03：Apple Fluid Interface 临界阻尼弹簧展开 ——
      高度与 .node-details-inner 的透明/位移均由 monitor.js 用 WAAPI 同步驱动，
-     这里仅保留顶锚定裁切、分隔线淡入、折叠指示器弹簧旋转与动画期合成层提示，避免 CSS transition 与 WAAPI 抢权。 */
-  .summary-chevron {
-    transition: transform 360ms var(--ease-spring);
-  }
-
+     这里仅保留顶锚定裁切、分隔线淡入与动画期合成层提示，避免 CSS transition 与 WAAPI 抢权。 */
   .node-card > .node-details {
     height: 0;
     overflow: hidden;
@@ -3119,16 +3080,6 @@ html[data-theme="dark"] .network-loading-state span::after {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-3);
     padding: var(--space-3) var(--space-3) 14px;
-  }
-
-  .node-summary-left {
-    padding-right: 28px;
-  }
-
-  .summary-disclosure {
-    position: absolute;
-    top: 16px;
-    right: 16px;
   }
 
   .node-summary .node-title {
@@ -3373,9 +3324,9 @@ html[data-theme="dark"] .network-loading-state span::after {
   }
 
   /* 第 3 条：运行时长与系统信息同一行 —— 左列（标题 + 系统信息）占第一行，
-     运行时长放第一行右列并与系统信息底对齐，展开指示器独立占第 3 列，指标区整行下沉 */
+     运行时长放第一行右列并与系统信息底对齐，指标区整行下沉 */
   .node-summary {
-    grid-template-columns: minmax(0, 1fr) auto 20px;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
   .node-summary-left {
@@ -3393,13 +3344,6 @@ html[data-theme="dark"] .network-loading-state span::after {
     justify-content: end;
     justify-items: end;
     text-align: right;
-  }
-
-  .summary-disclosure {
-    position: static;
-    grid-column: 3;
-    grid-row: 1;
-    align-self: center;
   }
 
   .summary-right-line {

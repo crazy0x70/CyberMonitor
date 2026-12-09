@@ -965,6 +965,10 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["未找到当前节点平台对应的 Agent 安装包", "No Agent package found for this node's platform"],
   ["未找到当前平台对应的服务端安装包", "No server package found for this platform"],
   [
+    "Docker 部署请设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock 以启用后台一键更新；否则请拉取最新镜像并重建容器",
+    "For Docker deployments, set CM_ENABLE_DOCKER_UPDATE=1 and mount /var/run/docker.sock to enable one-click updates; otherwise pull the latest image and recreate the container",
+  ],
+  [
     "Docker 部署的 Agent 需同时设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock 才能启用后台一键更新；否则请拉取最新镜像并重建容器",
     "Docker-managed Agents require CM_ENABLE_DOCKER_UPDATE=1 and /var/run/docker.sock mounted for one-click updates; otherwise pull the latest image and recreate the container",
   ],
@@ -2312,11 +2316,19 @@ function translateExact(value: string, locale: AdminLocale) {
   // 复合 toast 用「；」拼接多个独立句子：逐段翻译后重组。
   const listSeparator = locale === "en-US" ? "；" : "; ";
   if (trimmed.includes(listSeparator)) {
+    let anySegmentTranslated = false;
     const translatedList = trimmed
       .split(listSeparator)
-      .map((segment) => translateSegment(segment.trim(), locale))
+      .map((segment) => {
+        const cleanSegment = segment.trim();
+        const nextSegment = translateSegment(cleanSegment, locale);
+        if (nextSegment !== cleanSegment) {
+          anySegmentTranslated = true;
+        }
+        return nextSegment;
+      })
       .join(locale === "en-US" ? "; " : "；");
-    if (translatedList !== trimmed) {
+    if (anySegmentTranslated && translatedList !== trimmed) {
       return value.replace(trimmed, () => translatedList);
     }
   }

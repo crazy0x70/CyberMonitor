@@ -40,18 +40,31 @@ curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-server
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) `
+  install-server
 ```
 
-**Docker** (Compose in [server-example.yml](../server-example.yml))
+**Docker Run**
 
 ```bash
-docker run -d --name cyber-monitor-server --restart=always \
-  -p 25012:25012 -v "$PWD/data:/data" \
+docker run -d \
+  --name cyber-monitor-server \
+  --restart always \
+  -p 25012:25012 \
+  -v "$PWD/data:/data" \
   ghcr.io/crazy0x70/cyber-monitor-server:latest
 
-docker logs cyber-monitor-server                                 # Initial username & one-time password
-sudo grep -o '"admin_path": *"[^"]*"' data/state.json            # Randomized admin console path
+# Print initial username & one-time password
+docker logs cyber-monitor-server
+# Print randomized admin console path
+sudo grep -o '"admin_path": *"[^"]*"' data/state.json
+```
+
+**Docker Compose** (all optional settings are pre-filled and commented in [server-example.yml](../server-example.yml) — just uncomment what you need)
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/server-example.yml
+docker compose -f server-example.yml up -d
 ```
 
 ### 2. Connect Agents
@@ -62,24 +75,45 @@ Open **Nodes → Quick Agent onboarding** in the admin console to copy a pre-fil
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.sh \
-  | bash -s -- install-agent --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
+  | bash -s -- install-agent \
+    --server-url 'http://YOUR_SERVER:25012' \
+    --agent-token 'YOUR_TOKEN'
 ```
 
 **Windows (Administrator PowerShell)**
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) install-agent `
-  -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/scripts/one-click.ps1'))) `
+  install-agent `
+  -ServerUrl 'http://YOUR_SERVER:25012' `
+  -AgentToken 'YOUR_TOKEN'
 ```
 
-**Docker (Linux Hosts)** (Compose & SMART config in [agent-example.yml](../agent-example.yml))
+**Docker Run (Linux Hosts)**
 
 ```bash
-docker run -d --name cyber-monitor-agent --restart=always \
-  --net=host --pid=host -v /:/host:ro \
-  -e CM_SERVER_URL='http://YOUR_SERVER:25012' -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+docker run -d \
+  --name cyber-monitor-agent \
+  --restart always \
+  --network host \
+  --pid host \
+  -v /:/host:ro,rslave \
+  -v /proc:/host/proc:ro \
+  -v /sys:/host/sys:ro \
+  -v /etc:/host/etc:ro \
+  -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  -e CM_AGENT_TOKEN='YOUR_TOKEN' \
   ghcr.io/crazy0x70/cyber-monitor-agent:latest
+```
+
+**Docker Compose (Linux Hosts)** (all optional settings & disk SMART blocks are pre-written in [agent-example.yml](../agent-example.yml))
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/crazy0x70/CyberMonitor/main/agent-example.yml
+CM_SERVER_URL='http://YOUR_SERVER:25012' \
+CM_AGENT_TOKEN='YOUR_TOKEN' \
+docker compose -f agent-example.yml up -d
 ```
 
 > Pin a `Node ID` or reconnect after OS reinstall: append `--node-id` / `-NodeId` / `-e CM_NODE_ID`, or rebind an installed host service with `reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN'`.
@@ -123,7 +157,7 @@ curl -fsSL "$SCRIPT" | bash -s -- uninstall-server --keep-data  # Uninstall Serv
 | `-reset-password` | — | `false` | Reset admin password, print credentials, and exit |
 | `-version` | — | `false` | Print version info and exit |
 
-> **Docker / Update Variables (Shared)**: `CM_MIRROR` (`auto` / `cnb` / `github`), `CM_DEPLOY_MODE` (`docker` / `binary`), `CM_ENABLE_DOCKER_UPDATE` (`1` + `/var/run/docker.sock` for container-recreation updates), `CM_DOCKER_SOCKET`, `CM_RUNTIME_USER` (`cm`; set `root` for SMART), `CM_CONTAINER_ID`.
+> **Docker / Runtime Variables (Shared)**: `TZ` (timezone, e.g. `Asia/Shanghai`), `GOMEMLIMIT` (Go GC soft limit, image default `300MiB`), `CM_MIRROR` (`auto` / `cnb` / `github`), `CM_DEPLOY_MODE` (`docker` / `binary`), `CM_ENABLE_DOCKER_UPDATE` (`1` + `/var/run/docker.sock` for container-recreation updates), `CM_DOCKER_SOCKET`, `CM_RUNTIME_USER` (`cm`; set `root` for SMART), `CM_CONTAINER_ID`.
 
 ### Agent Flags & Environment Variables
 
@@ -141,6 +175,7 @@ curl -fsSL "$SCRIPT" | bash -s -- uninstall-server --keep-data  # Uninstall Serv
 | `-disable-update` | `CM_DISABLE_UPDATE` | `false` | Disable remote self-updates |
 | `-host-root` | `CM_HOST_ROOT` | `/host` | Mounted host root inside Docker |
 | `-node-id-file` / `-agent-token-file` | `CM_NODE_ID_FILE` / `CM_AGENT_TOKEN_FILE` | — | Optional legacy file-based credential compatibility |
+| `-version` | — | `false` | Print version info and exit |
 
 </details>
 
@@ -179,7 +214,7 @@ Enable `CM_TRUST_PROXY_HEADERS=true` on the server and set agents' `--server-url
 
 1. **Reset password**: Stop the server, run `sudo /opt/CyberMonitor/cyber-monitor-server -reset-password -data-dir /opt/CyberMonitor/data`, and restart.
 2. **ICMP shows no latency**: Requires `root` or `CAP_NET_RAW`; use TCP probes in unprivileged environments.
-3. **Docker disk SMART**: Follow [agent-example.yml](../agent-example.yml) — mount `/dev:/dev:ro`, set `CM_RUNTIME_USER=root`, and grant `SYS_RAWIO` (`SYS_ADMIN` for NVMe).
+3. **Docker disk SMART**: Uncomment the pre-filled SMART block in [agent-example.yml](../agent-example.yml) — `user: "0:0"`, `CM_RUNTIME_USER: "root"`, `cap_add` (`SYS_RAWIO`, plus `SYS_ADMIN` for NVMe), and `devices` mappings (e.g. `/dev/sda:/dev/sda`, `/dev/nvme0:/dev/nvme0`; or `/dev:/dev:ro` + `device_cgroup_rules` for multi-disk auto-discovery).
 4. **Notification blocked as private IP**: SSRF protection rejects private/reserved ranges (including fake-ip proxies); enable **Allow private network addresses** in that channel's drawer.
 5. **Server migration**: Copy the full `data/` directory to preserve history and secrets; **Export configuration** intentionally redacts secrets.
 

@@ -174,6 +174,9 @@ function Remove-ExactAgentFilesInDir([string]$Dir) {
       }
     }
   }
+  Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.PSIsContainer -and $_.Name -like "cyber-monitor-agent.exe.old.*" } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 }
 
 function Remove-LegacyAgentFiles([string]$Mode, [string[]]$ExtraPaths = @()) {
@@ -373,7 +376,19 @@ function Install-Binary([string]$Type, [string]$Ver) {
       if ($lastErr) { throw $lastErr }
       throw "Failed to download $asset"
     }
-    Move-Item -LiteralPath $tmp -Destination (Get-BinaryPath $Type) -Force
+    $destBin = Get-BinaryPath $Type
+    $moved = $false
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+      try {
+        Move-Item -LiteralPath $tmp -Destination $destBin -Force
+        $moved = $true
+        break
+      } catch {
+        if ($attempt -eq 4) { throw }
+        Start-Sleep -Milliseconds 500
+      }
+    }
+    if (-not $moved) { throw "Failed to install binary to $destBin" }
   } finally {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
   }
@@ -402,8 +417,16 @@ function Get-ServiceArgValue([string]$CommandLine, [string]$Flag) {
 
 function Stop-IfRunning([string]$Name) {
   if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
+    $cim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    $svcPid = if ($cim -and $cim.ProcessId) { [int]$cim.ProcessId } else { 0 }
     Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
     (Get-Service -Name $Name).WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+    if ($svcPid -gt 0) {
+      for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Get-Process -Id $svcPid -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+      }
+    }
   }
 }
 
@@ -420,15 +443,18 @@ function Get-ServiceEnvValue([string]$Name, [string]$Key) {
   return ""
 }
 
-function Set-ServiceEnvironment([string]$Name, [string[]]$Entries) {
+function Set-ServiceEnvironment([string]$Name, [string[]]$Entries = @(), [string[]]$RemoveKeys = @()) {
   $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
-  if (-not $Entries -or $Entries.Count -eq 0) { return }
+  if ((-not $Entries -or $Entries.Count -eq 0) -and (-not $RemoveKeys -or $RemoveKeys.Count -eq 0)) { return }
   $managedKeys = @{}
-  foreach ($entry in $Entries) {
+  foreach ($entry in @($Entries)) {
     if ($entry -is [string] -and $entry.Contains("=")) {
       $key = $entry.Substring(0, $entry.IndexOf("="))
       if ($key) { $managedKeys[$key] = $true }
     }
+  }
+  foreach ($rmKey in @($RemoveKeys)) {
+    if (-not [string]::IsNullOrWhiteSpace($rmKey)) { $managedKeys[$rmKey] = $true }
   }
   $merged = @($Entries)
   $props = Get-ItemProperty -LiteralPath $regPath -Name "Environment" -ErrorAction SilentlyContinue
@@ -442,11 +468,15 @@ function Set-ServiceEnvironment([string]$Name, [string[]]$Entries) {
       }
     }
   }
-  Set-ItemProperty -LiteralPath $regPath -Name "Environment" -Type MultiString -Value $merged
+  if ($merged.Count -gt 0) {
+    Set-ItemProperty -LiteralPath $regPath -Name "Environment" -Type MultiString -Value $merged
+  } elseif ($props -and $null -ne $props.Environment) {
+    Remove-ItemProperty -LiteralPath $regPath -Name "Environment" -ErrorAction SilentlyContinue
+  }
 }
 
 # Create the service, or update its command line and optional environment, then start it.
-function Set-ServiceCommand([string]$Name, [string]$Display, [string]$CommandLine, [string[]]$EnvEntries = @()) {
+function Set-ServiceCommand([string]$Name, [string]$Display, [string]$CommandLine, [string[]]$EnvEntries = @(), [string[]]$RemoveEnvKeys = @()) {
   if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
     Stop-IfRunning $Name
     $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'"
@@ -455,8 +485,8 @@ function Set-ServiceCommand([string]$Name, [string]$Display, [string]$CommandLin
   } else {
     New-Service -Name $Name -DisplayName $Display -BinaryPathName $CommandLine -StartupType Automatic | Out-Null
   }
-  if ($EnvEntries -and $EnvEntries.Count -gt 0) {
-    Set-ServiceEnvironment $Name $EnvEntries
+  if (($EnvEntries -and $EnvEntries.Count -gt 0) -or ($RemoveEnvKeys -and $RemoveEnvKeys.Count -gt 0)) {
+    Set-ServiceEnvironment $Name $EnvEntries $RemoveEnvKeys
   }
   & sc.exe failure $Name reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
   & sc.exe failureflag $Name 1 | Out-Null
@@ -513,7 +543,7 @@ function Write-SecretFile([string]$Path, [string]$Value) {
 function Cleanup-TempArtifactsInDir([string]$Dir) {
   if (-not [string]::IsNullOrWhiteSpace($Dir) -and (Test-Path -LiteralPath $Dir)) {
     Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -like ".download-*" -or $_.Name -like ".cm-update-*" -or $_.Name -like ".tmp-*" } |
+      Where-Object { $_.Name -like ".download-*" -or $_.Name -like ".cm-update-*" -or $_.Name -like ".tmp-*" -or $_.Name -like "*.exe.old.*" } |
       ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
   }
 }
@@ -551,11 +581,14 @@ function Install-Server([string]$ListenAddr, [string]$Dir, [string]$Ver) {
   $persistedServerMirror = if ($EffectiveMirror -in @("cnb", "github")) { $EffectiveMirror } elseif ($curServerMirror) { $curServerMirror } else { "" }
   if ($persistedServerMirror) { $serverEnv += "CM_MIRROR=$persistedServerMirror" }
   if ($password) {
-    Set-ServiceCommand $ServerService "CyberMonitor Server" ("{0} -admin-pass {1}" -f $cmd, (Quote $password)) $serverEnv
-    # After the first start writes state.json, drop the plain-text password from the service.
+    $bootstrapEnv = @($serverEnv) + @("CM_ADMIN_PASS=$password")
+    Set-ServiceCommand $ServerService "CyberMonitor Server" $cmd $bootstrapEnv
+    # After the first start writes state.json, drop the plain-text password from the service environment.
     for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $stateFile); $i++) { Start-Sleep -Seconds 1 }
+    Set-ServiceCommand $ServerService "CyberMonitor Server" $cmd $serverEnv @("CM_ADMIN_PASS")
+  } else {
+    Set-ServiceCommand $ServerService "CyberMonitor Server" $cmd $serverEnv @("CM_ADMIN_PASS")
   }
-  Set-ServiceCommand $ServerService "CyberMonitor Server" $cmd $serverEnv
 
   $port = $ListenAddr.Split(":")[-1]
   $raw = ""
@@ -582,6 +615,9 @@ function Uninstall-Server([bool]$Keep) {
   }
   Remove-Item -LiteralPath (Get-BinaryPath "server") -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath ((Get-BinaryPath "server") + ".backup") -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $ServerInstallDir -Force -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.PSIsContainer -and $_.Name -like "cyber-monitor-server.exe.old.*" } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
   if ($Keep) {
     Write-Host "Data directory kept: $dataDir"
   } elseif (Test-SameWinPath $dataDir $defaultDataDir) {
@@ -741,6 +777,8 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   $existing = Get-ServiceCommand $AgentService
   $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
   $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
+  $curNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
+  $curTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
   $curNodeId = Get-ServiceEnvValue $AgentService "CM_NODE_ID"
   if (-not $curNodeId) { $curNodeId = Get-ServiceArgValue $existing "--node-id" }
   $curIface = Get-ServiceEnvValue $AgentService "CM_NET_IFACE"
@@ -759,7 +797,7 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   } elseif ($curNodeId) {
     $Id = Normalize-NodeId $curNodeId
   } else {
-    $foundId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $LegacyNodeIdFile)
+    $foundId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $curNodeIdEnvFile, $LegacyNodeIdFile)
     if ($foundId) { $Id = Normalize-NodeId $foundId }
   }
   if (-not $Id) { $Id = "node-" + [guid]::NewGuid().ToString("N").Substring(0, 16) }
@@ -777,8 +815,8 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   $effectiveNoUpdate = ($NoUpdate -or $curNoUpdate)
   $cmd = Build-AgentServiceCommand
   $envEntries = Build-AgentServiceEnv $Url $Id $nodeToken $effectiveIface $effectiveNoUpdate
-  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries
-  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile)
+  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
+  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
   Write-Host ""
   Write-Host "CyberMonitor Agent $Ver installed and started"
   Write-Host "  Node ID: $Id"
@@ -824,14 +862,16 @@ function Reconnect-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Ifa
   $curNoUpdate = ((Get-ServiceEnvValue $AgentService "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
   $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
   $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
+  $curNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
+  $curTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
 
   $Iface = "$Iface".Trim()
   $effectiveIface = if ($Iface) { $Iface } else { $curIface }
   $effectiveNoUpdate = ($NoUpdate -or $curNoUpdate)
   $cmd = Build-AgentServiceCommand
   $envEntries = Build-AgentServiceEnv $Url $Id $nodeToken $effectiveIface $effectiveNoUpdate
-  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries
-  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile)
+  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
+  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
   Write-Host ""
   Write-Host "CyberMonitor Agent reconnected and restarted"
   Write-Host "  Node ID: $Id"
@@ -841,6 +881,8 @@ function Uninstall-Agent {
   $existing = Get-ServiceCommand $AgentService
   $recNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
   $recTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
+  $recNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
+  $recTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
 
   Remove-ServiceIfExists $AgentService
   if (Test-Path -LiteralPath $AgentInstallDir) {
@@ -851,7 +893,7 @@ function Uninstall-Agent {
       Remove-ExactAgentFilesInDir $AgentInstallDir
     }
   }
-  Remove-LegacyAgentFiles "uninstall" @($recNodeIdFile, $recTokenFile)
+  Remove-LegacyAgentFiles "uninstall" @($recNodeIdFile, $recTokenFile, $recNodeIdEnvFile, $recTokenEnvFile)
   Write-Host "CyberMonitor Agent uninstalled"
 }
 
@@ -864,6 +906,9 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
     $Ver = Resolve-Version $Ver
     Stop-IfRunning $Name
     Install-Binary "server" $Ver
+    if ($EffectiveMirror -in @("cnb", "github") -and (Get-ServiceEnvValue $Name "CM_MIRROR") -ne $EffectiveMirror) {
+      Set-ServiceEnvironment $Name @("CM_MIRROR=$EffectiveMirror")
+    }
     Start-Service -Name $Name
     Write-Host "CyberMonitor server upgraded to $Ver"
     return
@@ -883,6 +928,8 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   $curNoUpdate = ((Get-ServiceEnvValue $Name "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
   $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
   $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
+  $curNodeIdEnvFile = Get-ServiceEnvValue $Name "CM_NODE_ID_FILE"
+  $curTokenEnvFile = Get-ServiceEnvValue $Name "CM_AGENT_TOKEN_FILE"
   $curNodeId = Get-ServiceEnvValue $Name "CM_NODE_ID"
   if (-not $curNodeId) { $curNodeId = Get-ServiceArgValue $existing "--node-id" }
   $curToken = Get-ServiceEnvValue $Name "CM_AGENT_TOKEN"
@@ -895,22 +942,23 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   Protect-Dir $AgentInstallDir
 
   if (-not $curNodeId) {
-    $migratedId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $LegacyNodeIdFile)
+    $migratedId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $curNodeIdEnvFile, $LegacyNodeIdFile)
     if ($migratedId) { $curNodeId = Normalize-NodeId $migratedId }
   }
   if (-not $curToken) {
-    $curToken = Read-FirstExistingSecret @($TokenFile, $curTokenFile, $LegacyTokenFile)
+    $curToken = Read-FirstExistingSecret @($TokenFile, $curTokenFile, $curTokenEnvFile, $LegacyTokenFile)
   }
 
   $pointsToNewBin = ($existing -eq (Quote $newBin))
-  $needRewrite = $hasLegacyBin -or (-not $pointsToNewBin) -or (-not [string]::IsNullOrWhiteSpace($curNodeIdFile)) -or (-not [string]::IsNullOrWhiteSpace($curTokenFile)) -or (-not (Get-ServiceEnvValue $Name "CM_AGENT_TOKEN"))
+  $mirrorChanged = ($EffectiveMirror -in @("cnb", "github")) -and ((Get-ServiceEnvValue $Name "CM_MIRROR") -ne $EffectiveMirror)
+  $needRewrite = $hasLegacyBin -or (-not $pointsToNewBin) -or (-not [string]::IsNullOrWhiteSpace($curNodeIdFile)) -or (-not [string]::IsNullOrWhiteSpace($curTokenFile)) -or (-not [string]::IsNullOrWhiteSpace($curNodeIdEnvFile)) -or (-not [string]::IsNullOrWhiteSpace($curTokenEnvFile)) -or (-not (Get-ServiceEnvValue $Name "CM_AGENT_TOKEN")) -or $mirrorChanged
 
   $skipLegacyCleanup = $false
   if ($needRewrite) {
     if ($curUrl -and $curToken) {
       $cmd = Build-AgentServiceCommand
       $envEntries = Build-AgentServiceEnv $curUrl $curNodeId $curToken $curIface $curNoUpdate
-      Set-ServiceCommand $Name "CyberMonitor Agent" $cmd $envEntries
+      Set-ServiceCommand $Name "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
     } else {
       $skipLegacyCleanup = $true
       Write-Warning "Skipping service migration and legacy Agent file cleanup because existing service credentials were incomplete; restarting existing service."
@@ -920,7 +968,7 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
     Start-Service -Name $Name
   }
   if (-not $skipLegacyCleanup) {
-    Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile)
+    Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
   }
   Write-Host "CyberMonitor agent upgraded to $Ver"
 }

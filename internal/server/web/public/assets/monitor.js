@@ -370,6 +370,9 @@ const state = {
   wsConnectStartedAt: 0,
   wsDisconnectedAt: 0,
   wsLastMessageAt: 0,
+  wsPausedOnServer: false,
+  wsPageHidden: false,
+  wsLiveLockAbort: null,
   initialSnapshotFallbackTimer: null,
   lastSyncAt: 0,
   consecutiveSyncFailures: 0,
@@ -966,6 +969,12 @@ function scheduleRender() {
   state.renderTimer = window.setTimeout(flush, RENDER_FALLBACK_MS);
 }
 
+function flushPendingRender() {
+  if (typeof state.pendingRenderFlush === "function") {
+    state.pendingRenderFlush();
+  }
+}
+
 function refreshOpenNodeHistoryViews(nodeId, options = {}) {
   const normalized = String(nodeId || "").trim();
   if (!normalized) {
@@ -1112,6 +1121,44 @@ function clearWSKeepaliveTimer() {
   }
 }
 
+function acquireLiveWebSocketLock() {
+  if (state.wsLiveLockAbort || state.wsPageHidden) return;
+  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
+    return;
+  }
+  try {
+    const controller = new AbortController();
+    state.wsLiveLockAbort = controller;
+    navigator.locks
+      .request(
+        "cybermonitor-public-live-ws",
+        { mode: "shared", signal: controller.signal },
+        () =>
+          new Promise((resolve) => {
+            if (controller.signal.aborted) {
+              resolve();
+              return;
+            }
+            controller.signal.addEventListener("abort", () => resolve(), { once: true });
+          })
+      )
+      .catch(() => {});
+  } catch {
+    state.wsLiveLockAbort = null;
+  }
+}
+
+function releaseLiveWebSocketLock() {
+  if (state.wsLiveLockAbort) {
+    try {
+      state.wsLiveLockAbort.abort();
+    } catch {
+      // ignore abort errors
+    }
+    state.wsLiveLockAbort = null;
+  }
+}
+
 function startWSKeepaliveTimer(socket) {
   clearWSKeepaliveTimer();
   if (!socket) return;
@@ -1120,29 +1167,66 @@ function startWSKeepaliveTimer(socket) {
       clearWSKeepaliveTimer();
       return;
     }
-    if (isBrowserOffline()) {
+    if (isBrowserOffline() || state.wsPageHidden) {
       return;
     }
     try {
       socket.send(JSON.stringify({ type: "ping" }));
     } catch {
-      probeOpenWebSocket(socket);
+      if (!document.hidden && !state.wsPageHidden) {
+        probeOpenWebSocket(socket);
+      }
     }
   }, WS_CLIENT_PING_INTERVAL_MS);
 }
 
-function probeOpenWebSocket(socket) {
+function suspendWatchdogForHiddenTab() {
+  // 切换标签页时不暂停也不关闭 WebSocket：继续接收实时快照并保持保活/重连，
+  // 仅停止容易受后台定时器节流误伤的超时断连看门狗与 HTTP 轮询。
+  clearWSWatchdog();
+  clearWSProbeTimer();
+  stopPublicSnapshotFallbackPolling();
+}
+
+function pauseWebSocketForProcessFreeze() {
+  clearWSWatchdog();
+  clearWSProbeTimer();
+  clearWSKeepaliveTimer();
+  clearReconnectTimer();
+  stopPublicSnapshotFallbackPolling();
+  const ws = state.wsConnection;
+  if (
+    ws &&
+    ws.readyState === WebSocket.OPEN &&
+    state.hasReceivedSnapshot &&
+    !state.wsPausedOnServer
+  ) {
+    try {
+      ws.send(JSON.stringify({ type: "pause" }));
+      state.wsPausedOnServer = true;
+    } catch {
+      // ignore send errors while freezing
+    }
+  }
+}
+
+function probeOpenWebSocket(socket, controlType = "ping") {
   if (!socket || state.wsConnection !== socket || socket.readyState !== WebSocket.OPEN) {
     return false;
   }
+  if (controlType === "resume") {
+    state.wsPausedOnServer = false;
+    startWSKeepaliveTimer(socket);
+  }
   armWSWatchdog(socket);
   try {
-    socket.send(JSON.stringify({ type: "ping" }));
+    socket.send(JSON.stringify({ type: controlType }));
   } catch {
     clearWSProbeTimer();
     clearWSWatchdog();
     clearWSKeepaliveTimer();
     state.wsLastMessageAt = 0;
+    state.wsPausedOnServer = false;
     closeWebSocketSilently(socket);
     void fetchPublicSnapshot();
     updateConnectionBanner();
@@ -1153,10 +1237,16 @@ function probeOpenWebSocket(socket) {
   const probeTimeoutMs = document.hidden ? WS_HIDDEN_PROBE_TIMEOUT_MS : WS_PROBE_TIMEOUT_MS;
   state.wsProbeTimer = window.setTimeout(() => {
     state.wsProbeTimer = null;
-    if (state.wsConnection !== socket || isBrowserOffline()) {
+    if (
+      state.wsConnection !== socket ||
+      isBrowserOffline() ||
+      document.hidden ||
+      state.wsPageHidden
+    ) {
       return;
     }
     state.wsLastMessageAt = 0;
+    state.wsPausedOnServer = false;
     closeWebSocketSilently(socket);
     void fetchPublicSnapshot();
     updateConnectionBanner();
@@ -1172,6 +1262,7 @@ function closeWebSocketSilently(socket) {
     clearWSProbeTimer();
     clearWSKeepaliveTimer();
     state.wsConnectStartedAt = 0;
+    state.wsPausedOnServer = false;
     state.wsConnection = null;
     if (state.hasReceivedSnapshot && !state.wsDisconnectedAt) {
       state.wsDisconnectedAt = Date.now();
@@ -1190,11 +1281,18 @@ function closeWebSocketSilently(socket) {
 }
 
 function recoverConnectionAfterWake(options = {}) {
+  if (state.wsPageHidden) {
+    return;
+  }
   const forceConnecting = Boolean(options?.force);
   const refreshSnapshot = Boolean(options?.refreshSnapshot);
+  const fromVisibility = Boolean(options?.fromVisibility);
   clearReconnectTimer();
   state.wsReconnectAttempts = 0;
   state.snapshotFallbackTicks = 0;
+  if (fromVisibility) {
+    state.consecutiveSyncFailures = 0;
+  }
   if (isBrowserOffline()) {
     updateConnectionBanner();
     return;
@@ -1206,10 +1304,23 @@ function recoverConnectionAfterWake(options = {}) {
     refreshSnapshot || !state.hasReceivedSnapshot || syncAge > PUBLIC_SNAPSHOT_STALE_MS;
 
   if (ws && ws.readyState === WebSocket.OPEN) {
-    // 绝不抢先关闭已 OPEN 的 WebSocket：先发 ping 探活并重设看门狗，仅在探活超时或发送失败时重连。
-    probeOpenWebSocket(ws);
-    if (needsSnapshotRefresh) {
-      void fetchPublicSnapshot();
+    // 绝不抢先关闭已 OPEN 的 WebSocket：仅在系统冻结暂停过时发 resume，
+    // 或在静默超过阈值时发 ping 探活；正常切回标签页时连接一直在线，直接恢复看门狗即可。
+    if (!state.wsKeepaliveTimer) {
+      startWSKeepaliveTimer(ws);
+    }
+    if (state.wsPausedOnServer) {
+      probeOpenWebSocket(ws, "resume");
+      if (refreshSnapshot && !state.hasReceivedSnapshot) {
+        void fetchPublicSnapshot();
+      }
+    } else if (!fromVisibility || now - state.wsLastMessageAt > WS_WAKE_PROBE_AGE_MS) {
+      probeOpenWebSocket(ws, "ping");
+      if (needsSnapshotRefresh) {
+        void fetchPublicSnapshot();
+      }
+    } else {
+      armWSWatchdog(ws);
     }
     updateConnectionBanner();
     return;
@@ -1219,6 +1330,10 @@ function recoverConnectionAfterWake(options = {}) {
     const connectAge =
       state.wsConnectStartedAt > 0 ? now - state.wsConnectStartedAt : Infinity;
     if (!forceConnecting && connectAge < WS_CONNECTING_TIMEOUT_MS) {
+      if (fromVisibility && state.hasReceivedSnapshot && !state.wsDisconnectedAt) {
+        state.wsDisconnectedAt = now;
+      }
+      armWSWatchdog(ws, Math.max(1000, WS_CONNECTING_TIMEOUT_MS - connectAge));
       if (needsSnapshotRefresh) {
         void fetchPublicSnapshot();
       }
@@ -1231,7 +1346,7 @@ function recoverConnectionAfterWake(options = {}) {
     return;
   }
 
-  if (options?.fromVisibility && state.consecutiveSyncFailures === 0) {
+  if (fromVisibility) {
     state.wsDisconnectedAt = now;
   }
   connectWS({ force: true });
@@ -1241,6 +1356,9 @@ function recoverConnectionAfterWake(options = {}) {
 
 function connectWS(options = {}) {
   const force = Boolean(options?.force);
+  if (state.wsPageHidden) {
+    return;
+  }
   if (isBrowserOffline()) {
     updateConnectionBanner();
     return;
@@ -1275,8 +1393,12 @@ function connectWS(options = {}) {
     return;
   }
   state.wsConnection = ws;
+  state.wsPausedOnServer = false;
   state.wsConnectStartedAt = Date.now();
-  armWSWatchdog(ws, WS_CONNECTING_TIMEOUT_MS);
+  acquireLiveWebSocketLock();
+  if (!document.hidden && !state.wsPageHidden) {
+    armWSWatchdog(ws, WS_CONNECTING_TIMEOUT_MS);
+  }
 
   ws.onopen = () => {
     if (state.wsConnection !== ws) return;
@@ -1285,9 +1407,14 @@ function connectWS(options = {}) {
     state.wsReconnectAttempts = 0;
     state.snapshotFallbackTicks = 0;
     state.wsDisconnectedAt = 0;
+    state.wsPausedOnServer = false;
     state.wsLastMessageAt = Date.now();
-    armWSWatchdog(ws);
-    startWSKeepaliveTimer(ws);
+    if (!state.wsPageHidden) {
+      startWSKeepaliveTimer(ws);
+      if (!document.hidden) {
+        armWSWatchdog(ws);
+      }
+    }
     updateConnectionBanner();
   };
 
@@ -1298,7 +1425,17 @@ function connectWS(options = {}) {
     clearWSKeepaliveTimer();
     state.wsLastMessageAt = 0;
     state.wsConnectStartedAt = 0;
+    state.wsPausedOnServer = false;
     state.wsConnection = null;
+    if (state.wsPageHidden) {
+      return;
+    }
+    if (document.hidden) {
+      if (!isBrowserOffline()) {
+        scheduleReconnect();
+      }
+      return;
+    }
     if (state.hasReceivedSnapshot && !state.wsDisconnectedAt) {
       state.wsDisconnectedAt = Date.now();
     }
@@ -1316,7 +1453,7 @@ function connectWS(options = {}) {
 
   ws.onerror = () => {
     if (state.wsConnection !== ws) return;
-    if (!state.hasReceivedSnapshot) {
+    if (!state.hasReceivedSnapshot && !document.hidden && !state.wsPageHidden) {
       clearInitialSnapshotFallbackTimer();
       void fetchPublicSnapshot();
     }
@@ -1339,7 +1476,9 @@ function connectWS(options = {}) {
       state.snapshotFallbackTicks = 0;
       state.wsDisconnectedAt = 0;
       clearWSProbeTimer();
-      armWSWatchdog(ws);
+      if (!document.hidden && !state.wsPageHidden) {
+        armWSWatchdog(ws);
+      }
       if (payload.type === "snapshot") {
         handleSnapshot(payload);
       } else if (payload.type === "node_delta") {
@@ -1492,6 +1631,9 @@ function hasFreshSnapshotData() {
 }
 
 async function fetchPublicSnapshotFallback() {
+  if (document.hidden || state.wsPageHidden) {
+    return;
+  }
   if (isBrowserOffline()) {
     updateConnectionBanner();
     return;
@@ -1513,8 +1655,15 @@ async function fetchPublicSnapshotFallback() {
   await fetchPublicSnapshot();
 }
 
-function startPublicSnapshotFallbackPolling() {
+function stopPublicSnapshotFallbackPolling() {
   if (state.snapshotFallbackTimer) {
+    clearInterval(state.snapshotFallbackTimer);
+    state.snapshotFallbackTimer = null;
+  }
+}
+
+function startPublicSnapshotFallbackPolling() {
+  if (state.snapshotFallbackTimer || document.hidden || state.wsPageHidden) {
     return;
   }
   state.snapshotFallbackTimer = window.setInterval(
@@ -1550,6 +1699,9 @@ function handleSocketSilence(socket) {
     return;
   }
   clearWSWatchdog();
+  if (document.hidden || state.wsPageHidden) {
+    return;
+  }
   if (socket.readyState === WebSocket.OPEN) {
     probeOpenWebSocket(socket);
     return;
@@ -1562,7 +1714,7 @@ function handleSocketSilence(socket) {
 }
 
 function scheduleReconnect() {
-  if (state.wsReconnectTimer || isBrowserOffline()) return;
+  if (state.wsReconnectTimer || isBrowserOffline() || state.wsPageHidden) return;
   const baseDelay = Math.min(
     WS_RECONNECT_MAX_DELAY,
     WS_RECONNECT_BASE_DELAY * Math.pow(2, state.wsReconnectAttempts)
@@ -1570,6 +1722,9 @@ function scheduleReconnect() {
   const jitteredDelay = Math.round(baseDelay * (0.75 + Math.random() * 0.5));
   state.wsReconnectTimer = setTimeout(() => {
     state.wsReconnectTimer = null;
+    if (state.wsPageHidden) {
+      return;
+    }
     if (isBrowserOffline()) {
       updateConnectionBanner();
       return;
@@ -1963,6 +2118,10 @@ function syncRealtimeStatus(nodes) {
 
 function refreshRealtimeStatus() {
   const now = Date.now();
+  if (document.hidden || state.wsPageHidden) {
+    state.lastRealtimeTickAt = now;
+    return;
+  }
   const elapsed = now - state.lastRealtimeTickAt;
   state.lastRealtimeTickAt = now;
   if (elapsed > WAKE_JUMP_THRESHOLD_MS) {
@@ -4191,11 +4350,6 @@ function createCard() {
         <div class="summary-right-line" data-field="summary-uptime"><span class="uptime-label"></span><span class="num"></span></div>
         <div class="summary-right-line" data-field="summary-tests"></div>
       </div>
-      <span class="summary-disclosure" aria-hidden="true">
-        <svg class="summary-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4.25 6.25L8 10L11.75 6.25"></path>
-        </svg>
-      </span>
     </summary>
     <div class="node-details">
       <div class="node-details-inner">
@@ -8389,38 +8543,79 @@ loadTestHistoryCache();
 window.setInterval(refreshRealtimeStatus, 1000);
 startPublicSnapshotFallbackPolling();
 
-// 标签页切回前台时立即提升待刷新的渲染帧并检查连接健康度；
-// 绝不抢先断开仍处于 OPEN 的 socket：仅在未监控或静默超过阈值时发 ping 探活。
+// 标签页切到后台时保持 WebSocket 持续在线并继续接收实时推送（不暂停、不主动断开），
+// 仅停止后台易受节流误伤的超时断连看门狗；切回前台时立即冲刷最新渲染帧并恢复看门狗。
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    suspendWatchdogForHiddenTab();
+    return;
+  }
+  state.wsPageHidden = false;
+  acquireLiveWebSocketLock();
+  state.lastRealtimeTickAt = Date.now();
+  startPublicSnapshotFallbackPolling();
+  flushPendingRender();
+  scheduleRender();
+  recoverConnectionAfterWake({ fromVisibility: true });
+});
+
+document.addEventListener("freeze", () => {
+  pauseWebSocketForProcessFreeze();
+});
+
+document.addEventListener("resume", () => {
   if (document.hidden) {
     return;
   }
+  state.wsPageHidden = false;
+  acquireLiveWebSocketLock();
   state.lastRealtimeTickAt = Date.now();
+  startPublicSnapshotFallbackPolling();
+  flushPendingRender();
   scheduleRender();
-  const ws = state.wsConnection;
-  if (!hasHealthySocket()) {
-    recoverConnectionAfterWake({ fromVisibility: true });
-    return;
-  }
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    if (!state.wsWatchdog || Date.now() - state.wsLastMessageAt > WS_WAKE_PROBE_AGE_MS) {
-      probeOpenWebSocket(ws);
-    }
-  }
-  updateConnectionBanner();
+  recoverConnectionAfterWake({ fromVisibility: true });
 });
 
-// 从同标签页跳转后通过浏览器前进/后退（BFCache）返回时，浏览器会断开缓存中的旧 socket，
-// 需要在 pageshow 立即无缝恢复连接与数据，避免残留断线提示。
+// 仅在关闭页面或同标签页跳转离开时释放共享锁并关闭 socket，使浏览器可保留 BFCache；
+// 切回时在 pageshow 立即无缝恢复连接与数据，避免整页重新加载或闪现断线提示。
+window.addEventListener("pagehide", () => {
+  state.wsPageHidden = true;
+  state.wsPausedOnServer = false;
+  releaseLiveWebSocketLock();
+  clearInitialSnapshotFallbackTimer();
+  clearReconnectTimer();
+  clearWSWatchdog();
+  clearWSProbeTimer();
+  clearWSKeepaliveTimer();
+  stopPublicSnapshotFallbackPolling();
+  const active = state.wsConnection;
+  state.wsConnection = null;
+  state.wsConnectStartedAt = 0;
+  if (
+    active &&
+    (active.readyState === WebSocket.CONNECTING ||
+      active.readyState === WebSocket.OPEN)
+  ) {
+    try {
+      active.close();
+    } catch {
+      // ignore close errors on pagehide
+    }
+  }
+});
+
 window.addEventListener("pageshow", (event) => {
-  if (!event.persisted && (!state.hasReceivedSnapshot || hasHealthySocket())) {
+  if (!event.persisted && !state.wsPageHidden && (!state.hasReceivedSnapshot || hasHealthySocket())) {
     return;
   }
+  state.wsPageHidden = false;
+  acquireLiveWebSocketLock();
   const now = Date.now();
   state.lastRealtimeTickAt = now;
-  if (state.consecutiveSyncFailures === 0) {
-    state.wsDisconnectedAt = now;
-  }
+  state.consecutiveSyncFailures = 0;
+  state.wsDisconnectedAt = now;
+  startPublicSnapshotFallbackPolling();
+  flushPendingRender();
   scheduleRender();
   recoverConnectionAfterWake({
     fromVisibility: true,
@@ -8429,7 +8624,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 window.addEventListener("focus", () => {
-  if (document.hidden || hasHealthySocket()) {
+  if (document.hidden || state.wsPageHidden || hasHealthySocket()) {
     return;
   }
   state.lastRealtimeTickAt = Date.now();

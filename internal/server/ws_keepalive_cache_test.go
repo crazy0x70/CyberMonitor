@@ -575,16 +575,27 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		t.Fatalf("expected content-hashed index-*.js in dist/admin/assets")
 	}
 
-	// 1. Dynamic HTML & public API endpoints stay strictly no-store.
-	for _, path := range []string{"/", "/admin/", "/api/v1/public/snapshot"} {
+	// 1. Dynamic HTML allows BFCache with private revalidation; public API endpoints stay strictly no-store.
+	for _, path := range []string{"/", "/admin/"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s expected 200, got %d", path, rec.Code)
 		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache" {
+			t.Fatalf("GET %s expected Cache-Control='private, no-cache', got %q", path, cc)
+		}
+	}
+	{
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/public/snapshot", nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/public/snapshot expected 200, got %d", rec.Code)
+		}
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-			t.Fatalf("GET %s expected Cache-Control=no-store, got %q", path, cc)
+			t.Fatalf("GET /api/v1/public/snapshot expected Cache-Control=no-store, got %q", cc)
 		}
 	}
 
@@ -868,4 +879,496 @@ func TestWSPublicScopeIgnoresAmbientAdminCookieAndLogout(t *testing.T) {
 	if err := json.Unmarshal(pongRaw, &ctrl); err != nil || ctrl.Type != "pong" {
 		t.Fatalf("expected pong message on public ws, got %q (err=%v)", string(pongRaw), err)
 	}
+}
+
+func TestWSPauseResumeVisibilityLifecycle(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now().Truncate(time.Second)
+	store.nodes["pub-1"] = NodeState{
+		Stats: metrics.NodeStats{
+			NodeID:       "pub-1",
+			Hostname:     "pub-host",
+			PublicIPv4:   "203.0.113.10",
+			AgentVersion: "v1.2.3",
+			CPU:          metrics.CPUInfo{UsagePercent: 10.0},
+		},
+		LastSeen: now,
+	}
+	store.profiles["pub-1"] = &NodeProfile{
+		ServerID: "srv-secret-1",
+		Alias:    "Public Node",
+	}
+	store.nodes["hidden-1"] = NodeState{
+		Stats: metrics.NodeStats{
+			NodeID:   "hidden-1",
+			Hostname: "hidden-host",
+			CPU:      metrics.CPUInfo{UsagePercent: 20.0},
+		},
+		LastSeen: now,
+	}
+	store.profiles["hidden-1"] = &NodeProfile{
+		HideFromDisplay: true,
+		HideFromCR:      true,
+		HideFromAll:     true,
+	}
+
+	webRoot, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub failed: %v", err)
+	}
+	cfg := Config{JWTSecret: "ws-pause-resume-secret"}
+	creds := store.Credentials()
+	adminToken, _, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
+	if err != nil {
+		t.Fatalf("generateToken failed: %v", err)
+	}
+
+	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+	defer hub.CloseAll()
+	publicMux, _, err := newRouteMuxes(routeDeps{
+		cfg:     cfg,
+		store:   store,
+		hub:     hub,
+		webRoot: webRoot,
+	})
+	if err != nil {
+		t.Fatalf("newRouteMuxes failed: %v", err)
+	}
+	srv := httptest.NewServer(publicMux)
+	defer srv.Close()
+
+	pubWSURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?scope=public"
+	visibleConn, _, err := websocket.DefaultDialer.Dial(pubWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial visible public ws failed: %v", err)
+	}
+	defer visibleConn.Close()
+
+	hiddenConn, _, err := websocket.DefaultDialer.Dial(pubWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial hidden public ws failed: %v", err)
+	}
+	defer hiddenConn.Close()
+
+	adminHeader := http.Header{}
+	adminHeader.Set("Authorization", "Bearer "+adminToken)
+	adminWSURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	hiddenAdminConn, _, err := websocket.DefaultDialer.Dial(adminWSURL, adminHeader)
+	if err != nil {
+		t.Fatalf("dial hidden admin ws failed: %v", err)
+	}
+	defer hiddenAdminConn.Close()
+
+	type wsReader struct {
+		msgs chan map[string]any
+		done chan struct{}
+	}
+	startReader := func(conn *websocket.Conn) *wsReader {
+		r := &wsReader{
+			msgs: make(chan map[string]any, 16),
+			done: make(chan struct{}),
+		}
+		go func() {
+			defer close(r.done)
+			for {
+				_, raw, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var out map[string]any
+				if err := json.Unmarshal(raw, &out); err != nil {
+					continue
+				}
+				r.msgs <- out
+			}
+		}()
+		return r
+	}
+	readNext := func(r *wsReader, timeout time.Duration) (map[string]any, bool) {
+		select {
+		case msg := <-r.msgs:
+			return msg, true
+		case <-r.done:
+			return nil, false
+		case <-time.After(timeout):
+			return nil, false
+		}
+	}
+	expectClosed := func(r *wsReader, timeout time.Duration) bool {
+		select {
+		case <-r.done:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+
+	visibleReader := startReader(visibleConn)
+	hiddenReader := startReader(hiddenConn)
+	hiddenAdminReader := startReader(hiddenAdminConn)
+
+	// 1. Drain initial snapshots.
+	for name, r := range map[string]*wsReader{
+		"visible":     visibleReader,
+		"hidden":      hiddenReader,
+		"hiddenAdmin": hiddenAdminReader,
+	} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok || msg["type"] != "snapshot" {
+			t.Fatalf("%s expected initial snapshot, got msg=%v ok=%v", name, msg, ok)
+		}
+	}
+
+	// 2. Pause hidden public and admin clients; verify they are silenced on tick updates & heartbeats.
+	if err := hiddenConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"pause"}`)); err != nil {
+		t.Fatalf("write pause on hiddenConn failed: %v", err)
+	}
+	if err := hiddenAdminConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"visibility","hidden":true}`)); err != nil {
+		t.Fatalf("write visibility hidden=true on hiddenAdminConn failed: %v", err)
+	}
+	// Wait until server readLoop processes the pause frames (verified via ping/pong round-trip).
+	for name, pair := range map[string]struct {
+		conn   *websocket.Conn
+		reader *wsReader
+	}{
+		"hidden":      {hiddenConn, hiddenReader},
+		"hiddenAdmin": {hiddenAdminConn, hiddenAdminReader},
+	} {
+		if err := pair.conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("write ping on %s failed: %v", name, err)
+		}
+		pong, ok := readNext(pair.reader, 2*time.Second)
+		if !ok || pong["type"] != "pong" {
+			t.Fatalf("%s expected pong barrier after pause, got msg=%v ok=%v", name, pong, ok)
+		}
+	}
+
+	store.mu.Lock()
+	n := store.nodes["pub-1"]
+	n.Stats.CPU.UsagePercent = 77.5
+	store.nodes["pub-1"] = n
+	store.mu.Unlock()
+
+	runner := &tickRunner{}
+	t1 := now.Add(time.Second)
+	runner.runOnce(store, hub, t1)
+
+	visSnap, ok := readNext(visibleReader, 2*time.Second)
+	if !ok || visSnap["type"] != "snapshot" {
+		t.Fatalf("visible public client expected updated snapshot, got msg=%v ok=%v", visSnap, ok)
+	}
+	if msg, ok := readNext(hiddenReader, 120*time.Millisecond); ok {
+		t.Fatalf("paused public client must not receive snapshot broadcast, got %v", msg)
+	}
+	if msg, ok := readNext(hiddenAdminReader, 120*time.Millisecond); ok {
+		t.Fatalf("paused admin client must not receive snapshot broadcast, got %v", msg)
+	}
+
+	// Idle heartbeat tick at +15s reaches visible client only.
+	t16 := t1.Add(wsAppHeartbeatInterval)
+	runner.runOnce(store, hub, t16)
+	visHB, ok := readNext(visibleReader, 2*time.Second)
+	if !ok || visHB["type"] != "heartbeat" {
+		t.Fatalf("visible public client expected heartbeat at +15s, got msg=%v ok=%v", visHB, ok)
+	}
+	if msg, ok := readNext(hiddenReader, 120*time.Millisecond); ok {
+		t.Fatalf("paused public client must not receive heartbeat broadcast, got %v", msg)
+	}
+	if msg, ok := readNext(hiddenAdminReader, 120*time.Millisecond); ok {
+		t.Fatalf("paused admin client must not receive heartbeat broadcast, got %v", msg)
+	}
+
+	// 3. Resume both clients -> immediate authoritative snapshot pushed without waiting for tickRunner.
+	if err := hiddenConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resume"}`)); err != nil {
+		t.Fatalf("write resume on hiddenConn failed: %v", err)
+	}
+	if err := hiddenAdminConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"visibility","hidden":false}`)); err != nil {
+		t.Fatalf("write visibility hidden=false on hiddenAdminConn failed: %v", err)
+	}
+
+	resumedPub, ok := readNext(hiddenReader, 2*time.Second)
+	if !ok || resumedPub["type"] != "snapshot" {
+		t.Fatalf("resumed public client expected immediate snapshot, got msg=%v ok=%v", resumedPub, ok)
+	}
+	pubNodes, _ := resumedPub["nodes"].([]any)
+	if len(pubNodes) != 1 {
+		t.Fatalf("resumed public snapshot expected 1 public node, got %d (%v)", len(pubNodes), resumedPub)
+	}
+	pubNodeMap, _ := pubNodes[0].(map[string]any)
+	if _, leaked := pubNodeMap["server_id"]; leaked {
+		t.Fatalf("resumed public snapshot leaked server_id: %v", pubNodeMap)
+	}
+	pubStats, _ := pubNodeMap["stats"].(map[string]any)
+	if _, leaked := pubStats["public_ipv4"]; leaked {
+		t.Fatalf("resumed public snapshot leaked stats.public_ipv4: %v", pubStats)
+	}
+	pubCPU, _ := pubStats["cpu"].(map[string]any)
+	if got, _ := pubCPU["usage_percent"].(float64); got != 77.5 {
+		t.Fatalf("resumed public snapshot expected latest cpu=77.5, got %v", pubCPU["usage_percent"])
+	}
+
+	resumedAdmin, ok := readNext(hiddenAdminReader, 2*time.Second)
+	if !ok || resumedAdmin["type"] != "snapshot" {
+		t.Fatalf("resumed admin client expected immediate snapshot, got msg=%v ok=%v", resumedAdmin, ok)
+	}
+	adminNodes, _ := resumedAdmin["nodes"].([]any)
+	if len(adminNodes) != 2 {
+		t.Fatalf("resumed admin snapshot expected 2 nodes (incl. hidden), got %d", len(adminNodes))
+	}
+	sawSecretServerID := false
+	for _, item := range adminNodes {
+		nodeMap, _ := item.(map[string]any)
+		if nodeMap["server_id"] == "srv-secret-1" {
+			sawSecretServerID = true
+		}
+	}
+	if !sawSecretServerID {
+		t.Fatalf("resumed admin snapshot expected server_id=srv-secret-1, got %v", adminNodes)
+	}
+
+	// 4. Subsequent tick updates flow to resumed clients normally.
+	store.mu.Lock()
+	n2 := store.nodes["pub-1"]
+	n2.Stats.CPU.UsagePercent = 88.0
+	store.nodes["pub-1"] = n2
+	store.mu.Unlock()
+	t17 := t16.Add(time.Second)
+	runner.runOnce(store, hub, t17)
+	for name, r := range map[string]*wsReader{
+		"visible":     visibleReader,
+		"hidden":      hiddenReader,
+		"hiddenAdmin": hiddenAdminReader,
+	} {
+		msg, ok := readNext(r, 2*time.Second)
+		if !ok || msg["type"] != "snapshot" {
+			t.Fatalf("%s expected resumed tick snapshot, got msg=%v ok=%v", name, msg, ok)
+		}
+	}
+
+	// 5. Security redline: paused admin client is still evicted on TokenSalt rotation without leaking a snapshot on resume.
+	if err := hiddenAdminConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"pause"}`)); err != nil {
+		t.Fatalf("write second pause on hiddenAdminConn failed: %v", err)
+	}
+	if err := hiddenAdminConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("write ping barrier on hiddenAdminConn failed: %v", err)
+	}
+	if pong, ok := readNext(hiddenAdminReader, 2*time.Second); !ok || pong["type"] != "pong" {
+		t.Fatalf("expected pong barrier before salt rotation, got msg=%v ok=%v", pong, ok)
+	}
+
+	store.mu.Lock()
+	store.settings.TokenSalt = "rotated-salt-while-paused"
+	store.mu.Unlock()
+
+	if err := hiddenAdminConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resume"}`)); err != nil {
+		t.Fatalf("write resume after salt rotation failed: %v", err)
+	}
+	if !expectClosed(hiddenAdminReader, 2*time.Second) {
+		t.Fatalf("expected stale admin WS to be closed on resume after TokenSalt rotation")
+	}
+	select {
+	case leaked := <-hiddenAdminReader.msgs:
+		t.Fatalf("stale admin WS must not receive any snapshot after TokenSalt rotation, got %v", leaked)
+	default:
+	}
+}
+
+func TestServerHardeningRound1Fixes(t *testing.T) {
+	t.Run("ws scope=admin requires auth on single-port and rejects public-only port", func(t *testing.T) {
+		store := newTestStore(t)
+		now := time.Now().Truncate(time.Second)
+		store.nodes["pub-1"] = NodeState{Stats: metrics.NodeStats{NodeID: "pub-1", Hostname: "pub-host"}, LastSeen: now}
+		store.nodes["hidden-1"] = NodeState{Stats: metrics.NodeStats{NodeID: "hidden-1", Hostname: "hidden-host"}, LastSeen: now}
+		store.profiles["hidden-1"] = &NodeProfile{HideFromDisplay: true, HideFromCR: true, HideFromAll: true}
+
+		webRoot, err := fs.Sub(webFS, "web")
+		if err != nil {
+			t.Fatalf("fs.Sub failed: %v", err)
+		}
+		cfg := Config{JWTSecret: "ws-scope-admin-secret"}
+		creds := store.Credentials()
+		adminToken, _, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
+		if err != nil {
+			t.Fatalf("generateToken failed: %v", err)
+		}
+
+		// Single-port (mode == 2)
+		hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+		defer hub.CloseAll()
+		singleMux, _, err := newRouteMuxes(routeDeps{cfg: cfg, store: store, hub: hub, webRoot: webRoot})
+		if err != nil {
+			t.Fatalf("newRouteMuxes failed: %v", err)
+		}
+		srv := httptest.NewServer(singleMux)
+		defer srv.Close()
+		wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		// Unauthenticated /ws?scope=admin -> 401
+		if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws?scope=admin", nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected unauthenticated /ws?scope=admin -> 401, got err=%v resp=%v", err, resp)
+		}
+		// Revoked/invalid cookie on /ws?scope=admin -> 401 (no silent downgrade to public!)
+		badHeaders := http.Header{}
+		badHeaders.Set("Origin", srv.URL)
+		badHeaders.Set("Cookie", adminSessionCookieName+"=not-a-valid-jwt")
+		if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/ws?scope=admin", badHeaders); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected invalid-cookie /ws?scope=admin -> 401, got err=%v resp=%v", err, resp)
+		}
+		// Valid cookie on /ws?scope=admin -> 101 + admin snapshot (includes hidden-1)
+		okHeaders := http.Header{}
+		okHeaders.Set("Origin", srv.URL)
+		okHeaders.Set("Cookie", adminSessionCookieName+"="+adminToken)
+		adminConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws?scope=admin", okHeaders)
+		if err != nil {
+			t.Fatalf("authenticated /ws?scope=admin dial failed: %v", err)
+		}
+		defer adminConn.Close()
+		_ = adminConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawAdmin, err := adminConn.ReadMessage()
+		if err != nil || !strings.Contains(string(rawAdmin), "hidden-1") {
+			t.Fatalf("expected admin snapshot containing hidden-1, got err=%v raw=%q", err, string(rawAdmin))
+		}
+		// Bare /ws without auth still falls back to public snapshot
+		pubConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws", nil)
+		if err != nil {
+			t.Fatalf("unauthenticated bare /ws fallback failed: %v", err)
+		}
+		defer pubConn.Close()
+		_ = pubConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawPub, err := pubConn.ReadMessage()
+		if err != nil || strings.Contains(string(rawPub), "hidden-1") {
+			t.Fatalf("expected public snapshot excluding hidden-1, got err=%v raw=%q", err, string(rawPub))
+		}
+
+		// Unpaused client sending {"type":"resume"} gets lightweight pong instead of snapshot flood
+		if err := pubConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resume"}`)); err != nil {
+			t.Fatalf("write resume on unpaused client failed: %v", err)
+		}
+		_ = pubConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawResp, err := pubConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read response to unpaused resume failed: %v", err)
+		}
+		var ctrl wsControlMessage
+		if err := json.Unmarshal(rawResp, &ctrl); err != nil || ctrl.Type != "pong" {
+			t.Fatalf("expected pong for unpaused resume, got %q (err=%v)", string(rawResp), err)
+		}
+
+		// Split-mode public port (mode == 0) rejects /ws?scope=admin even with valid admin token
+		splitHub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+		defer splitHub.CloseAll()
+		pubMux, _, err := newRouteMuxes(routeDeps{cfg: cfg, store: store, hub: splitHub, splitMode: true, webRoot: webRoot})
+		if err != nil {
+			t.Fatalf("newRouteMuxes(split) failed: %v", err)
+		}
+		pubSrv := httptest.NewServer(pubMux)
+		defer pubSrv.Close()
+		splitHeaders := http.Header{}
+		splitHeaders.Set("Authorization", "Bearer "+adminToken)
+		if _, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(pubSrv.URL, "http")+"/ws?scope=admin", splitHeaders); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected split public port /ws?scope=admin -> 401, got err=%v resp=%v", err, resp)
+		}
+	})
+
+	t.Run("node id percent-encoding decoded once including behind X-Forwarded-Prefix", func(t *testing.T) {
+		store := newTestStore(t)
+		now := time.Now().Truncate(time.Second)
+		for _, id := range []string{"node%20a", "node%1"} {
+			store.nodes[id] = NodeState{Stats: metrics.NodeStats{NodeID: id, Hostname: id}, LastSeen: now}
+			store.profiles[id] = &NodeProfile{Alias: id}
+		}
+		webRoot, err := fs.Sub(webFS, "web")
+		if err != nil {
+			t.Fatalf("fs.Sub failed: %v", err)
+		}
+		cfg := Config{JWTSecret: "node-escape-secret"}
+		creds := store.Credentials()
+		adminToken, _, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
+		if err != nil {
+			t.Fatalf("generateToken failed: %v", err)
+		}
+		hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
+		mux, _, err := newRouteMuxes(routeDeps{cfg: cfg, store: store, hub: hub, trustedProxyHeaders: true, webRoot: webRoot})
+		if err != nil {
+			t.Fatalf("newRouteMuxes failed: %v", err)
+		}
+		handler := stripForwardedPrefixPath(mux, true)
+
+		for _, tc := range []struct {
+			wireID string
+			wantID string
+		}{
+			{wireID: "node%2520a", wantID: "node%20a"},
+			{wireID: "node%251", wantID: "node%1"},
+		} {
+			// Public history route behind X-Forwarded-Prefix: /cm
+			reqPub := httptest.NewRequest(http.MethodGet, "/cm/api/v1/public/nodes/"+tc.wireID+"/history?range=1h", nil)
+			reqPub.Header.Set("X-Forwarded-Prefix", "/cm")
+			recPub := httptest.NewRecorder()
+			handler.ServeHTTP(recPub, reqPub)
+			if recPub.Code != http.StatusOK {
+				t.Fatalf("public history for %s expected 200, got %d body=%s", tc.wantID, recPub.Code, recPub.Body.String())
+			}
+			var pubResp PublicNodeHistoryResponse
+			if err := json.Unmarshal(recPub.Body.Bytes(), &pubResp); err != nil || pubResp.NodeID != tc.wantID {
+				t.Fatalf("public history expected node_id=%q, got %+v err=%v", tc.wantID, pubResp, err)
+			}
+
+			// Admin profile update route behind X-Forwarded-Prefix: /cm
+			reqAdm := httptest.NewRequest(http.MethodPatch, "/cm/api/v1/admin/nodes/"+tc.wireID, strings.NewReader(`{"alias":"Updated"}`))
+			reqAdm.Header.Set("X-Forwarded-Prefix", "/cm")
+			reqAdm.Header.Set("Authorization", "Bearer "+adminToken)
+			reqAdm.Header.Set("Content-Type", "application/json")
+			recAdm := httptest.NewRecorder()
+			handler.ServeHTTP(recAdm, reqAdm)
+			if recAdm.Code != http.StatusOK {
+				t.Fatalf("admin patch for %s expected 200, got %d body=%s", tc.wantID, recAdm.Code, recAdm.Body.String())
+			}
+		}
+	})
+
+	t.Run("requestExternalHost brackets bare IPv6 literals", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/", nil)
+		req.Header.Set("X-Forwarded-Host", "2001:db8::1")
+		if got := requestExternalHost(req, true); got != "[2001:db8::1]" {
+			t.Fatalf("expected bracketed IPv6 [2001:db8::1], got %q", got)
+		}
+	})
+
+	t.Run("registerAgentAuthToken fails closed when AgentToken is empty", func(t *testing.T) {
+		store := newTestStore(t)
+		store.settings.AgentToken = "   "
+		if tok, apiErr := store.registerAgentAuthToken("node-empty-token", "", time.Now()); apiErr == nil || apiErr.statusCode != http.StatusUnauthorized || tok != "" {
+			t.Fatalf("expected 401 when AgentToken is empty, got tok=%q err=%v", tok, apiErr)
+		}
+	})
+
+	t.Run("hubClient close releases queued scSharedBuf references", func(t *testing.T) {
+		buf := &scSharedBuf{data: []byte(`{"type":"snapshot"}`)}
+		buf.refs.Store(1)
+		c := &hubClient{
+			send: make(chan hubMessage, wsSendQueueSize),
+			done: make(chan struct{}),
+		}
+		if !c.scEnqueue(buf.data, buf, nil, true) {
+			t.Fatalf("expected initial scEnqueue to succeed")
+		}
+		if got := buf.refs.Load(); got != 2 {
+			t.Fatalf("expected refcount=2 after enqueue, got %d", got)
+		}
+		_ = c.close()
+		if got := buf.refs.Load(); got != 1 {
+			t.Fatalf("expected queued buffer released on close (refs=1), got %d", got)
+		}
+		if c.scEnqueue(buf.data, buf, nil, true) {
+			t.Fatalf("expected scEnqueue after close to return false")
+		}
+		if got := buf.refs.Load(); got != 1 {
+			t.Fatalf("expected refcount unchanged at 1 after closed enqueue, got %d", got)
+		}
+		buf.release()
+		if got := buf.refs.Load(); got != 0 {
+			t.Fatalf("expected refcount=0 after owner release, got %d", got)
+		}
+	})
 }

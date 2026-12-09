@@ -173,7 +173,12 @@
               exit 1
             fi
 
-            PREV="$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${COMMIT}^" 2>/dev/null || true)"
+            git fetch --tags --force --quiet 2>/dev/null || true
+            if printf '%s' "${VERSION}" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'; then
+              PREV="$(git describe --tags --match 'v[0-9]*' --exclude '*-*' --abbrev=0 "${COMMIT}^" 2>/dev/null || true)"
+            else
+              PREV="$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${COMMIT}^" 2>/dev/null || true)"
+            fi
             if [ -n "${PREV}" ]; then
               CHANGELOG_LINE="Full Changelog: [${PREV}...${TAG}](https://cnb.cool/${CNB_REPO_SLUG}/-/compare/${PREV}...${TAG})"
             else
@@ -187,6 +192,45 @@
             - Agent: \`${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent:${TAG}\`
             NOTES
             EOF
+
+        - name: docker-login
+          script: docker login -u "${CNB_TOKEN_USER_NAME}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
+
+        - name: docker-build-amd64
+          script: |
+            set -eu
+            TAG="${CNB_BRANCH}"
+            VERSION="${TAG#v}"
+            SERVER_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server"
+            AGENT_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent"
+            docker build \
+              --file Dockerfile \
+              --target release-server-prebuilt \
+              --build-arg "TARGETARCH=amd64" \
+              --build-arg "APT_MIRROR=https://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${SERVER_IMAGE}:${TAG}-linux-amd64" .
+            docker push "${SERVER_IMAGE}:${TAG}-linux-amd64"
+            docker build \
+              --file Dockerfile \
+              --target release-agent-prebuilt \
+              --build-arg "TARGETARCH=amd64" \
+              --build-arg "APT_MIRROR=https://mirrors.aliyun.com" \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "COMMIT=${CNB_COMMIT}" \
+              -t "${AGENT_IMAGE}:${TAG}-linux-amd64" .
+            docker push "${AGENT_IMAGE}:${TAG}-linux-amd64"
+
+        - name: resolve-amd64
+          type: cnb:resolve
+          options:
+            key: docker-amd64
+
+        - name: await-docker-manifest
+          type: cnb:await
+          options:
+            key: docker-manifest-ready
 
         - name: create-release
           if: |
@@ -216,40 +260,6 @@
               - "./release/web-dist.tar.gz"
               - "./release/web-dist.zip"
               - "./release/SHA256SUMS"
-
-        - name: docker-login
-          script: docker login -u "${CNB_TOKEN_USER_NAME}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
-
-        - name: docker-build-amd64
-          script: |
-            set -eu
-            TAG="${CNB_BRANCH}"
-            VERSION="${TAG#v}"
-            SERVER_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/server"
-            AGENT_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/agent"
-            docker build \
-              --file Dockerfile \
-              --target release-server-prebuilt \
-              --build-arg "TARGETARCH=amd64" \
-              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
-              --build-arg "VERSION=${VERSION}" \
-              --build-arg "COMMIT=${CNB_COMMIT}" \
-              -t "${SERVER_IMAGE}:${TAG}-linux-amd64" .
-            docker push "${SERVER_IMAGE}:${TAG}-linux-amd64"
-            docker build \
-              --file Dockerfile \
-              --target release-agent-prebuilt \
-              --build-arg "TARGETARCH=amd64" \
-              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
-              --build-arg "VERSION=${VERSION}" \
-              --build-arg "COMMIT=${CNB_COMMIT}" \
-              -t "${AGENT_IMAGE}:${TAG}-linux-amd64" .
-            docker push "${AGENT_IMAGE}:${TAG}-linux-amd64"
-
-        - name: resolve-amd64
-          type: cnb:resolve
-          options:
-            key: docker-amd64
 
     - name: docker-arm64
       runner:
@@ -307,7 +317,7 @@
               --file Dockerfile \
               --target release-server-prebuilt \
               --build-arg "TARGETARCH=arm64" \
-              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "APT_MIRROR=https://mirrors.aliyun.com" \
               --build-arg "VERSION=${VERSION}" \
               --build-arg "COMMIT=${CNB_COMMIT}" \
               -t "${SERVER_IMAGE}:${TAG}-linux-arm64" .
@@ -316,7 +326,7 @@
               --file Dockerfile \
               --target release-agent-prebuilt \
               --build-arg "TARGETARCH=arm64" \
-              --build-arg "APT_MIRROR=http://mirrors.aliyun.com" \
+              --build-arg "APT_MIRROR=https://mirrors.aliyun.com" \
               --build-arg "VERSION=${VERSION}" \
               --build-arg "COMMIT=${CNB_COMMIT}" \
               -t "${AGENT_IMAGE}:${TAG}-linux-arm64" .
@@ -390,3 +400,8 @@
             platforms:
               - linux/amd64
               - linux/arm64
+
+        - name: resolve-docker-manifest
+          type: cnb:resolve
+          options:
+            key: docker-manifest-ready

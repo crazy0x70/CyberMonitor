@@ -9,7 +9,12 @@ runtime_gid=""
 case "${RUNTIME_USER}" in
 	*:*) runtime_gid="${RUNTIME_USER#*:}" ;;
 esac
-runtime_owner="${runtime_uid}:${runtime_gid:-${runtime_uid}}"
+if [ -n "${runtime_gid}" ]; then
+	runtime_owner="${runtime_uid}:${runtime_gid}"
+else
+	runtime_primary_gid="$(id -g "${runtime_uid}" 2>/dev/null || printf '%s' "${runtime_uid}")"
+	runtime_owner="${runtime_uid}:${runtime_primary_gid}"
+fi
 
 if [ "${1:-}" = "docker-recreate-helper" ]; then
 	exec "${BINARY_PATH}" "$@"
@@ -140,6 +145,14 @@ if [ "${CM_ENABLE_DOCKER_UPDATE:-0}" = "1" ] && [ -S "${socket}" ]; then
 	if [ "${added_group}" != "1" ] && [ -n "${gid}" ]; then
 		exec_user="${runtime_uid}:${gid}"
 	fi
+	sock_mode="$(stat -c '%a' "${socket}" 2>/dev/null || true)"
+	case "${sock_mode}" in
+		[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7])
+			if [ "$(( (0${sock_mode} & 060) != 060 && (0${sock_mode} & 006) != 006 ))" -eq 1 ]; then
+				echo "警告: ${socket} 权限为 ${sock_mode}（组用户不可读写），降权运行用户 ${exec_user} 将无法调用 Docker API；请修正宿主机 docker.sock 组权限或设置 CM_RUNTIME_USER=root" >&2
+			fi
+			;;
+	esac
 fi
 
 if command -v gosu >/dev/null 2>&1; then

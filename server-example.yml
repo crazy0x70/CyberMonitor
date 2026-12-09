@@ -1,31 +1,78 @@
+# CyberMonitor Server Docker Compose 示例配置
+#
+# 快速启动（默认拉取 latest，也可通过 CM_VERSION 指定版本）：
+#   docker compose -f server-example.yml up -d
+#   CM_VERSION=v1.0.1 docker compose -f server-example.yml up -d
+#
+# 首次启动后查看初始管理员凭据与随机后台路径：
+#   docker logs cyber-monitor-server
+#   grep -o '"admin_path": *"[^"]*"' ./data/state.json
+
 services:
   server:
-    # 示例：CM_VERSION=v1.0.0 docker compose -f server-example.yml up -d
-    # 中国大陆加速镜像：docker.cnb.cool/crazy0x70/cybermonitor/server:${CM_VERSION:?set CM_VERSION}
-    image: ghcr.io/crazy0x70/cyber-monitor-server:${CM_VERSION:?set CM_VERSION}
+    # 镜像来源（按需保留一行；中国大陆服务器可注释 GHCR 行并取消注释 CNB 加速镜像行）
+    image: ghcr.io/crazy0x70/cyber-monitor-server:${CM_VERSION:-latest}
+    # image: docker.cnb.cool/crazy0x70/cybermonitor/server:${CM_VERSION:-latest}
+
     container_name: cyber-monitor-server
     restart: always
     network_mode: bridge
+
     ports:
-      # 管理后台端口（Admin API / 管理后台页面）
+      # 默认单端口模式：展示页 / 管理后台 / WebSocket / Agent gRPC 与 HTTP 共用 25012
       - "25012:25012"
-      # 展示接口端口（Agent 上报 / Agent gRPC / Public API / Public WS）
-      # 如需分离管理端与展示接口，请同时取消下一行注释，并设置 CM_PUBLIC_LISTEN=25013。
+      # 双端口硬隔离模式（可选）：如需将公开展示页与 Agent 接入分离至独立端口，
+      # 请同时取消下面端口映射与环境变量 CM_PUBLIC_LISTEN 的注释（25012 将仅开放管理后台）
       # - "25013:25013"
+
     environment:
-      # 可选：监听地址（默认 :25012；管理端与未拆分时的展示页共用此地址）。
+      # -------------------- 基础网络与存储 --------------------
+      # 容器时区（默认 UTC；国内建议取消注释设为 Asia/Shanghai）
+      # TZ: "Asia/Shanghai"
+
+      # 管理端监听地址（未开启拆分时，同时承载公开展示页与 Agent 接入，默认 ":25012"）
       # CM_LISTEN: ":25012"
-      # 可选：启用“硬隔离”模式后，展示页与管理后台分别监听不同端口。
-      # 例如：CM_PUBLIC_LISTEN=25013
-      # 新版 Agent 默认优先尝试 gRPC；如果前置代理不支持 HTTP/2 / h2c，会自动回退到 HTTP。
-      CM_PUBLIC_LISTEN: "${CM_PUBLIC_LISTEN:-}"
-      CM_DATA_DIR: /data
-      # 可选：通过 Nginx / Caddy 等反向代理对外提供服务时设为 "true"，以信任 X-Forwarded-* 请求头。
-      # CM_TRUST_PROXY_HEADERS: "false"
-      # 管理后台 Docker 一键更新需要显式 opt-in；挂载 docker.sock 并确认风险后再改为 "1"。
+
+      # 公开展示页与 Agent 独立监听地址（可选，启用硬隔离模式时取消注释并开放上方 25013 端口）
+      # Agent 优先尝试 gRPC，前置代理不支持 HTTP/2 / h2c 时自动回退 HTTP
+      # CM_PUBLIC_LISTEN: ":25013"
+
+      # 配置与嵌入式 TSDB 历史数据存储目录
+      CM_DATA_DIR: "/data"
+
+      # 反向代理信任开关：前置 Nginx / Caddy / Cloudflare 等反代时取消注释，信任 X-Forwarded-* 头
+      # CM_TRUST_PROXY_HEADERS: "true"
+
+      # -------------------- 首次启动初始化参数 --------------------
+      # 以下参数仅在首次初始化（/data/state.json 不存在）时生效；落盘后可在管理后台随时修改
+      # CM_ADMIN_USER: "admin"
+      # CM_ADMIN_PASS: "ChangeMe_StrongPassword_123"
+      # CM_ADMIN_PATH: "/admin"
+      # CM_AGENT_TOKEN: "replace-with-your-bootstrap-agent-token"
+      # CM_JWT_SECRET: "replace-with-your-random-jwt-secret"
+
+      # -------------------- 更新源与后台一键更新 --------------------
+      # 版本检查与更新下载源：auto（默认，自动回退）| cnb（国内加速）| github
+      # CM_MIRROR: "cnb"
+
+      # 管理后台 Docker 容器一键重建更新开关（默认 "0" 关闭）
+      # 如需启用，请改为 "1" 并同步取消下方 /var/run/docker.sock 挂载注释
       CM_ENABLE_DOCKER_UPDATE: "0"
+
+      # 自定义宿主机 Docker Socket 路径（默认 "/var/run/docker.sock"）
+      # CM_DOCKER_SOCKET: "/var/run/docker.sock"
+
+      # -------------------- 运行权限与内存调优 --------------------
+      # 容器内运行用户（默认降权至 "cm"，也可指定 "root" 或 "1000:1000"）
+      # CM_RUNTIME_USER: "cm"
+
+      # Go GC 软内存上限（镜像默认 "300MiB"，超大规模节点场景可按需调大）
+      # GOMEMLIMIT: "300MiB"
+
     volumes:
+      # 持久化配置、节点档案、告警规则与嵌入式 TSDB 时序数据
       - ./data:/data
-      # 管理后台 Docker 一键更新需要访问 docker.sock；启用前确认宿主机控制风险，并设置：
-      # CM_ENABLE_DOCKER_UPDATE: "1"
+
+      # 管理后台 Docker 一键重建更新（可选）：
+      # 启用前请确认挂载 docker.sock 等同授予宿主机 Docker 控制权限，并设置上方 CM_ENABLE_DOCKER_UPDATE: "1"
       # - /var/run/docker.sock:/var/run/docker.sock

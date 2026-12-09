@@ -38,18 +38,35 @@ curl -fsSL https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-cl
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-click.ps1'))) install-server -Mirror cnb
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-click.ps1'))) `
+  install-server `
+  -Mirror cnb
 ```
 
-**Docker**（免登录拉取，Compose 见 [server-example.yml](./server-example.yml)）
+**Docker Run**（免登录拉取 CNB 加速镜像）
 
 ```bash
-docker run -d --name cyber-monitor-server --restart=always \
-  -p 25012:25012 -v "$PWD/data:/data" \
+docker run -d \
+  --name cyber-monitor-server \
+  --restart always \
+  -p 25012:25012 \
+  -v "$PWD/data:/data" \
+  -e TZ=Asia/Shanghai \
+  -e CM_MIRROR=cnb \
   docker.cnb.cool/crazy0x70/cybermonitor/server:latest
 
-docker logs cyber-monitor-server                                 # 查看初始账号与一次性密码
-sudo grep -o '"admin_path": *"[^"]*"' data/state.json            # 查看随机管理后台路径
+# 查看首次生成的管理员账号与一次性密码
+docker logs cyber-monitor-server
+# 查看随机管理后台访问路径
+sudo grep -o '"admin_path": *"[^"]*"' data/state.json
+```
+
+**Docker Compose**（所有可选参数均已预置注释，见 [server-example.yml](./server-example.yml)，按需取消注释即可）
+
+```bash
+curl -fsSLO https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/server-example.yml
+# 如需使用 CNB 加速镜像或自定义端口/初始化凭据，编辑 server-example.yml 取消对应行注释
+docker compose -f server-example.yml up -d
 ```
 
 ### 2. 接入监控节点（Agent）
@@ -60,24 +77,50 @@ sudo grep -o '"admin_path": *"[^"]*"' data/state.json            # 查看随机�
 
 ```bash
 curl -fsSL https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-click.sh \
-  | bash -s -- install-agent --mirror cnb --server-url 'http://YOUR_SERVER:25012' --agent-token 'YOUR_TOKEN'
+  | bash -s -- install-agent \
+    --mirror cnb \
+    --server-url 'http://YOUR_SERVER:25012' \
+    --agent-token 'YOUR_TOKEN'
 ```
 
 **Windows（管理员 PowerShell）**
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-click.ps1'))) install-agent -Mirror cnb `
-  -ServerUrl 'http://YOUR_SERVER:25012' -AgentToken 'YOUR_TOKEN'
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/scripts/one-click.ps1'))) `
+  install-agent `
+  -Mirror cnb `
+  -ServerUrl 'http://YOUR_SERVER:25012' `
+  -AgentToken 'YOUR_TOKEN'
 ```
 
-**Docker（Linux 宿主机）**（Compose 与 SMART 权限见 [agent-example.yml](./agent-example.yml)）
+**Docker Run（Linux 宿主机）**
 
 ```bash
-docker run -d --name cyber-monitor-agent --restart=always \
-  --net=host --pid=host -v /:/host:ro \
-  -e CM_SERVER_URL='http://YOUR_SERVER:25012' -e CM_AGENT_TOKEN='YOUR_TOKEN' \
+docker run -d \
+  --name cyber-monitor-agent \
+  --restart always \
+  --network host \
+  --pid host \
+  -v /:/host:ro,rslave \
+  -v /proc:/host/proc:ro \
+  -v /sys:/host/sys:ro \
+  -v /etc:/host/etc:ro \
+  -e TZ=Asia/Shanghai \
+  -e CM_MIRROR=cnb \
+  -e CM_SERVER_URL='http://YOUR_SERVER:25012' \
+  -e CM_AGENT_TOKEN='YOUR_TOKEN' \
   docker.cnb.cool/crazy0x70/cybermonitor/agent:latest
+```
+
+**Docker Compose（Linux 宿主机）**（全部可选参数与硬盘 SMART 权限均已预置注释，见 [agent-example.yml](./agent-example.yml)）
+
+```bash
+curl -fsSLO https://cnb.cool/crazy0x70/CyberMonitor/-/git/raw/main/agent-example.yml
+# 如需使用 CNB 加速镜像或开启硬盘 SMART，编辑 agent-example.yml 取消对应行注释
+CM_SERVER_URL='http://YOUR_SERVER:25012' \
+CM_AGENT_TOKEN='YOUR_TOKEN' \
+docker compose -f agent-example.yml up -d
 ```
 
 > 固定节点身份或重装系统恢复历史数据：追加 `--node-id` / `-NodeId` / `-e CM_NODE_ID`；已安装宿主机原地重绑可将子命令换为 `reconnect-agent --node-id 'YOUR_NODE_ID' --agent-token 'YOUR_TOKEN'`。
@@ -121,7 +164,7 @@ curl -fsSL "$SCRIPT" | bash -s -- uninstall-server --keep-data  # 卸载服务�
 | `-reset-password` | — | `false` | 重置管理员密码并打印新凭据后退出 |
 | `-version` | — | `false` | 输出版本信息后退出 |
 
-> **Docker / 更新变量（通用）**：`CM_MIRROR`（`auto` / `cnb` / `github`）、`CM_DEPLOY_MODE`（`docker` / `binary`）、`CM_ENABLE_DOCKER_UPDATE`（设为 `1` 并挂载 `/var/run/docker.sock` 开启容器重建更新）、`CM_DOCKER_SOCKET`、`CM_RUNTIME_USER`（默认 `cm`，SMART 采集需 `root`）、`CM_CONTAINER_ID`。
+> **Docker / 运行时变量（通用）**：`TZ`（时区，如 `Asia/Shanghai`）、`GOMEMLIMIT`（Go GC 软上限，镜像默认 `300MiB`）、`CM_MIRROR`（`auto` / `cnb` / `github`）、`CM_DEPLOY_MODE`（`docker` / `binary`）、`CM_ENABLE_DOCKER_UPDATE`（设为 `1` 并挂载 `/var/run/docker.sock` 开启容器重建更新）、`CM_DOCKER_SOCKET`、`CM_RUNTIME_USER`（默认 `cm`，SMART 采集需 `root`）、`CM_CONTAINER_ID`。
 
 ### Agent 参数与环境变量
 
@@ -139,6 +182,7 @@ curl -fsSL "$SCRIPT" | bash -s -- uninstall-server --keep-data  # 卸载服务�
 | `-disable-update` | `CM_DISABLE_UPDATE` | `false` | 禁止远程自动更新 |
 | `-host-root` | `CM_HOST_ROOT` | `/host` | Docker 宿主机根目录挂载点 |
 | `-node-id-file` / `-agent-token-file` | `CM_NODE_ID_FILE` / `CM_AGENT_TOKEN_FILE` | — | 可选：旧版文件凭据兼容 |
+| `-version` | — | `false` | 输出版本信息后退出 |
 
 </details>
 
@@ -177,7 +221,7 @@ server {
 
 1. **忘记密码**：停止服务后执行 `sudo /opt/CyberMonitor/cyber-monitor-server -reset-password -data-dir /opt/CyberMonitor/data` 再重启。
 2. **ICMP 无延迟**：需 `root` 或 `CAP_NET_RAW` 能力，非特权环境请改用 TCP 探测。
-3. **Docker 采集硬盘 SMART**：参考 [agent-example.yml](./agent-example.yml) 挂载 `/dev:/dev:ro`、设 `CM_RUNTIME_USER=root` 并授予 `SYS_RAWIO`（NVMe 另需 `SYS_ADMIN`）。
+3. **Docker 采集硬盘 SMART**：参考 [agent-example.yml](./agent-example.yml) 中已写好的注释块，取消注释 `user: "0:0"`、`CM_RUNTIME_USER: "root"`、`cap_add`（`SYS_RAWIO`，NVMe 另需 `SYS_ADMIN`）以及 `devices` 磁盘映射（如 `/dev/sda:/dev/sda`、`/dev/nvme0:/dev/nvme0`；多盘自动发现亦可改用 `/dev:/dev:ro` + `device_cgroup_rules`）。
 4. **通知报内网地址被拒绝**：SSRF 策略默认拦截内网/保留网段（含 fake-ip 代理），在对应通知渠道抽屉开启 **允许内网地址** 即可。
 5. **服务端迁移**：完整迁移请直接复制整个 `data/` 目录；后台 **导出配置** 会脱敏清除密钥，导入后需补全渠道密钥再启用。
 

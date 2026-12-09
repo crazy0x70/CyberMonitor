@@ -1007,6 +1007,7 @@ export default function ServerManagement({
   const [nodeRulesBaseline, setNodeRulesBaseline] = useState<AlertRule[] | null>(null);
   // 共享规则抽屉的当前编辑对象（新增时为预设草稿）。
   const [nodeRuleForm, setNodeRuleForm] = useState<AlertRuleDraft | null>(null);
+  const [nodeRuleDrawerDirty, setNodeRuleDrawerDirty] = useState(false);
   const formInitializationKeyRef = useRef("");
   const formBaselineSignatureRef = useRef("");
   const formSourceSignatureRef = useRef("");
@@ -1272,11 +1273,12 @@ export default function ServerManagement({
     (form && formBaselineSignatureRef.current && currentFormSignature !== formBaselineSignatureRef.current) ||
       nodeRulesDirty,
   );
+  const hasUnsavedEditorChanges = isEditingDraftDirty || Boolean(nodeRuleForm && nodeRuleDrawerDirty);
   const editorBusy = saving || deleting || refreshing || refreshingAgentUpdate || updatingAgent;
   const editorInputDisabled = editorBusy || sourceConflict;
   const quotaEmpty = !form?.trafficLimitValue.trim();
 
-  useDirtyNotification(onDirtyChange, isEditingDraftDirty);
+  useDirtyNotification(onDirtyChange, hasUnsavedEditorChanges);
 
   useEffect(
     () => () => {
@@ -1321,6 +1323,7 @@ export default function ServerManagement({
       setSourceConflict(false);
       setNodeRules(null);
       setNodeRuleForm(null);
+      setNodeRuleDrawerDirty(false);
       setNodeRulesBaseline(null);
       formInitializationKeyRef.current = "";
       formBaselineSignatureRef.current = "";
@@ -1343,6 +1346,7 @@ export default function ServerManagement({
       // A-01 步骤 3（D-08）：规则草稿以打开抽屉时的服务端规则为基线。
       setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
       setNodeRuleForm(null);
+      setNodeRuleDrawerDirty(false);
       setNodeRulesBaseline(settings?.alert_rules ?? []);
       formInitializationKeyRef.current = nextKey;
       formBaselineSignatureRef.current = nextDraftSignature;
@@ -1352,8 +1356,8 @@ export default function ServerManagement({
     if (formSourceSignatureRef.current === nextSourceSignature || saving || deleting) {
       return;
     }
-    if (isEditingDraftDirty) {
-      if (currentDraftMatchesIncoming && !nodeRulesDirty) {
+    if (hasUnsavedEditorChanges) {
+      if (currentDraftMatchesIncoming && !nodeRulesDirty && !nodeRuleForm && !nodeRuleDrawerDirty) {
         formBaselineSignatureRef.current = nextDraftSignature;
         formSourceSignatureRef.current = nextSourceSignature;
         setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
@@ -1367,12 +1371,16 @@ export default function ServerManagement({
       return;
     }
     setForm(nextForm);
-    setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
-    setNodeRulesBaseline(settings?.alert_rules ?? []);
+    if (!nodeRuleForm) {
+      setNodeRules((settings?.alert_rules ?? []).map(makeRuleDraft));
+      setNodeRulesBaseline(settings?.alert_rules ?? []);
+    }
     setSourceConflict(false);
     formBaselineSignatureRef.current = nextDraftSignature;
-    formSourceSignatureRef.current = nextSourceSignature;
-  }, [currentFormSignature, deleting, editingNode, editingNodeId, isEditingDraftDirty, nodeRulesDirty, saving, settings?.alert_rules, testCatalog, testCatalogSignature]);
+    formSourceSignatureRef.current = nodeRuleForm
+      ? formSourceSignature(nextForm, testCatalogSignature, JSON.stringify(nodeRulesBaseline ?? []))
+      : nextSourceSignature;
+  }, [currentFormSignature, deleting, editingNode, editingNodeId, hasUnsavedEditorChanges, nodeRuleDrawerDirty, nodeRuleForm, nodeRulesBaseline, nodeRulesDirty, saving, settings?.alert_rules, testCatalog, testCatalogSignature]);
 
   const reloadLatestNodeDraft = () => {
     if (!editingNode || editorBusy) {
@@ -1385,6 +1393,7 @@ export default function ServerManagement({
     setNodeRules(alertRules.map(makeRuleDraft));
     setNodeRulesBaseline(alertRules);
     setNodeRuleForm(null);
+    setNodeRuleDrawerDirty(false);
     setSourceConflict(false);
     formBaselineSignatureRef.current = nextDraftSignature;
     formSourceSignatureRef.current = formSourceSignature(
@@ -1488,7 +1497,7 @@ export default function ServerManagement({
     if (!force && editorBusy) {
       return;
     }
-    if (!force && isEditingDraftDirty) {
+    if (!force && hasUnsavedEditorChanges) {
       toast.warning("节点配置有未保存修改，请先保存或使用放弃修改。");
       return;
     }
@@ -1817,6 +1826,7 @@ export default function ServerManagement({
 
   const closeNodeRuleDrawer = () => {
     setNodeRuleForm(null);
+    setNodeRuleDrawerDirty(false);
     const { scrollTop, trigger } = nodeRuleDrawerReturnRef.current;
     requestAnimationFrame(() => {
       const body = nodeDrawerBodyRef.current;
@@ -3864,6 +3874,7 @@ export default function ServerManagement({
                 ? () => removeNodeRuleDraft(nodeRuleForm)
                 : undefined
             }
+            onDirtyChange={setNodeRuleDrawerDirty}
             onClose={closeNodeRuleDrawer}
           />
         );

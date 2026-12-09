@@ -336,11 +336,17 @@ type hubClient struct {
 	conn                    *websocket.Conn
 	variant, adminTokenSalt string
 	adminExpiresAt          time.Time
+	paused                  atomic.Bool
+	stateMu                 sync.Mutex
+	lastSnapSeq             uint64
+	resumeWinStart          time.Time
+	resumeWinCount          int
 	mu                      sync.Mutex
 	send                    chan hubMessage
 	done                    chan struct{}
 	once                    sync.Once
 	onClose                 func()
+	onResume                func(*hubClient, bool) bool
 }
 type loginAttempt struct {
 	failCount, inFlight          int
@@ -487,7 +493,7 @@ type scSnapshotCache struct {
 }
 type scTickResult struct {
 	adminBuf, publicBuf                                                         *scSharedBuf
-	adminHash, publicHash                                                       uint64
+	adminHash, publicHash, snapSeq                                              uint64
 	tokenSalt                                                                   string
 	hasHistory, needReconcile, graceElapsed, needOffline, needAlerts, needRules bool
 }
@@ -1134,7 +1140,13 @@ func restartServerSelfWithRollback() error {
 }
 func Run(ctx context.Context, cfg Config) error {
 	var restart atomic.Bool
-	return cmp.Or(runServer(ctx, cfg, &restart), scWhenE(restart.Load(), restartServerSelfWithRollback))
+	if err := runServer(ctx, cfg, &restart); err != nil {
+		return err
+	}
+	if restart.Load() {
+		return restartServerSelfWithRollback()
+	}
+	return nil
 }
 func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) error {
 	cfg.Addr, cfg.DataDir = cmp.Or(cfg.Addr, ":25012"), cmp.Or(cfg.DataDir, cmdutil.DefaultDataDir())
@@ -1181,7 +1193,7 @@ func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) e
 		settings = scDo(&err, func() (Settings, error) { return mergeSettings(persisted.Settings, settings) })
 	})
 	persisted = applyPersistedDataDefaults(persisted)
-	persisted.Settings, persisted.PendingHistoryDeletes, cfg.JWTSecret = settings, slices.Clone(persisted.PendingHistoryDeletes), cmp.Or(settings.AuthToken, cfg.JWTSecret)
+	persisted.Settings, persisted.PendingHistoryDeletes, cfg.JWTSecret = settings, slices.Clone(persisted.PendingHistoryDeletes), scDefaultedTrim(settings.AuthToken, scTrim(cfg.JWTSecret))
 	scDoE(&err, func() error { return ensureServerIDsForProfiles(persisted.Profiles, persisted.Nodes) })
 	scDoE(&err, func() error {
 		return wrapDataPathError("写入持久化数据失败", dataPath, savePersistedData(dataPath, persisted))
@@ -1338,9 +1350,18 @@ func (t *tickRunner) runOnce(store *Store, hub *Hub, now time.Time) {
 		store.sweepExpiredAgentRateWindows(now)
 		t.lastRateSweep = now
 	}
-	aCnt, pCnt := hub.ClientCounts()
+	aAct, pAct, aTot := hub.ActiveClientCounts()
 	var hb []byte
-	res := store.scTickInspect(now, time.Now(), aCnt > 0, pCnt > 0, t.scLastAdminHash, t.scLastPublicHash, t.scHasAdminHash, t.scHasPublicHash)
+	res := store.scTickInspect(now, time.Now(), aAct > 0, pAct > 0, t.scLastAdminHash, t.scLastPublicHash, t.scHasAdminHash, t.scHasPublicHash)
+	if aAct == 0 {
+		t.scHasAdminHash = false
+		if aTot > 0 {
+			hub.EvictStaleAdminClients(res.tokenSalt, now)
+		}
+	}
+	if pAct == 0 {
+		t.scHasPublicHash = false
+	}
 	scWhen(res.hasHistory, func() {
 		store.FlushResourceHistory(now)
 		store.ReconcileResourceHistoryRetention()
@@ -1351,18 +1372,18 @@ func (t *tickRunner) runOnce(store *Store, hub *Hub, now time.Time) {
 			return
 		}
 		if !*hasHash || hash != *lastHash {
-			scWhen(buf != nil, func() { hub.scBroadcastBuf(buf.data, buf, variant, salt) })
+			scWhen(buf != nil, func() { hub.scBroadcastBufSeq(buf.data, buf, res.snapSeq, variant, salt) })
 			*lastHash, *hasHash, *lastAt = hash, true, now
 		} else if lastAt.IsZero() || now.Before(*lastAt) {
 			*lastAt = now
 		} else if now.Sub(*lastAt) >= wsAppHeartbeatInterval {
 			scWhen(hb == nil, func() { hb = marshalWSControlMessage("heartbeat", now) })
-			hub.scBroadcastBuf(hb, nil, variant, salt)
+			hub.scBroadcastBufSeq(hb, nil, 0, variant, salt)
 			*lastAt = now
 		}
 	}
-	push(aCnt > 0, res.adminHash, &t.scLastAdminHash, &t.scHasAdminHash, &t.lastAdminBroadcastAt, res.adminBuf, adminVariant, res.tokenSalt)
-	push(pCnt > 0, res.publicHash, &t.scLastPublicHash, &t.scHasPublicHash, &t.lastPublicBroadcastAt, res.publicBuf, publicVariantBalanced, "")
+	push(aAct > 0, res.adminHash, &t.scLastAdminHash, &t.scHasAdminHash, &t.lastAdminBroadcastAt, res.adminBuf, adminVariant, res.tokenSalt)
+	push(pAct > 0, res.publicHash, &t.scLastPublicHash, &t.scHasPublicHash, &t.lastPublicBroadcastAt, res.publicBuf, publicVariantBalanced, "")
 	store.scPersistIf(res.needReconcile && store.reconcileProfiles(now))
 	if !res.graceElapsed {
 		return
@@ -1963,16 +1984,18 @@ func broadcastStoreSnapshot(hub *Hub, store *Store) {
 	if hub == nil || store == nil {
 		return
 	}
-	aCnt, pCnt := hub.ClientCounts()
-	if aCnt == 0 && pCnt == 0 {
+	aAct, pAct, aTot := hub.ActiveClientCounts()
+	if aAct == 0 && pAct == 0 {
+		scWhen(aTot > 0, func() { hub.EvictStaleAdminClients(store.Credentials().TokenSalt, time.Now()) })
 		return
 	}
 	now := time.Now()
-	res := store.scTickInspect(now, now, aCnt > 0, pCnt > 0, 0, 0, false, false)
+	res := store.scTickInspect(now, now, aAct > 0, pAct > 0, 0, 0, false, false)
 	defer res.publicBuf.release()
 	defer res.adminBuf.release()
-	scWhen(pCnt > 0 && res.publicBuf != nil, func() { hub.scBroadcastBuf(res.publicBuf.data, res.publicBuf, publicVariantBalanced, "") })
-	scWhen(aCnt > 0 && res.adminBuf != nil, func() { hub.scBroadcastBuf(res.adminBuf.data, res.adminBuf, adminVariant, res.tokenSalt) })
+	scWhen(aAct == 0 && aTot > 0, func() { hub.EvictStaleAdminClients(res.tokenSalt, now) })
+	scWhen(pAct > 0 && res.publicBuf != nil, func() { hub.scBroadcastBufSeq(res.publicBuf.data, res.publicBuf, res.snapSeq, publicVariantBalanced, "") })
+	scWhen(aAct > 0 && res.adminBuf != nil, func() { hub.scBroadcastBufSeq(res.adminBuf.data, res.adminBuf, res.snapSeq, adminVariant, res.tokenSalt) })
 }
 func normalizeHistoryEntry(e *TestHistoryEntry) {
 	if e == nil {
@@ -2206,15 +2229,68 @@ func (c *hubClient) writeMsg(msg hubMessage, ping bool) error {
 	}
 	return c.conn.WriteMessage(websocket.TextMessage, msg.payload)
 }
+func (c *hubClient) drainSend() {
+	if c == nil {
+		return
+	}
+	for {
+		select {
+		case m := <-c.send:
+			m.buf.release()
+		default:
+			return
+		}
+	}
+}
 func (c *hubClient) close() error {
 	if c == nil {
 		return nil
 	}
 	c.once.Do(func() {
 		close(c.done)
+		c.drainSend()
 		scWhen(c.onClose != nil, func() { c.onClose() })
 	})
 	return scWhenE(c.conn != nil, func() error { return c.conn.Close() })
+}
+func (c *hubClient) pause() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.paused.Store(true)
+	c.stateMu.Unlock()
+}
+func (c *hubClient) resume(hub *Hub) {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	wasPaused := c.paused.Load()
+	now := time.Now()
+	needSnap := false
+	if wasPaused {
+		if c.resumeWinStart.IsZero() || now.Sub(c.resumeWinStart) >= time.Second {
+			c.resumeWinStart, c.resumeWinCount = now, 0
+		}
+		if c.resumeWinCount < 4 {
+			c.resumeWinCount++
+			needSnap = true
+		}
+	}
+	remove := false
+	if c.onResume != nil {
+		remove = c.onResume(c, needSnap)
+	} else if !wasPaused || !needSnap {
+		c.enqueueNonBlocking(marshalWSControlMessage("pong", now))
+	}
+	if !remove && wasPaused {
+		c.paused.Store(false)
+	}
+	c.stateMu.Unlock()
+	if remove && hub != nil {
+		hub.removeClient(c)
+	}
 }
 func (c *hubClient) scEnqueue(payload []byte, buf *scSharedBuf, prepared *websocket.PreparedMessage, dropOldest bool) bool {
 	if c == nil {
@@ -2239,7 +2315,13 @@ func (c *hubClient) scEnqueue(payload []byte, buf *scSharedBuf, prepared *websoc
 		case <-c.done:
 			return drop()
 		case c.send <- msg:
-			return true
+			select {
+			case <-c.done:
+				c.drainSend()
+				return false
+			default:
+				return true
+			}
 		default:
 			if !dropOldest {
 				return drop()
@@ -2256,17 +2338,17 @@ func (c *hubClient) scEnqueue(payload []byte, buf *scSharedBuf, prepared *websoc
 }
 func (c *hubClient) enqueueNonBlocking(p []byte) bool { return c.scEnqueue(p, nil, nil, false) }
 func (h *Hub) Add(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte) (*hubClient, error) {
-	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, nil)
+	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, 0, nil)
 }
 func (h *Hub) AddWithOnClose(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte, onClose func()) (*hubClient, error) {
-	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, onClose)
+	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, 0, onClose)
 }
-func (h *Hub) scAddBufWithOnClose(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte, buf *scSharedBuf, onClose func()) (*hubClient, error) {
+func (h *Hub) scAddBufWithOnClose(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte, buf *scSharedBuf, initSeq uint64, onClose func()) (*hubClient, error) {
 	if buf != nil {
 		buf.retain()
 		initial = buf.data
 	}
-	c := &hubClient{conn: conn, variant: variant, adminTokenSalt: scTrim(salt), adminExpiresAt: exp, send: make(chan hubMessage, wsSendQueueSize), done: make(chan struct{}), onClose: onClose}
+	c := &hubClient{conn: conn, variant: variant, adminTokenSalt: scTrim(salt), adminExpiresAt: exp, lastSnapSeq: initSeq, send: make(chan hubMessage, wsSendQueueSize), done: make(chan struct{}), onClose: onClose}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -2284,12 +2366,19 @@ func (h *Hub) scAddBufWithOnClose(conn *websocket.Conn, variant, salt string, ex
 	}
 }
 func (h *Hub) Remove(conn *websocket.Conn) {
+	if h == nil {
+		return
+	}
 	var c *hubClient
 	scLock(&h.mu, func() {
 		c = h.clients[conn]
 		delete(h.clients, conn)
 	})
-	_ = scIf(c != nil, c.close, conn.Close)()
+	if c != nil {
+		_ = c.close()
+	} else if conn != nil {
+		_ = conn.Close()
+	}
 }
 func (h *Hub) removeClient(c *hubClient) {
 	if c != nil {
@@ -2316,6 +2405,9 @@ func (h *Hub) CloseAll() {
 	}
 }
 func (h *Hub) scBroadcastBuf(payload []byte, buf *scSharedBuf, variant, salt string) {
+	h.scBroadcastBufSeq(payload, buf, 0, variant, salt)
+}
+func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, variant, salt string) {
 	if h == nil {
 		return
 	}
@@ -2331,8 +2423,24 @@ func (h *Hub) scBroadcastBuf(payload []byte, buf *scSharedBuf, variant, salt str
 		return
 	}
 	curSalt := scTrim(salt)
+	now := time.Now()
+	var activeStack [16]*hubClient
+	active := activeStack[:0]
+	for _, c := range clients {
+		if variant == adminVariant && (c.adminTokenSalt != curSalt || (!c.adminExpiresAt.IsZero() && !now.Before(c.adminExpiresAt))) {
+			h.removeClient(c)
+			continue
+		}
+		if c.paused.Load() {
+			continue
+		}
+		active = append(active, c)
+	}
+	if len(active) == 0 {
+		return
+	}
 	var prepared *websocket.PreparedMessage
-	if len(clients) > 1 {
+	if len(active) > 1 {
 		raw := payload
 		if buf != nil && buf.base != nil {
 			var tmp bytes.Buffer
@@ -2341,12 +2449,17 @@ func (h *Hub) scBroadcastBuf(payload []byte, buf *scSharedBuf, variant, salt str
 		}
 		prepared, _ = websocket.NewPreparedMessage(websocket.TextMessage, raw)
 	}
-	for _, c := range clients {
-		if variant == adminVariant && (c.adminTokenSalt != curSalt || (!c.adminExpiresAt.IsZero() && !time.Now().Before(c.adminExpiresAt))) {
-			h.removeClient(c)
-			continue
+	for _, c := range active {
+		var dead bool
+		c.stateMu.Lock()
+		if !c.paused.Load() && (seq == 0 || seq >= c.lastSnapSeq) {
+			if seq > c.lastSnapSeq {
+				c.lastSnapSeq = seq
+			}
+			dead = !c.scEnqueue(payload, buf, prepared, true)
 		}
-		scWhen(!c.scEnqueue(payload, buf, prepared, true), func() { h.removeClient(c) })
+		c.stateMu.Unlock()
+		scWhen(dead, func() { h.removeClient(c) })
 	}
 }
 func (h *Hub) BroadcastVariant(p []byte, v string) { h.scBroadcastBuf(p, nil, v, "") }
@@ -2368,6 +2481,47 @@ func (h *Hub) ClientCounts() (admin, public int) {
 	h.mu.RUnlock()
 	return admin, public
 }
+func (h *Hub) ActiveClientCounts() (adminActive, publicActive, adminTotal int) {
+	if h == nil {
+		return 0, 0, 0
+	}
+	h.mu.RLock()
+	for _, c := range h.clients {
+		if c != nil {
+			if c.variant == adminVariant {
+				adminTotal++
+				if !c.paused.Load() {
+					adminActive++
+				}
+			} else if c.variant == publicVariantBalanced {
+				if !c.paused.Load() {
+					publicActive++
+				}
+			}
+		}
+	}
+	h.mu.RUnlock()
+	return adminActive, publicActive, adminTotal
+}
+func (h *Hub) EvictStaleAdminClients(salt string, now time.Time) {
+	if h == nil {
+		return
+	}
+	scWhen(now.IsZero(), func() { now = time.Now() })
+	curSalt := scTrim(salt)
+	var stack [16]*hubClient
+	admins := stack[:0]
+	h.mu.RLock()
+	for _, c := range h.clients {
+		scAppendIf(c != nil && c.variant == adminVariant, &admins, c)
+	}
+	h.mu.RUnlock()
+	for _, c := range admins {
+		if c.adminTokenSalt != curSalt || (!c.adminExpiresAt.IsZero() && !now.Before(c.adminExpiresAt)) {
+			h.removeClient(c)
+		}
+	}
+}
 func (h *Hub) HasVariant(v string) bool {
 	return h != nil && scRLock(&h.mu, func() bool {
 		for _, c := range h.clients {
@@ -2388,6 +2542,7 @@ func writeLoop(c *hubClient, hub *Hub) {
 	if c == nil {
 		return
 	}
+	defer c.drainSend()
 	t := time.NewTicker(wsPingPeriod)
 	defer t.Stop()
 	for {
@@ -2419,10 +2574,26 @@ func readLoop(c *hubClient, hub *Hub) {
 		}
 		_ = c.conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		var msg struct {
-			Type string `json:"type"`
+			Type   string `json:"type"`
+			Hidden *bool  `json:"hidden,omitempty"`
 		}
-		if t := bytes.TrimSpace(payload); mt == websocket.TextMessage && len(t) >= 2 && t[0] == '{' && json.Unmarshal(t, &msg) == nil && strings.EqualFold(strings.TrimSpace(msg.Type), "ping") {
-			c.enqueueNonBlocking(marshalWSControlMessage("pong", time.Now()))
+		if t := bytes.TrimSpace(payload); mt == websocket.TextMessage && len(t) >= 2 && t[0] == '{' && json.Unmarshal(t, &msg) == nil {
+			switch strings.ToLower(strings.TrimSpace(msg.Type)) {
+			case "ping":
+				c.enqueueNonBlocking(marshalWSControlMessage("pong", time.Now()))
+			case "pause":
+				c.pause()
+			case "resume":
+				c.resume(hub)
+			case "visibility":
+				if msg.Hidden != nil {
+					if *msg.Hidden {
+						c.pause()
+					} else {
+						c.resume(hub)
+					}
+				}
+			}
 		}
 	}
 }
@@ -2462,6 +2633,12 @@ func stripForwardedPrefixPath(next http.Handler, trusted bool) http.Handler {
 		}
 		req, u := r.Clone(r.Context()), *r.URL
 		u.Path, u.RawPath = scIf(r.URL.Path == prefix, "/", strings.TrimPrefix(r.URL.Path, prefix)), ""
+		if r.URL.RawPath != "" && r.URL.Path != prefix {
+			escPrefix := (&url.URL{Path: prefix}).EscapedPath()
+			if escPath := r.URL.EscapedPath(); strings.HasPrefix(escPath, escPrefix+"/") {
+				u.RawPath = strings.TrimPrefix(escPath, escPrefix)
+			}
+		}
 		req.URL = &u
 		next.ServeHTTP(w, req)
 	})
@@ -2834,11 +3011,20 @@ func requestExternalHost(r *http.Request, trusted bool) string {
 	}
 	for _, p := range strings.Split(trustedForwardedHeader(r, trusted, "X-Forwarded-Host"), ",") {
 		if p = strings.TrimSpace(p); p != "" {
-			return scIf(validExternalHost(p), p, "")
+			return normalizeExternalHost(p)
 		}
 	}
-	h := strings.TrimSpace(r.Host)
-	return scIf(h != "" && validExternalHost(h), h, "")
+	return normalizeExternalHost(r.Host)
+}
+func normalizeExternalHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !validExternalHost(raw) {
+		return ""
+	}
+	if ip := net.ParseIP(raw); ip != nil && strings.Contains(raw, ":") {
+		return "[" + raw + "]"
+	}
+	return raw
 }
 func validExternalHost(raw string) bool {
 	if v := strings.TrimSpace(raw); v == "" || v != raw || strings.ContainsAny(v, "\"'`\\/<>@,;") || strings.ContainsFunc(v, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
@@ -3307,7 +3493,7 @@ func (s *Store) registerAgentAuthToken(nodeID, bootstrapToken string, now time.T
 			return existing, nil
 		}
 	}
-	if exp := scTrim(s.settings.AgentToken); exp != "" && !(bt != "" && subtle.ConstantTimeCompare([]byte(exp), []byte(bt)) == 1) {
+	if exp := scTrim(s.settings.AgentToken); exp == "" || bt == "" || subtle.ConstantTimeCompare([]byte(exp), []byte(bt)) != 1 {
 		ok := s.allowAgentRateLocked("register-invalid:*", time.Minute, 30, now, false)
 		s.mu.Unlock()
 		return "", scIf(!ok, agentRateLimitError(), scAgentErr(401, "invalid bootstrap token"))
@@ -4030,6 +4216,9 @@ func mapGroupSelections(sels []string, gRules []scGroupMoveRule, tRules map[stri
 	return out, changed
 }
 func generateToken(secret, subject, tokenSalt string) (string, int64, error) {
+	if scTrim(secret) == "" || scTrim(subject) == "" || scTrim(tokenSalt) == "" {
+		return "", 0, errors.New("invalid token parameters")
+	}
 	exp := time.Now().Add(12 * time.Hour)
 	str, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{Subject: subject, ID: tokenSalt, IssuedAt: jwt.NewNumericDate(time.Now()), ExpiresAt: jwt.NewNumericDate(exp)}).SignedString([]byte(secret))
 	return str, exp.Unix(), err
@@ -4051,6 +4240,9 @@ func validateAdminJWT(store *Store, secret string, r *http.Request) error {
 	return scSecond(validateAdminJWTClaims(store, secret, r))
 }
 func validateAdminJWTClaims(store *Store, secret string, r *http.Request) (*jwt.RegisteredClaims, error) {
+	if scTrim(secret) == "" {
+		return nil, errors.New("jwt secret not configured")
+	}
 	tok := extractToken(r)
 	if tok == "" {
 		return nil, errors.New("token required")
@@ -4059,12 +4251,15 @@ func validateAdminJWTClaims(store *Store, secret string, r *http.Request) (*jwt.
 	parsed, err := jwt.ParseWithClaims(tok, claims, func(t *jwt.Token) (any, error) {
 		_, ok := t.Method.(*jwt.SigningMethodHMAC)
 		return scIf[any](ok, []byte(secret), nil), scErrIf(!ok, "unexpected signing method")
-	})
+	}, jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, err
 	}
+	if store == nil {
+		return nil, errors.New("store unavailable")
+	}
 	creds := store.Credentials()
-	if err = cmp.Or(scErrIf(parsed == nil || !parsed.Valid, "token invalid"), scErrIf(creds.AdminUser != "" && claims.Subject != creds.AdminUser, "token subject mismatch"), scErrIf(creds.TokenSalt != "" && claims.ID != creds.TokenSalt, "token revoked")); err != nil {
+	if err = cmp.Or(scErrIf(parsed == nil || !parsed.Valid, "token invalid"), scErrIf(scTrim(creds.AdminUser) == "" || claims.Subject != creds.AdminUser, "token subject mismatch"), scErrIf(scTrim(creds.TokenSalt) == "" || claims.ID != creds.TokenSalt, "token revoked")); err != nil {
 		return nil, err
 	}
 	return claims, nil
@@ -4662,7 +4857,7 @@ func (s *Store) scTickInspect(tickNow, snapNow time.Time, needAdmin, needPublic 
 	tickU, snapU := tickNow.Unix(), snapNow.Unix()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	res.hasHistory, res.graceElapsed = s.historyManager != nil, s.startedAt.IsZero() || tickNow.Sub(s.startedAt) >= 60*time.Second
+	res.hasHistory, res.graceElapsed, res.tokenSalt = s.historyManager != nil, s.startedAt.IsZero() || tickNow.Sub(s.startedAt) >= 60*time.Second, strings.TrimSpace(s.settings.TokenSalt)
 	offTh, offEn := s.offlineAlertThreshold(), false
 	if res.graceElapsed {
 		res.needOffline, res.needAlerts, res.needRules = len(s.offlineSessions) > 0, len(s.alerted) > 0, len(s.alertStates) > 0 || len(s.ruleSamples) > 0
@@ -4731,7 +4926,7 @@ func (s *Store) scTickInspect(tickNow, snapNow time.Time, needAdmin, needPublic 
 	fp.settingsFP, sh, gh = scHashSettings(&h, &s.settings)
 	res.tokenSalt = strings.TrimSpace(s.settings.TokenSalt)
 	scWhen(!c.valid || c.fleetFP != fp, func() { s.scRebuildCacheLocked(c, snapNow, fp, sh, gh, snapW) })
-	res.needReconcile, res.publicHash, res.adminHash = res.needReconcile || !c.allNodesHaveProfile, c.contentHash[0], c.contentHash[1]
+	res.needReconcile, res.publicHash, res.adminHash, res.snapSeq = res.needReconcile || !c.allNodesHaveProfile, c.contentHash[0], c.contentHash[1], c.g
 	retain := func(v int, admin bool) *scSharedBuf {
 		scWhen(c.payload[v] == nil, func() { c.payload[v] = c.assemblePayloadLocked(snapU, admin) })
 		return c.payload[v].retain()
@@ -4741,8 +4936,12 @@ func (s *Store) scTickInspect(tickNow, snapNow time.Time, needAdmin, needPublic 
 	return res
 }
 func (s *Store) scSnapshotBuf(now time.Time, admin bool) (*scSharedBuf, string) {
+	b, salt, _ := s.scSnapshotBufSeq(now, admin)
+	return b, salt
+}
+func (s *Store) scSnapshotBufSeq(now time.Time, admin bool) (*scSharedBuf, string, uint64) {
 	r := s.scTickInspect(now, now, admin, !admin, 0, 0, false, false)
-	return scIf(admin, r.adminBuf, r.publicBuf), scIf(admin, r.tokenSalt, "")
+	return scIf(admin, r.adminBuf, r.publicBuf), scIf(admin, r.tokenSalt, ""), r.snapSeq
 }
 func scWriteRawJSON(w http.ResponseWriter, status int, payload []byte) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -5489,25 +5688,33 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		v.AgentEndpointSuggestion = scIf(host != "" && validateAgentEndpoint(cand) == nil, cand, "")
 	}
 	finishSave := func(w http.ResponseWriter, r *http.Request, view SettingsView, err error, logPrefix string, wrap bool) (any, error) {
+		refreshSessionCookie := func() {
+			scLogErr(logPrefix+"刷新会话 cookie 失败: %v", func() error {
+				creds := store.Credentials()
+				if w == nil || scTrim(cfg.JWTSecret) == "" || scTrim(creds.AdminUser) == "" || scTrim(creds.TokenSalt) == "" {
+					return nil
+				}
+				tok, exp, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
+				scWhen(err == nil, func() { setAdminSessionCookie(w, r, tok, exp, trusted) })
+				return err
+			}())
+		}
 		if err != nil {
-			return nil, scIf(errors.Is(err, errPersistFailed), scErr(http.StatusInternalServerError, "保存已生效但落盘失败，请检查服务端磁盘"), err)
+			if errors.Is(err, errPersistFailed) {
+				refreshSessionCookie()
+				broadcastStoreSnapshot(hub, store)
+				return nil, scErr(http.StatusInternalServerError, "保存已生效但落盘失败，请检查服务端磁盘")
+			}
+			return nil, err
 		}
 		fillEndpoint(r, &view)
-		scLogErr(logPrefix+"刷新会话 cookie 失败: %v", func() error {
-			creds := store.Credentials()
-			if w == nil || scTrim(cfg.JWTSecret) == "" || scTrim(creds.AdminUser) == "" || scTrim(creds.TokenSalt) == "" {
-				return nil
-			}
-			tok, exp, err := generateToken(cfg.JWTSecret, creds.AdminUser, creds.TokenSalt)
-			scWhen(err == nil, func() { setAdminSessionCookie(w, r, tok, exp, trusted) })
-			return err
-		}())
+		refreshSessionCookie()
 		broadcastStoreSnapshot(hub, store)
 		return scIf(wrap, any(map[string]any{"settings": view}), any(view)), nil
 	}
 	writeHTML := func(w http.ResponseWriter, body string) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", "private, no-cache")
 		_, _ = io.WriteString(w, body)
 	}
 	writeSnap := func(w http.ResponseWriter, admin bool) (any, error) {
@@ -5519,13 +5726,19 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		return nil, nil
 	}
 	adminMux.HandleFunc("/api/v1/login", scAPI(http.MethodPost, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if !isSameOrigin(r, trusted) {
+			return nil, scErr(http.StatusForbidden, "cross-origin login request rejected")
+		}
 		mt, _, mtErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mtErr != nil || !strings.EqualFold(mt, "application/json") {
+			return nil, scErr(http.StatusUnsupportedMediaType, "content-type must be application/json")
+		}
 		var req struct {
 			Username       string `json:"username"`
 			Password       string `json:"password"`
 			TurnstileToken string `json:"turnstile_token"`
 		}
-		if err := cmp.Or(scCheck(!isSameOrigin(r, trusted), http.StatusForbidden, "cross-origin login request rejected"), scCheck(mtErr != nil || !strings.EqualFold(mt, "application/json"), http.StatusUnsupportedMediaType, "content-type must be application/json"), scDecodeErr(w, r, &req)); err != nil {
+		if err := scDecodeErr(w, r, &req); err != nil {
 			return nil, err
 		}
 		req.Username = scTrim(req.Username)
@@ -5602,13 +5815,14 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	regBoth("/api/v1/public/snapshot", pubRead(func(w http.ResponseWriter, _ *http.Request) (any, error) { return writeSnap(w, false) }))
 	publicHistorySem := make(chan struct{}, 4)
 	publicMux.HandleFunc("/api/v1/public/nodes/", pubRead(func(w http.ResponseWriter, r *http.Request) (any, error) {
-		parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/public/nodes/"), "/"), "/")
+		parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1/public/nodes/"), "/"), "/")
 		if len(parts) != 2 || parts[1] != "history" {
 			http.NotFound(w, r)
 			return nil, nil
 		}
 		nodeID, err := url.PathUnescape(parts[0])
 		nodeID = scTrim(nodeID)
+		scWhen(err == nil && nodeID != "", func() { nodeID, err = history.NormalizeNodeID(nodeID) })
 		rangeKey, from, to, rErr := parsePublicHistoryRange(r.URL.Query().Get("range"), time.Now())
 		if err = cmp.Or(scCheck(err != nil, http.StatusBadRequest, "invalid node id"), scCheck(nodeID == "", http.StatusBadRequest, "node id required"), rErr, scCheck(!store.HasNode(nodeID), http.StatusNotFound, "node not found")); err != nil {
 			return nil, err
@@ -5658,7 +5872,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		return nil, scErr(http.StatusMethodNotAllowed, "method not allowed")
 	}))
 	regAdmin("/api/v1/admin/nodes/", scAPI("", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		rel := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/nodes/")
+		rel := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1/admin/nodes/")
 		isAgentUpd := strings.HasSuffix(rel, "/agent/update")
 		if isAgentUpd && r.Method != http.MethodGet && r.Method != http.MethodPost {
 			return nil, scErr(http.StatusMethodNotAllowed, "method not allowed")
@@ -5953,15 +6167,20 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	wsHandler := func(mode int) http.HandlerFunc {
 		return scAPI("", func(w http.ResponseWriter, r *http.Request) (any, error) {
 			isAdmin, adminSalt, adminExp := false, "", time.Time{}
-			if mode == 1 || (mode == 2 && r.URL.Query().Get("scope") != "public") {
+			scope := scLow(scTrim(r.URL.Query().Get("scope")))
+			if mode == 0 && scope == "admin" {
+				return nil, scErr(http.StatusUnauthorized, "unauthorized")
+			}
+			strictAdmin := mode == 1 || (mode == 2 && scope == "admin")
+			if mode == 1 || (mode == 2 && scope != "public") {
 				explicit := extractExplicitToken(r)
 				hasTok, sameOrig := extractToken(r) != "", explicit != "" || isSameOrigin(r, trusted)
-				if mode == 1 && (!hasTok || !sameOrig) {
+				if strictAdmin && (!hasTok || !sameOrig) {
 					return nil, scErr(http.StatusUnauthorized, "unauthorized")
 				}
 				if hasTok && sameOrig {
 					claims, err := validateAdminJWTClaims(store, cfg.JWTSecret, r)
-					if err != nil && (mode == 1 || explicit != "") {
+					if err != nil && (strictAdmin || explicit != "") {
 						return nil, scErr(http.StatusUnauthorized, "unauthorized")
 					}
 					if err == nil {
@@ -6004,20 +6223,44 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			conn.SetReadLimit(wsMaxClientMessageBytes)
 			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 			conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(wsPongWait)) })
-			buf, snapSalt := store.scSnapshotBuf(time.Now(), isAdmin)
+			buf, snapSalt, snapSeq := store.scSnapshotBufSeq(time.Now(), isAdmin)
 			if isAdmin && scTrim(adminSalt) != scTrim(snapSalt) {
 				buf.release()
 				releaseQuota()
 				_ = conn.Close()
 				return nil, nil
 			}
-			client, err := hub.scAddBufWithOnClose(conn, scIf(isAdmin, adminVariant, publicVariantBalanced), adminSalt, adminExp, nil, buf, releaseQuota)
+			client, err := hub.scAddBufWithOnClose(conn, scIf(isAdmin, adminVariant, publicVariantBalanced), adminSalt, adminExp, nil, buf, snapSeq, releaseQuota)
 			buf.release()
 			if err != nil {
 				log.Printf("WebSocket 初始入队失败: %v", err)
 				releaseQuota()
 				_ = conn.Close()
 				return nil, nil
+			}
+			client.onResume = func(target *hubClient, needSnap bool) bool {
+				if isAdmin && !target.adminExpiresAt.IsZero() && !time.Now().Before(target.adminExpiresAt) {
+					return true
+				}
+				if !needSnap {
+					if isAdmin && scTrim(target.adminTokenSalt) != scTrim(store.Credentials().TokenSalt) {
+						return true
+					}
+					target.enqueueNonBlocking(marshalWSControlMessage("pong", time.Now()))
+					return false
+				}
+				b, curSalt, seq := store.scSnapshotBufSeq(time.Now(), isAdmin)
+				defer b.release()
+				if isAdmin && scTrim(target.adminTokenSalt) != scTrim(curSalt) {
+					return true
+				}
+				if b != nil && seq >= target.lastSnapSeq {
+					target.lastSnapSeq = seq
+					if !target.scEnqueue(b.data, b, nil, true) {
+						return true
+					}
+				}
+				return false
 			}
 			go writeLoop(client, hub)
 			go readLoop(client, hub)
@@ -6555,8 +6798,13 @@ func mergeSettings(ex, fb Settings) (Settings, error) {
 	}
 	for _, p := range [][2]*string{
 		{&ex.AdminPath, &fb.AdminPath}, {&ex.AdminUser, &fb.AdminUser}, {&ex.AdminPass, &fb.AdminPass}, {&ex.TokenSalt, &fb.TokenSalt},
-		{&ex.AuthToken, &fb.AuthToken}, {&ex.AgentToken, &fb.AgentToken}, {&ex.AgentEndpoint, &fb.AgentEndpoint}, {&ex.SiteTitle, &fb.SiteTitle},
-		{&ex.HomeTitle, &fb.HomeTitle}, {&ex.HomeSubtitle, &fb.HomeSubtitle}, {&ex.SiteIcon, &fb.SiteIcon}, {&ex.Locale, &fb.Locale}, {&ex.AlertTelegramToken, &fb.AlertTelegramToken},
+		{&ex.AuthToken, &fb.AuthToken}, {&ex.AgentToken, &fb.AgentToken}, {&ex.Locale, &fb.Locale},
+	} {
+		*p[0] = scDefaultedTrim(*p[0], scTrim(*p[1]))
+	}
+	for _, p := range [][2]*string{
+		{&ex.AgentEndpoint, &fb.AgentEndpoint}, {&ex.SiteTitle, &fb.SiteTitle},
+		{&ex.HomeTitle, &fb.HomeTitle}, {&ex.HomeSubtitle, &fb.HomeSubtitle}, {&ex.SiteIcon, &fb.SiteIcon}, {&ex.AlertTelegramToken, &fb.AlertTelegramToken},
 	} {
 		*p[0] = cmp.Or(*p[0], *p[1])
 	}

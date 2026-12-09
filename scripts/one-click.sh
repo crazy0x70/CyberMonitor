@@ -814,6 +814,32 @@ read_extra_agent_conf_keys() {
   }' "${file}"
 }
 
+read_extra_agent_setting_keys() {
+  local conf="$1"
+  if [[ -n "${conf}" && -f "${conf}" ]]; then
+    read_extra_agent_conf_keys "${conf}"
+    return 0
+  fi
+  if [[ "${OS}" == "darwin" ]]; then
+    local plist="${LAUNCHD_DIR}/${LABEL_PREFIX}-agent.plist"
+    [[ -f "${plist}" ]] || return 0
+    awk '
+      /<key>EnvironmentVariables<\/key>/ { wait_dict = 1; next }
+      wait_dict && /<dict>/ { in_env = 1; wait_dict = 0; next }
+      in_env && /<\/dict>/ { exit }
+      in_env {
+        if (match($0, /<key>[A-Za-z_][A-Za-z0-9_]*<\/key><string>/)) {
+          k = substr($0, RSTART + 5, RLENGTH - 5 - 14)
+          if (k != "CM_SERVER_URL" && k != "CM_NODE_ID_FILE" && k != "CM_AGENT_TOKEN_FILE" &&
+              k != "CM_AGENT_TOKEN" && k != "CM_NET_IFACE" && k != "CM_DISABLE_UPDATE" && k != "CM_NODE_ID" && k != "CM_MIRROR") {
+            print k
+          }
+        }
+      }
+    ' "${plist}"
+  fi
+}
+
 read_extra_server_conf_keys() {
   local file="$1"
   [[ -f "${file}" ]] || return 0
@@ -928,6 +954,7 @@ ${env}  </dict>
 </plist>
 EOF
     chmod 600 "${plist}"
+    [[ "$(id -u)" -ne 0 ]] || chown 0:0 "${plist}"
   )
   launchctl bootout "${LAUNCHD_DOMAIN}" "${plist}" >/dev/null 2>&1 || true
   # bootout 是异步的，旧实例未卸载完时 bootstrap 会失败，稍等重试。
@@ -1290,14 +1317,12 @@ install_agent() {
   [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
   [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
   [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-  if [[ -n "${src_conf}" ]]; then
-    local extra_key extra_val
-    while IFS= read -r extra_key; do
-      [[ -n "${extra_key}" ]] || continue
-      extra_val="$(read_conf "${src_conf}" "${extra_key}")"
-      env+=("${extra_key}=${extra_val}")
-    done < <(read_extra_agent_conf_keys "${src_conf}")
-  fi
+  local extra_key extra_val
+  while IFS= read -r extra_key; do
+    [[ -n "${extra_key}" ]] || continue
+    extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
+    env+=("${extra_key}=${extra_val}")
+  done < <(read_extra_agent_setting_keys "${src_conf}")
 
   write_service agent "${env[@]}"
   cleanup_legacy_agent_files migrate "${old_id_file}" "${old_token_file}"
@@ -1364,14 +1389,12 @@ reconnect_agent() {
   [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
   [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
   [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-  if [[ -n "${src_conf}" ]]; then
-    local extra_key extra_val
-    while IFS= read -r extra_key; do
-      [[ -n "${extra_key}" ]] || continue
-      extra_val="$(read_conf "${src_conf}" "${extra_key}")"
-      env+=("${extra_key}=${extra_val}")
-    done < <(read_extra_agent_conf_keys "${src_conf}")
-  fi
+  local extra_key extra_val
+  while IFS= read -r extra_key; do
+    [[ -n "${extra_key}" ]] || continue
+    extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
+    env+=("${extra_key}=${extra_val}")
+  done < <(read_extra_agent_setting_keys "${src_conf}")
   write_service agent "${env[@]}"
   cleanup_legacy_agent_files migrate "${cur_id_file}" "${cur_token_file}"
   echo
@@ -1387,8 +1410,8 @@ uninstall_agent() {
     legacy_conf="${LEGACY_AGENT_CONF_DIR}/agent.conf"
   fi
   for f in \
-    "$(read_conf "${new_conf}" CM_NODE_ID_FILE)" \
-    "$(read_conf "${new_conf}" CM_AGENT_TOKEN_FILE)" \
+    "$(read_agent_setting "${new_conf}" CM_NODE_ID_FILE)" \
+    "$(read_agent_setting "${new_conf}" CM_AGENT_TOKEN_FILE)" \
     "$([[ -n "${legacy_conf}" ]] && read_conf "${legacy_conf}" CM_NODE_ID_FILE || true)" \
     "$([[ -n "${legacy_conf}" ]] && read_conf "${legacy_conf}" CM_AGENT_TOKEN_FILE || true)"; do
     [[ -n "${f}" ]] && extra_files+=("${f}")
@@ -1405,12 +1428,29 @@ uninstall_agent() {
 # ---------- 升级 ----------
 
 upgrade_server() {
-  local bin version
+  local bin version conf cur_mirror listen data_dir
   bin="$(component_bin_path server)"
   [[ -x "${bin}" ]] || die "未找到已安装的 server: ${bin}"
   version="$(resolve_version "$1")"
   download_binary server "${version}"
-  restart_service server
+  conf="$(component_conf_path server)"
+  cur_mirror="$(read_conf "${conf}" CM_MIRROR)"
+  if [[ ( "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ) && "${cur_mirror}" != "${MIRROR}" && -f "${conf}" ]]; then
+    listen="$(read_conf "${conf}" CM_LISTEN)"
+    data_dir="$(read_conf "${conf}" CM_DATA_DIR)"
+    listen="${listen:-${DEFAULT_LISTEN}}"
+    data_dir="${data_dir:-$(default_data_dir)}"
+    local server_env=("CM_LISTEN=${listen}" "CM_DATA_DIR=${data_dir}" "CM_MIRROR=${MIRROR}")
+    local extra_key extra_val
+    while IFS= read -r extra_key; do
+      [[ -n "${extra_key}" ]] || continue
+      extra_val="$(read_conf "${conf}" "${extra_key}")"
+      server_env+=("${extra_key}=${extra_val}")
+    done < <(read_extra_server_conf_keys "${conf}")
+    write_service server "${server_env[@]}"
+  else
+    restart_service server
+  fi
   echo "CyberMonitor server 已升级到 ${version}"
 }
 
@@ -1466,6 +1506,9 @@ upgrade_agent() {
   if [[ -n "${cur_id_file}" || -n "${cur_token_file}" ]] || agent_service_needs_rewrite; then
     need_rewrite="1"
   fi
+  if [[ ( "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ) && "${cur_mirror}" != "${MIRROR}" ]]; then
+    need_rewrite="1"
+  fi
 
   local skip_legacy_cleanup="0"
   if [[ "${need_rewrite}" == "1" ]]; then
@@ -1481,14 +1524,12 @@ upgrade_agent() {
       [[ -z "${cur_net_iface}" ]] || env+=("CM_NET_IFACE=${cur_net_iface}")
       [[ -z "${cur_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${cur_disable_update}")
       [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-      if [[ -n "${src_conf}" ]]; then
-        local extra_key extra_val
-        while IFS= read -r extra_key; do
-          [[ -n "${extra_key}" ]] || continue
-          extra_val="$(read_conf "${src_conf}" "${extra_key}")"
-          env+=("${extra_key}=${extra_val}")
-        done < <(read_extra_agent_conf_keys "${src_conf}")
-      fi
+      local extra_key extra_val
+      while IFS= read -r extra_key; do
+        [[ -n "${extra_key}" ]] || continue
+        extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
+        env+=("${extra_key}=${extra_val}")
+      done < <(read_extra_agent_setting_keys "${src_conf}")
       write_service agent "${env[@]}"
     else
       skip_legacy_cleanup="1"
@@ -1553,7 +1594,7 @@ menu() {
     7)
       local existing_conf default_url="" url token node_id_input
       existing_conf="$(find_existing_agent_conf)"
-      [[ -z "${existing_conf}" ]] || default_url="$(read_conf "${existing_conf}" CM_SERVER_URL)"
+      default_url="$(read_agent_setting "${existing_conf}" CM_SERVER_URL)"
       if [[ -n "${default_url}" ]]; then
         url="$(ask "Server 地址 [${default_url}]: " "${default_url}")"
       else

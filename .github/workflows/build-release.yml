@@ -404,7 +404,11 @@ jobs:
         run: |
           TAG="${{ needs.version.outputs.tag }}"
           TAG_SHA="${{ needs.version.outputs.tag_sha }}"
-          PREV=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${TAG_SHA}^" 2>/dev/null || true)
+          if [ "${{ needs.version.outputs.stable }}" = "true" ]; then
+            PREV=$(git describe --tags --match 'v[0-9]*' --exclude '*-*' --abbrev=0 "${TAG_SHA}^" 2>/dev/null || true)
+          else
+            PREV=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${TAG_SHA}^" 2>/dev/null || true)
+          fi
           if [ -z "$PREV" ]; then
             HAS_PREV="false"
             PREV="$TAG"
@@ -458,22 +462,25 @@ jobs:
           else
             NOTES="Release Tag: [${TAG}](${{ steps.changelog.outputs.compare_url }})"
           fi
-          RELEASE_FLAGS=()
+          CREATE_FLAGS=()
+          EDIT_FLAGS=()
           if [ "$STABLE" = "true" ]; then
-            RELEASE_FLAGS+=(--latest)
+            CREATE_FLAGS+=(--latest)
+            EDIT_FLAGS+=(--prerelease=false --draft=false --latest)
           else
-            RELEASE_FLAGS+=(--prerelease)
+            CREATE_FLAGS+=(--prerelease)
+            EDIT_FLAGS+=(--prerelease --draft=false)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/cyber-monitor-* release/web-dist.tar.gz release/web-dist.zip release/SHA256SUMS --clobber
             gh release edit "$TAG" \
               --title "$TAG" \
               --notes "$NOTES" \
-              "${RELEASE_FLAGS[@]}"
+              "${EDIT_FLAGS[@]}"
           else
             gh release create "$TAG" release/cyber-monitor-* release/web-dist.tar.gz release/web-dist.zip release/SHA256SUMS \
               --title "$TAG" \
               --notes "$NOTES" \
               --target "${{ needs.version.outputs.tag_sha }}" \
-              "${RELEASE_FLAGS[@]}"
+              "${CREATE_FLAGS[@]}"
           fi

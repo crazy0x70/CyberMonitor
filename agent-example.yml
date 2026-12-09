@@ -1,55 +1,134 @@
+# CyberMonitor Agent Docker Compose 示例配置（仅适用于 Linux Docker 宿主机）
+# 其他系统请使用一键脚本：Linux / macOS 用 scripts/one-click.sh，Windows 用 scripts/one-click.ps1
+#
+# 使用方式一（直接修改下方 CM_SERVER_URL / CM_AGENT_TOKEN 后启动）：
+#   docker compose -f agent-example.yml up -d
+#
+# 使用方式二（通过环境变量或 .env 传入，不修改文件）：
+#   CM_SERVER_URL=http://192.0.2.10:25012 \
+#   CM_AGENT_TOKEN=your_agent_token \
+#   docker compose -f agent-example.yml up -d
+
 services:
   cyber-monitor-agent:
-    # 仅用于 Linux Docker host；其他情况请用 scripts/one-click.sh（Linux / macOS）或 scripts/one-click.ps1（Windows）。
-    # 示例：CM_VERSION=v1.0.0 CM_SERVER_URL=http://192.0.2.10:25012 CM_AGENT_TOKEN=... docker compose -f agent-example.yml up -d
-    # 中国大陆加速镜像：docker.cnb.cool/crazy0x70/cybermonitor/agent:${CM_VERSION:?set CM_VERSION}
-    image: ghcr.io/crazy0x70/cyber-monitor-agent:${CM_VERSION:?set CM_VERSION}
+    # 镜像来源（按需保留一行；中国大陆服务器可注释 GHCR 行并取消注释 CNB 加速镜像行）
+    image: ghcr.io/crazy0x70/cyber-monitor-agent:${CM_VERSION:-latest}
+    # image: docker.cnb.cool/crazy0x70/cybermonitor/agent:${CM_VERSION:-latest}
+
     container_name: cyber-monitor-agent
+    restart: always
     network_mode: "host"
+    pid: "host"
+
     environment:
-      # Agent 统一接入地址。运行时会优先尝试 gRPC，不可用时自动回退到 HTTP。
-      # 默认单端口部署时通常是 25012；如果服务端配置了 CM_PUBLIC_LISTEN=25013，则这里也必须改成 25013。
-      # HTTPS 未显式写端口时，Agent 的 gRPC 连接会使用 443；HTTP 未显式写端口时会使用 80。
-      CM_SERVER_URL: "${CM_SERVER_URL:?set CM_SERVER_URL, for example http://192.0.2.10:25012}"
-      CM_AGENT_TOKEN: "${CM_AGENT_TOKEN:?set CM_AGENT_TOKEN}"
-      # 可选：显式指定固定节点 ID（常用于重装系统或迁移宿主机后按原 Node ID 重连恢复配置与历史）。
-      # 默认零本地文件运行：不创建任何状态目录或 uuid/token 文件；未指定 CM_NODE_ID 时自动基于 /host 宿主机只读指纹派生稳定 UUID。
-      # CM_NODE_ID: "existing-node-01"
-      # 采样与上报间隔（程序默认 1s；如需进一步降低开销可调大为如 "5s"）。
+      # -------------------- 必填：主控接入配置 --------------------
+      # 服务端公开接入地址（优先 gRPC，不可用时自动回退 HTTP）
+      # 单端口部署通常为 25012；若服务端开启了 CM_PUBLIC_LISTEN=:25013，请改为 25013
+      CM_SERVER_URL: "${CM_SERVER_URL:-http://YOUR_SERVER_IP:25012}"
+
+      # 引导注册 Token 或节点专属 Token（在管理后台「节点管理 → Agent 快速接入」获取）
+      CM_AGENT_TOKEN: "${CM_AGENT_TOKEN:-YOUR_AGENT_TOKEN}"
+
+      # -------------------- 身份与初始档案（可选） --------------------
+      # 容器时区（默认 UTC；国内建议取消注释设为 Asia/Shanghai）
+      # TZ: "Asia/Shanghai"
+
+      # 固定节点 ID（可选；默认零本地文件运行，基于 /host 宿主机指纹自动派生稳定 UUID）
+      # 重装系统或迁移容器后，取消注释并填入原 Node ID 即可无缝恢复历史数据与配置
+      # CM_NODE_ID: "hk-bgp-01"
+
+      # 自定义上报主机名（默认自动读取宿主机 Hostname）
+      # CM_NODE_NAME: "hk-node-01"
+
+      # 首次上报注册时写入的初始显示别名与分组（注册后以管理后台配置为准）
+      # CM_NODE_ALIAS: "香港 BGP 01"
+      # CM_NODE_GROUP: "亚太节点"
+
+      # -------------------- 采集与网络探测（可选） --------------------
+      # 系统与 GPU 指标采样上报周期（默认 "1s"，如需更低开销可调大为 "2s" / "5s"）
       CM_INTERVAL: "1s"
-      # 宿主机挂载根目录（与下方 /:/host:ro 对应，程序默认 /host）。
-      # CM_HOST_ROOT: "/host"
-      # 可选：本地网络测试目标（服务端未为该节点配置探测项时生效）。逗号分隔，
-      # 形式：host[:port] | icmp:host | tcp:host[:port] | 名称@目标 | "名称 目标"；
-      # IPv6 需方括号，如 tcp:[2001:db8::1]:443。
-      # CM_NET_TESTS: "icmp:223.5.5.5,DNS@tcp:1.1.1.1:443,网关 192.168.1.1"
-      # 可选：默认禁止服务端下发解析到内网/保留网段的探测目标（防 SSRF）；仅在受控内网需要时设为 "true"。
+
+      # 指定流量统计网卡，多个用逗号分隔（默认自动过滤虚拟网卡并识别主网卡）
+      # CM_NET_IFACE: "eth0,ens3"
+
+      # 本地兜底网络探测目标（仅服务端未给该节点下发探测项时生效），逗号分隔
+      # 支持格式：host[:port] | icmp:host | tcp:host[:port] | 名称@目标 | "名称 目标"
+      # IPv6 地址请加方括号，如 tcp:[2001:db8::1]:443
+      # CM_NET_TESTS: "icmp:223.5.5.5,Cloudflare@tcp:1.1.1.1:443,网关 192.168.1.1"
+
+      # 本地兜底探测周期（默认 "5s"）
+      # CM_TEST_INTERVAL: "5s"
+
+      # 是否允许服务端下发解析到内网/保留网段的探测目标（默认 "false" 防 SSRF；仅受控内网可设为 "true"）
       # CM_ALLOW_PRIVATE_REMOTE_TESTS: "false"
-      # Docker Agent 默认直接在容器内原地更新二进制并无缝重启（无需挂载 /var/run/docker.sock，也不会拉取新镜像占用空间）。
-      # 如需禁止服务端下发远程更新任务，请改为 "1"。
+
+      # 宿主机只读挂载根目录（对应下方 /:/host:ro,rslave，默认 "/host"）
+      # CM_HOST_ROOT: "/host"
+
+      # -------------------- 远程更新与镜像源（可选） --------------------
+      # 远程更新下载源：auto（默认，自动回退）| cnb（国内加速）| github
+      # CM_MIRROR: "cnb"
+
+      # 远程更新开关（默认 "0" 允许）
+      # Docker Agent 默认支持在容器内原地热更新二进制并无缝重启，无需挂载 docker.sock
+      # 如需彻底禁止远程更新，请改为 "1"
       CM_DISABLE_UPDATE: "0"
-      # 可选回退：仅当容器使用只读根文件系统（read_only: true 导致 /app 不可写）时，
-      # 才需要显式开启 Docker 托管重建更新（同时挂载下方 docker.sock；重建成功后会自动清理被替换的旧镜像）。
+
+      # 仅当容器启用 read_only: true 只读根文件系统（导致 /app 不可写）时，
+      # 才需取消注释开启 Docker 托管重建更新，并同步取消下方 docker.sock 挂载注释
       # CM_ENABLE_DOCKER_UPDATE: "1"
-      # 如需在容器内读取硬盘 SMART（通电时间、累计读写），需以 root 运行（配合下面的 user / /dev / cap_add）：
+      # CM_DOCKER_SOCKET: "/var/run/docker.sock"
+
+      # -------------------- 运行权限与内存调优（可选） --------------------
+      # 容器内运行用户：默认降权至 "cm"
+      # 如需在容器内采集物理硬盘 SMART（通电时间 / 温度 / 累计读写），请取消注释改为 "root"，
+      # 并同步取消下方 user / devices（或 /dev + device_cgroup_rules）与 cap_add 注释
       # CM_RUNTIME_USER: "root"
+
+      # Go GC 软内存上限（镜像默认 "300MiB"）
+      # GOMEMLIMIT: "300MiB"
+
+    # 采集物理硬盘 SMART 时同步取消注释（需配合 CM_RUNTIME_USER: "root"、devices 与 cap_add）
     # user: "0:0"
+
     volumes:
-      - /:/host:ro
+      # 宿主机只读挂载（rslave 传播用于感知宿主机后续动态挂载的分区）
+      - /:/host:ro,rslave
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /etc:/host/etc:ro
-      # 可选：如希望在 Docker 容器内读取硬盘 SMART 信息（如通电时间、累计读写），请同时启用：
-      # user: "0:0"、CM_RUNTIME_USER: "root"、下方 /dev:/dev:ro 以及 cap_add 中的 SYS_RAWIO（NVMe 还需 SYS_ADMIN）：
+
+      # 可选（方式 B，多盘自动发现 SMART）：配合下方 device_cgroup_rules、user、CM_RUNTIME_USER 与 cap_add 使用
       # - /dev:/dev:ro
-      # 如遇到 ping 权限异常，优先检查镜像内 /bin/ping capability；确认需要后再显式添加 NET_RAW。
-      # 可选回退（仅只读根文件系统容器需要）：启用前确认风险，并配合上方 CM_ENABLE_DOCKER_UPDATE: "1" 取消注释：
+
+      # 可选（仅 read_only: true 只读根文件系统开启 Docker 重建更新时需要）：
       # - /var/run/docker.sock:/var/run/docker.sock
-    # 如需在容器内读取 SMART 信息，配合上面的 user: "0:0"、CM_RUNTIME_USER: "root" 与 /dev:/dev:ro 取消注释：
+
+    # -------------------- 可选：物理硬盘 SMART 采集 --------------------
+    # 方式 A（推荐，最小权限）：显式映射需监控的物理磁盘设备，并取消注释 user、CM_RUNTIME_USER 与 cap_add
+    # devices:
+    #   - /dev/sda:/dev/sda
+    #   - /dev/sdb:/dev/sdb
+    #   - /dev/nvme0:/dev/nvme0
+
+    # 方式 B（多盘自动发现替代方案）：若不逐盘列 devices，可取消上方 "- /dev:/dev:ro" 与下方规则注释
+    # device_cgroup_rules:
+    #   - "b 8:* rmw"    # SATA / SCSI 磁盘（/dev/sd*）
+    #   - "b 259:* rmw"  # NVMe 块设备（/dev/nvme*n*）
+    #   - "c 242:* rmw"  # NVMe 控制器字符设备（/dev/nvme*，具体主设备号可通过 ls -l /dev/nvme* 确认）
+
+    # 采集 SMART（以及极少数环境 ICMP ping 权限异常时补 NET_RAW）所需 Linux Capabilities
     # cap_add:
-    #   - SYS_RAWIO
-    #   - SYS_ADMIN # NVMe SMART 采集所需
-    # 如果当前节点到 CDN IPv6 路由异常，可临时固定到可用 IPv4：
+    #   - SYS_RAWIO     # SATA / SAS SMART 采集所需
+    #   - SYS_ADMIN     # NVMe SMART 采集所需
+    #   - NET_RAW       # 仅当镜像内 /bin/ping capability 受限时按需取消注释
+
+    # -------------------- 可选：其他高级配置 --------------------
+    # 若节点到主控域名存在 IPv6 / DNS 路由异常，可取消注释强制解析到指定 IPv4
     # extra_hosts:
     #   - "monitor.example.com:203.0.113.10"
-    restart: unless-stopped
+
+    # 若需以只读根文件系统运行容器（启用后请改用 CM_ENABLE_DOCKER_UPDATE: "1" + docker.sock）
+    # read_only: true
+    # tmpfs:
+    #   - /tmp
