@@ -236,6 +236,10 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["当前服务端已经是最新正式版", "The server is already on the latest stable release"],
   ["节点配置已保存并下发", "Node configuration saved and dispatched"],
   ["节点已删除", "Node deleted"],
+  [
+    "当前编辑的节点已被移除，编辑抽屉已关闭。",
+    "The node being edited was removed and the editor drawer has been closed.",
+  ],
   ["节点列表刷新失败", "Failed to refresh node list"],
   ["刷新节点列表失败", "Failed to refresh the node list"],
   ["路径:", "Path:"],

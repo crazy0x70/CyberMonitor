@@ -224,7 +224,26 @@ function resolveInitialSection(page: Page): string | null {
   return resolveAdminSection(page, section, window.location.hash);
 }
 
-function syncPageToURL(page: Page, section: string | null, replace = false) {
+function readHistoryIndex(state: unknown): number | null {
+  if (state && typeof state === "object" && "cmNavIndex" in state) {
+    const value = (state as { cmNavIndex?: unknown }).cmNavIndex;
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+  return null;
+}
+
+function nextHistoryState(index: number): Record<string, unknown> {
+  const current = window.history.state;
+  const base = current && typeof current === "object" ? (current as Record<string, unknown>) : {};
+  return { ...base, cmNavIndex: index };
+}
+
+function syncPageToURL(
+  page: Page,
+  section: string | null,
+  replace = false,
+  historyIndex?: number,
+) {
   if (typeof window === "undefined") {
     return;
   }
@@ -252,13 +271,17 @@ function syncPageToURL(page: Page, section: string | null, replace = false) {
   nextURL.hash = "";
   const nextLocation = `${nextURL.pathname}${nextURL.search}${nextURL.hash}`;
   const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  const state = historyIndex !== undefined ? nextHistoryState(historyIndex) : window.history.state;
   if (nextLocation === currentLocation) {
+    if (replace && historyIndex !== undefined && readHistoryIndex(window.history.state) !== historyIndex) {
+      window.history.replaceState(state, "", currentLocation);
+    }
     return;
   }
   if (replace) {
-    window.history.replaceState({}, "", nextLocation);
+    window.history.replaceState(state, "", nextLocation);
   } else {
-    window.history.pushState({}, "", nextLocation);
+    window.history.pushState(state, "", nextLocation);
   }
 }
 
@@ -843,10 +866,15 @@ export default function App() {
     page: Page;
     section?: string | null;
     replace?: boolean;
+    historyDelta?: number;
   } | null>(null);
   const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
   // 通知告警 / 基础设置页上报的“存在校验错误的分区”，供侧栏子项红点展示（U1-b 第 3 条、F3 第 4 条）。
   const [sectionValidationErrors, setSectionValidationErrors] = useState<AdminSectionErrors>({});
+  const historyIndexRef = useRef<number>(
+    typeof window === "undefined" ? 0 : (readHistoryIndex(window.history.state) ?? 0),
+  );
+  const bypassPopStateGuardRef = useRef(false);
   const socketRef = useRef<{ close: () => void } | null>(null);
   const socketStatusRef = useRef<AdminSocketStatus>("connecting");
   const socketDisconnectGraceTimerRef = useRef<number | null>(null);
@@ -1000,13 +1028,17 @@ export default function App() {
   useEffect(() => {
     // 以 replace 修正 URL：非法/缺省 section 回落第一项、旧锚点（#settings-oauth）
     // 收敛为 section 查询参数；显式的分区切换在 navigateToPage 中已用 pushState。
-    syncPageToURL(currentPage, currentSection, true);
+    syncPageToURL(currentPage, currentSection, true, historyIndexRef.current);
   }, [currentPage, currentSection]);
 
   useEffect(() => {
-    const handlePopState = () => {
+    const handlePopState = (event: PopStateEvent) => {
+      const targetIndex = readHistoryIndex(event.state);
       const nextPage = resolveInitialPage();
       if (nextPage === currentPage) {
+        if (targetIndex !== null) {
+          historyIndexRef.current = targetIndex;
+        }
         // 同页分区间前进/后退：只同步分区，不触发跨页未保存拦截。
         const nextSection = resolveInitialSection(nextPage);
         if (nextSection !== currentSection) {
@@ -1014,15 +1046,30 @@ export default function App() {
         }
         return;
       }
-      if (hasUnsavedPageChanges) {
+      const bypassGuard = bypassPopStateGuardRef.current;
+      bypassPopStateGuardRef.current = false;
+      if (hasUnsavedPageChanges && !bypassGuard) {
         const nextSection = resolveInitialSection(nextPage);
-        syncPageToURL(currentPage, currentSection, true);
-        setPendingPageNavigation({ page: nextPage, section: nextSection, replace: true });
+        if (targetIndex !== null && targetIndex !== historyIndexRef.current) {
+          const delta = targetIndex - historyIndexRef.current;
+          window.history.go(-delta);
+          setPendingPageNavigation({ page: nextPage, section: nextSection, historyDelta: delta });
+        } else {
+          historyIndexRef.current += 1;
+          syncPageToURL(currentPage, currentSection, false, historyIndexRef.current);
+          setPendingPageNavigation({ page: nextPage, section: nextSection, historyDelta: -1 });
+        }
         setUnsavedDialogOpen(true);
         return;
       }
+      if (targetIndex !== null) {
+        historyIndexRef.current = targetIndex;
+      }
       setCurrentPage(nextPage);
       setCurrentSection(resolveInitialSection(nextPage));
+      setHasUnsavedPageChanges(false);
+      setPendingPageNavigation(null);
+      setUnsavedDialogOpen(false);
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -1079,7 +1126,10 @@ export default function App() {
   function proceedToPage(page: Page, section?: string | null, replace = false) {
     // 跨页导航不带分区时进入目标页第一个分区（U1-b 第 1 条，取“第一分区”方案）。
     const nextSection = resolveAdminSection(page, section ?? null);
-    syncPageToURL(page, nextSection, replace);
+    if (!replace) {
+      historyIndexRef.current += 1;
+    }
+    syncPageToURL(page, nextSection, replace, historyIndexRef.current);
     setCurrentPage(page);
     setCurrentSection(nextSection);
     setHasUnsavedPageChanges(false);
@@ -1095,7 +1145,8 @@ export default function App() {
         if (hasAdminPageSections(page)) {
           const nextSection = resolveAdminSection(page, section ?? null);
           if (nextSection && nextSection !== currentSection) {
-            syncPageToURL(page, nextSection);
+            historyIndexRef.current += 1;
+            syncPageToURL(page, nextSection, false, historyIndexRef.current);
             setCurrentSection(nextSection);
           }
         }
@@ -2156,7 +2207,14 @@ export default function App() {
                     <Button
                       variant="destructive"
                       onClick={() => {
-                        if (pendingPageNavigation) {
+                        if (pendingPageNavigation?.historyDelta) {
+                          const delta = pendingPageNavigation.historyDelta;
+                          bypassPopStateGuardRef.current = true;
+                          setHasUnsavedPageChanges(false);
+                          setPendingPageNavigation(null);
+                          setUnsavedDialogOpen(false);
+                          window.history.go(delta);
+                        } else if (pendingPageNavigation) {
                           proceedToPage(
                             pendingPageNavigation.page,
                             pendingPageNavigation.section,

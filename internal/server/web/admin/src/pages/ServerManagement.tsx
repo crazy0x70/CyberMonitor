@@ -1013,6 +1013,7 @@ export default function ServerManagement({
   const formSourceSignatureRef = useRef("");
   const agentUpdateRequestSeqRef = useRef(0);
   const lastOpenedNodeCardRef = useRef("");
+  const deletingNodeIdRef = useRef("");
   const restoreFocusTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
   const drawerCopyFeedbackTimerRef = useRef<number | null>(null);
@@ -1315,6 +1316,15 @@ export default function ServerManagement({
 
   useEffect(() => {
     if (!editingNode) {
+      const removedExternally =
+        Boolean(editingNodeId) && deletingNodeIdRef.current !== editingNodeId;
+      if (editingNodeId) {
+        setEditingNodeId("");
+      }
+      if (deletingNodeIdRef.current === editingNodeId) {
+        deletingNodeIdRef.current = "";
+      }
+      setDeleteDialogOpen(false);
       agentUpdateRequestSeqRef.current += 1;
       setRefreshingAgentUpdate(false);
       setUpdatingAgent(false);
@@ -1328,6 +1338,9 @@ export default function ServerManagement({
       formInitializationKeyRef.current = "";
       formBaselineSignatureRef.current = "";
       formSourceSignatureRef.current = "";
+      if (removedExternally) {
+        toast.warning("当前编辑的节点已被移除，编辑抽屉已关闭。");
+      }
       return;
     }
     const nextKey = editingNodeId;
@@ -1763,8 +1776,19 @@ export default function ServerManagement({
     if (!editingNode || editorInputDisabled) {
       return;
     }
+    const targetNodeId = resolveNodeId(editingNode);
+    deletingNodeIdRef.current = targetNodeId;
     void runAction({
-      action: () => onDeleteNode(resolveNodeId(editingNode)),
+      action: async () => {
+        try {
+          return await onDeleteNode(targetNodeId);
+        } catch (error) {
+          if (deletingNodeIdRef.current === targetNodeId) {
+            deletingNodeIdRef.current = "";
+          }
+          throw error;
+        }
+      },
       fallbackError: "删除节点失败",
       successToast: (deleteResult) => (deleteResult.history_error ? null : "节点已删除"),
       onSuccess: () => {
