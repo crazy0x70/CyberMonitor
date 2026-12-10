@@ -7,11 +7,7 @@ import { AdminPanel } from "@/components/admin-panel";
 import { AdminDataTable, type AdminDataTableColumn } from "@/components/admin-data-table";
 import { adminGroupedCardRowClass } from "@/components/admin-section-panel";
 import { isLoopbackAgentHost } from "@/lib/agent-install";
-import {
-  fetchProbesOverview,
-  fetchSystemStatus,
-  type AdminSocketStatus,
-} from "@/lib/admin-api";
+import { fetchProbesOverview, fetchSystemStatus } from "@/lib/admin-api";
 import type {
   NodeView,
   ProbeNodeOverview,
@@ -39,9 +35,6 @@ export interface DashboardProps {
   // 是否已拿到一次权威节点结果；false 时不显示零节点引导，避免已有节点时闪现。
   nodesLoaded: boolean;
   onNavigate: (page: Page, section?: string | null) => void;
-  // 实时连接状态由 App 的 connectAdminSocket onStatus 驱动；页头「实时」指示
-  // 与断线时的降级文案都按它渲染，否则断线时会继续显示健康态。
-  liveStatus: AdminSocketStatus;
 }
 
 // F7 刷新策略（evolution_log §5 F7 第 5 条）：system/status 每 10s、probes/overview
@@ -514,7 +507,7 @@ function buildNodeOverviewColumns(
   ];
 }
 
-export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, settings }: DashboardProps) {
+export default function Dashboard({ nodes, nodesLoaded, onNavigate, settings }: DashboardProps) {
   const [clockText, setClockText] = useState(() => formatDashboardClock(new Date()));
   const [systemStatus, setSystemStatus] = useState<SystemStatusView | null>(null);
   const [systemStatusError, setSystemStatusError] = useState(false);
@@ -523,7 +516,7 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
   const [probesError, setProbesError] = useState(false);
   const [probesReloadKey, setProbesReloadKey] = useState(0);
 
-  // 页头「实时 · HH:mm:ss」时钟，每秒一跳；标签页隐藏时暂停刷新，回到前台立即对齐当前时间。
+  // 页头 HH:mm:ss 时钟，每秒一跳；标签页隐藏时暂停刷新，回到前台立即对齐当前时间。
   useEffect(() => {
     const syncClock = () => {
       if (!document.hidden) {
@@ -659,14 +652,6 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
       ? <span className="text-kumo-warning">状态不可用</span>
       : "--";
 
-  // 页头实时指示严格由 WS 连接状态驱动：静态状态点 + 文字，避免无意义呼吸动画。
-  const liveIndicator: { variant: "success" | "neutral" | "warning"; label: string } =
-    liveStatus === "open"
-      ? { variant: "success", label: "实时" }
-      : liveStatus === "connecting"
-        ? { variant: "neutral", label: "连接中" }
-        : { variant: "warning", label: "连接中断" };
-
   const firingCount = systemStatus?.alerts?.firing ?? 0;
   const alertingValue = systemStatus ? String(firingCount) : "--";
   const alertingSub: ReactNode = systemStatus
@@ -681,17 +666,13 @@ export default function Dashboard({ liveStatus, nodes, nodesLoaded, onNavigate, 
 
   return (
     <div className={dashboardShellClass}>
-      {/* F7 页头：h1「首页」+ 右侧「实时 · 时间」状态徽标与时钟。 */}
+      {/* F7 页头：h1「首页」+ 右侧时钟。 */}
       <AdminPageHeader
         as="section"
         title="首页"
         actions={
-          <span className="flex items-center gap-2 text-[13px] text-kumo-subtle">
-            <Badge variant={liveIndicator.variant} appearance="dot">
-              {liveIndicator.label}
-            </Badge>
-            <span aria-hidden="true">·</span>
-            <span className="data-text tabular-nums">{clockText}</span>
+          <span className="data-text text-[13px] tabular-nums text-kumo-subtle">
+            {clockText}
           </span>
         }
       />

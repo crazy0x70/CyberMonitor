@@ -674,7 +674,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["秒", "sec"],
   ["点击复制完整接入命令，也可拖选部分文本手动复制", "Click to copy the full onboarding command, or drag to select part of the text"],
   // F7 首页（KPI、网络连通性、主控状态、资源热点）与 F3「运行信息」卡文案。
-  ["实时", "Live"],
   ["在线率", "Online rate"],
   ["离线率", "Offline rate"],
   ["探测可用率", "Probe availability"],
@@ -749,12 +748,10 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["运行信息", "Runtime info"],
   ["提交", "Commit"],
   ["启动时间", "Started at"],
-  // 数据可信度：实时连接 / 接口失败时的降级文案（断线横幅、首页实时指示、
+  // 数据可信度：实时连接 / 接口失败时的降级文案（断线横幅、
   // 告警中 KPI、探测表重试、日志同步失败）。
   ["实时连接已断开：", "Live connection lost:"],
   ["数据可能已过期，正在自动重连。", "Data may be stale. Reconnecting automatically."],
-  ["连接中", "Connecting"],
-  ["连接中断", "Disconnected"],
   ["状态不可用", "Status unavailable"],
   ["数据可能已过期", "Data may be stale"],
   ["加载中…", "Loading…"],

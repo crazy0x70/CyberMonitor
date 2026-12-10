@@ -839,10 +839,7 @@ export default function App() {
   // 节点列表是否已经有一次权威结果（REST 或 WS 快照）。首页的零节点引导只在
   // 确认“确实没有节点”后显示，避免已有节点时因节点请求晚到而闪现引导卡。
   const [nodesLoaded, setNodesLoaded] = useState(false);
-  // 实时连接状态：由 connectAdminSocket 的 onStatus 驱动（connecting / open / closed）；
-  // 在线静默回收时给 3s 宽限避免横幅闪烁，离线或重连失败时立即提示断线。
-  const [socketStatus, setSocketStatus] = useState<AdminSocketStatus>("connecting");
-  const [socketHasOpened, setSocketHasOpened] = useState(false);
+  // 实时连接断线提示：在线静默回收时给 3s 宽限避免横幅闪烁，离线或重连失败时立即提示断线。
   const [showDisconnectBanner, setShowDisconnectBanner] = useState(false);
   const [browserOffline, setBrowserOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
@@ -1474,8 +1471,6 @@ export default function App() {
       socketRef.current?.close();
       socketRef.current = null;
       socketStatusRef.current = "connecting";
-      setSocketStatus("connecting");
-      setSocketHasOpened(false);
       setShowDisconnectBanner(false);
       return;
     }
@@ -1496,14 +1491,7 @@ export default function App() {
 
     const handleSocketStatus = (status: AdminSocketStatus, detail?: AdminSocketStatusDetail) => {
       socketStatusRef.current = status;
-      setSocketStatus(status);
-      if (status === "open") {
-        clearDisconnectGraceTimer();
-        setSocketHasOpened(true);
-        setShowDisconnectBanner(false);
-        return;
-      }
-      if (status === "connecting") {
+      if (status === "open" || status === "connecting") {
         clearDisconnectGraceTimer();
         setShowDisconnectBanner(false);
         return;
@@ -1525,8 +1513,6 @@ export default function App() {
     };
 
     socketStatusRef.current = "connecting";
-    setSocketStatus("connecting");
-    setSocketHasOpened(false);
     setShowDisconnectBanner(false);
     const socket = connectAdminSocket(
       (snapshot) => {
@@ -1821,13 +1807,6 @@ export default function App() {
   );
 
   const disconnectBannerVisible = Boolean(token) && (browserOffline || showDisconnectBanner);
-  const effectiveLiveStatus: AdminSocketStatus = disconnectBannerVisible
-    ? "closed"
-    : socketStatus === "closed"
-      ? socketHasOpened
-        ? "open"
-        : "connecting"
-      : socketStatus;
 
   const nodePageContent = useMemo(() => {
     switch (currentPage) {
@@ -1836,7 +1815,6 @@ export default function App() {
           <Suspense fallback={<SectionLoader label={t("正在加载首页…")} variant="dashboard" />}>
             <DashboardPage
               settings={settings}
-              liveStatus={effectiveLiveStatus}
               nodes={nodes}
               nodesLoaded={nodesLoaded}
               onNavigate={navigateToPage}
@@ -1930,7 +1908,6 @@ export default function App() {
     refreshingNodes,
     savingPage,
     settings,
-    effectiveLiveStatus,
     t,
     updateSettings,
   ]);
