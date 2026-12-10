@@ -66,6 +66,9 @@ func OpenNetworkStore(dir string) (*NetworkStore, error) {
 			maps.DeleteFunc(s.latestSeriesTime, func(k seriesTimeKey, _ int64) bool { return k.nodeID == id })
 		}
 	}
+	if err := s.ensureLatestSeriesTimeLoaded(time.Now()); err != nil {
+		log.Printf("history 预热网络最新序列时间戳失败（将在首次写入时重试）: %v", err)
+	}
 	return s, nil
 }
 func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestResult, now time.Time) error {
