@@ -32,7 +32,8 @@ const (
 var (
 	oidcProviderCache           sync.Map
 	oidcDiscoveryFailureCache   sync.Map
-	adminOAuthHTTPClientFactory = func() *http.Client { return noRedirectHTTPClient(8 * time.Second) }
+	sfOAuthHTTPClient           = sync.OnceValue(func() *http.Client { return sfNewHTTPClient(8*time.Second, 8*time.Second, false, true, nil) })
+	adminOAuthHTTPClientFactory = func() *http.Client { return sfOAuthHTTPClient() }
 )
 
 type sfCachedOIDCProvider struct {
@@ -119,10 +120,18 @@ func preserveAdminAuthSecrets(next, existing AdminAuthSettings) AdminAuthSetting
 }
 func validateAdminAuthSettings(s AdminAuthSettings) error {
 	s = sfNormalizeAdminAuthFields(s)
-	return sfFirstErr(
+	if err := sfFirstErr(
 		sfRuleCheck{s.GitHub.Enabled && (s.GitHub.ClientID == "" || s.GitHub.ClientSecret == ""), "github oauth client id and secret required"},
 		sfRuleCheck{s.GitHub.Enabled && len(s.GitHub.AllowedLogins)+len(s.GitHub.AllowedEmails)+len(s.GitHub.AllowedEmailDomains) == 0, "github oauth allowlist required"},
-		sfRuleCheck{s.OIDC.Enabled && sfValidateOIDCIssuerURL(s.OIDC.IssuerURL) != nil, "oidc issuer_url must be an https origin or path without query or fragment"},
+	); err != nil {
+		return err
+	}
+	if s.OIDC.Enabled {
+		if err := sfValidateOIDCIssuerURL(s.OIDC.IssuerURL); err != nil {
+			return err
+		}
+	}
+	return sfFirstErr(
 		sfRuleCheck{s.OIDC.Enabled && (s.OIDC.ClientID == "" || s.OIDC.ClientSecret == ""), "oidc client id and secret required"},
 		sfRuleCheck{s.OIDC.Enabled && len(s.OIDC.AllowedSubjects)+len(s.OIDC.AllowedEmails)+len(s.OIDC.AllowedEmailDomains) == 0, "oidc allowlist required"},
 		sfRuleCheck{!s.PasswordLoginEnabled && !adminAuthProviderConfigured(s), "password login can only be disabled after enabling an oauth or oidc provider"},
@@ -150,8 +159,13 @@ func sfNormalizeDomains(values []string) []string {
 	return slices.DeleteFunc(out, func(v string) bool { return v == "" || strings.ContainsAny(v, " /\\") })
 }
 func sfValidateOIDCIssuerURL(raw string) error {
-	if p, err := url.Parse(strings.TrimSpace(raw)); err != nil || p.Scheme != "https" || p.Host == "" || p.RawQuery != "" || p.Fragment != "" {
+	trimmed := strings.TrimSpace(raw)
+	p, err := url.Parse(trimmed)
+	if err != nil || p.Scheme != "https" || p.Host == "" || p.Hostname() == "" || p.User != nil || p.RawQuery != "" || p.Fragment != "" {
 		return errors.New("oidc issuer_url must be an https origin or path without query or fragment")
+	}
+	if err := validateHTTPCallbackURLPolicy(trimmed, false); err != nil {
+		return err
 	}
 	return nil
 }

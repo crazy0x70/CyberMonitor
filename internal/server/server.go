@@ -126,11 +126,12 @@ var (
 	}
 	turnstileHTTPClient, runtimeAdminLogs = noRedirectHTTPClient(8 * time.Second), &adminLogBuffer{max: maxAdminLogLimit}
 	scLogSecretPatterns                   = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(/bot)\d+:[A-Za-z0-9_-]{10,}`), regexp.MustCompile(`(?i)(/open-apis/bot/v2/hook/)[^\s"'/?#&]+`),
+		regexp.MustCompile(`(?i)(/bot)[^/\s"'?#&]+:[^/\s"'?#&]+`), regexp.MustCompile(`(?i)(/open-apis/bot/v2/hook/)[^\s"'/?#&]+`),
 		regexp.MustCompile(`(/services/T[A-Z0-9]+/B[A-Z0-9]+/)[^\s"'/?#&]+`), regexp.MustCompile(`(?i)(https?://api\.day\.app/)[^/\s"'?#]+`),
 		regexp.MustCompile(`(?i)([?&](?:access_token|api_key|apikey|bot_token|client_secret|password|secret|token|sign|key)=)[^&\s"',;]+`),
 		regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`), regexp.MustCompile(`(cm_admin_(?:session|oauth_state)=)[^;\s"']+`),
 		regexp.MustCompile(`(?i)((?:x-agent-token|agent_token|client_secret|bot_token|turnstile_secret_key|jwt_secret)\s*[:=]\s*)[^\s"',;]+`),
+		regexp.MustCompile(`()\bsk-[A-Za-z0-9_-]{12,}`), regexp.MustCompile(`()\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}`),
 	}
 	scLegacyPassLogPattern = regexp.MustCompile(`(初始管理员密码[:：]\s*)([^\s（(]+)`)
 	scAdminLogLevels       = map[string]string{"debug": "debug", "info": "info", "information": "info", "warning": "warning", "warn": "warning", "error": "error", "err": "error", "silent": "silent"}
@@ -2631,26 +2632,36 @@ func readLoop(c *hubClient, hub *Hub) {
 	}
 }
 func isSameOrigin(r *http.Request, trusted bool) bool {
+	return isSameOriginPolicy(r, trusted, false)
+}
+func isSameOriginStrict(r *http.Request, trusted bool) bool {
+	return isSameOriginPolicy(r, trusted, true)
+}
+func isSameOriginPolicy(r *http.Request, trusted, requireEvidence bool) bool {
 	if r == nil {
+		return false
+	}
+	sfs := scLow(r.Header.Get("Sec-Fetch-Site"))
+	if sfs == "cross-site" || sfs == "same-site" {
 		return false
 	}
 	raw := scDefaultedTrim(r.Header.Get("Origin"), scTrim(r.Header.Get("Referer")))
 	if raw == "" {
-		return true
+		return !requireEvidence || sfs == "same-origin"
 	}
 	p, err := url.Parse(raw)
-	if err != nil || p.Host == "" {
+	if err != nil || p.Host == "" || p.User != nil {
 		return false
 	}
-	scheme := scLow(p.Scheme)
-	if (scheme != "http" && scheme != "https") || (requestIsSecure(r, trusted) && scheme != "https") {
+	expectedScheme := scIf(requestIsSecure(r, trusted), "https", "http")
+	if scLow(p.Scheme) != expectedScheme {
 		return false
 	}
 	normHost := func(host string) string {
 		if h, port, err := net.SplitHostPort(scTrim(host)); err == nil {
 			hl := strings.ToLower(strings.Trim(h, "[]"))
 			hl = scIf(strings.Contains(hl, ":"), "["+hl+"]", hl)
-			return scIf((scheme == "http" && port == "80") || (scheme == "https" && port == "443"), hl, hl+":"+port)
+			return scIf((expectedScheme == "http" && port == "80") || (expectedScheme == "https" && port == "443"), hl, hl+":"+port)
 		}
 		return scLow(host)
 	}
@@ -2793,6 +2804,9 @@ func (s *Store) scPruneLoginAttemptsLocked(now time.Time, window, lock time.Dura
 	} else if len(s.loginAttempts) < 4096 {
 		return
 	}
+	isActivelyLocked := func(a *loginAttempt) bool {
+		return a != nil && !a.lockedUntil.IsZero() && now.Before(a.lockedUntil)
+	}
 	ts := func(a *loginAttempt) time.Time {
 		if a == nil {
 			return time.Time{}
@@ -2802,7 +2816,19 @@ func (s *Store) scPruneLoginAttemptsLocked(now time.Time, window, lock time.Dura
 	}
 	cutoff := now.Add(-scIf(window+lock > 0, window+lock, 30*time.Minute))
 	maps.DeleteFunc(s.loginAttempts, func(_ string, a *loginAttempt) bool {
-		return a == nil || (a.inFlight <= 0 && ts(a).Before(cutoff))
+		if a == nil {
+			return true
+		}
+		if a.inFlight > 0 || isActivelyLocked(a) {
+			return false
+		}
+		if !a.lockedUntil.IsZero() && !now.Before(a.lockedUntil) {
+			return true
+		}
+		if window > 0 && !a.firstAt.IsZero() && now.Sub(a.firstAt) > window {
+			return true
+		}
+		return ts(a).Before(cutoff)
 	})
 	if !forceCap || len(s.loginAttempts) < 4096 {
 		return
@@ -2813,7 +2839,7 @@ func (s *Store) scPruneLoginAttemptsLocked(now time.Time, window, lock time.Dura
 	}
 	items := make([]item, 0, len(s.loginAttempts))
 	for k, a := range s.loginAttempts {
-		if a != nil && a.inFlight <= 0 {
+		if a != nil && a.inFlight <= 0 && !isActivelyLocked(a) {
 			items = append(items, item{k, ts(a)})
 		}
 	}
@@ -2845,6 +2871,19 @@ func (s *Store) scAcquireLoginAttempt(key string, now time.Time) (bool, time.Dur
 	}
 	if a == nil {
 		s.scPruneLoginAttemptsLocked(now, window, lock, true)
+		if len(s.loginAttempts) >= 4096 {
+			retry := lock
+			for _, entry := range s.loginAttempts {
+				if entry != nil && !entry.lockedUntil.IsZero() && now.Before(entry.lockedUntil) {
+					if rem := entry.lockedUntil.Sub(now); rem < retry {
+						retry = rem
+					}
+				}
+			}
+			retry = max(retry, time.Second)
+			s.mu.Unlock()
+			return false, retry, nil
+		}
 		a = &loginAttempt{}
 		scPut(&s.loginAttempts, key, a)
 	}
@@ -4364,7 +4403,7 @@ func requireAdminJWT(store *Store, secret string, trusted bool, next http.Handle
 			scWriteErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if r != nil && extractExplicitToken(r) == "" && extractToken(r) != "" && !slices.Contains([]string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace}, r.Method) && !isSameOrigin(r, trusted) {
+		if r != nil && extractExplicitToken(r) == "" && extractToken(r) != "" && !slices.Contains([]string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace}, r.Method) && !isSameOriginStrict(r, trusted) {
 			scWriteErr(w, http.StatusForbidden, "cross-origin admin request rejected")
 			return
 		}
@@ -5925,7 +5964,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	adminMux.HandleFunc("/api/v1/login/oauth/start", handleAdminOAuthStart(store, cfg.JWTSecret, trusted))
 	adminMux.HandleFunc("/api/v1/login/oauth/callback", handleAdminOAuthCallback(store, cfg.JWTSecret, trusted))
 	adminMux.HandleFunc("/api/v1/logout", scAPI(http.MethodPost, func(w http.ResponseWriter, r *http.Request) (any, error) {
-		if extractExplicitToken(r) == "" && !isSameOrigin(r, trusted) {
+		if extractExplicitToken(r) == "" && !isSameOriginStrict(r, trusted) {
 			return nil, scErr(http.StatusForbidden, "cross-origin logout request rejected")
 		}
 		if extractToken(r) != "" && validateAdminJWT(store, cfg.JWTSecret, r) == nil {
@@ -6311,7 +6350,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 			strictAdmin := mode == 1 || (mode == 2 && scope == "admin")
 			if mode == 1 || (mode == 2 && scope != "public") {
 				explicit := extractExplicitToken(r)
-				hasTok, sameOrig := extractToken(r) != "", explicit != "" || isSameOrigin(r, trusted)
+				hasTok, sameOrig := extractToken(r) != "", explicit != "" || isSameOriginStrict(r, trusted)
 				if strictAdmin && (!hasTok || !sameOrig) {
 					return nil, scErr(http.StatusUnauthorized, "unauthorized")
 				}
@@ -6351,7 +6390,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 				})
 			}
 			conn, err := (&websocket.Upgrader{EnableCompression: true, CheckOrigin: func(req *http.Request) bool {
-				return !(isAdmin && extractExplicitToken(req) == "") || isSameOrigin(req, trusted)
+				return !(isAdmin && extractExplicitToken(req) == "") || isSameOriginStrict(req, trusted)
 			}}).Upgrade(w, r, nil)
 			if err != nil {
 				releaseQuota()
@@ -6616,9 +6655,16 @@ func scServeEmbeddedAssets(assets map[string]*scEmbeddedAsset, fallbackRoot fs.F
 		entry, ok := assets[rel]
 		if !ok {
 			w.Header().Set("Cache-Control", "no-store")
-			if fallback == nil || (rel != "" && fallbackRoot != nil && errors.Is(scSecond(fs.Stat(fallbackRoot, rel)), fs.ErrNotExist)) {
+			if fallback == nil || rel == "" {
 				http.NotFound(w, r)
 				return
+			}
+			if fallbackRoot != nil {
+				info, err := fs.Stat(fallbackRoot, rel)
+				if err != nil || info.IsDir() {
+					http.NotFound(w, r)
+					return
+				}
 			}
 			fallback.ServeHTTP(w, r)
 			return
@@ -7273,7 +7319,7 @@ func normalizeAdminPath(path string) (string, error) {
 		return "", errors.New("admin path invalid")
 	}
 	t = "/" + strings.Join(segs, "/")
-	for _, p := range []string{"/api", "/assets", "/ws"} {
+	for _, p := range []string{"/api", "/assets", "/ws", "/dashboard"} {
 		if t == p || strings.HasPrefix(t, p+"/") {
 			return "", fmt.Errorf("admin path conflicts with %s", p)
 		}

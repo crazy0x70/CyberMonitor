@@ -22,26 +22,34 @@ import (
 )
 
 func TestReverseProxySameOriginAndRequestIsSecure(t *testing.T) {
-	// 1. HTTPS TLS-terminating reverse proxy without -trust-proxy-headers:
-	// backend sees plain HTTP with the external Host header and browser sends https:// Origin.
+	// 1. Plain HTTP without trustedProxyHeaders must reject cross-scheme https:// Origin,
+	// while TLS-terminating reverse proxy with X-Forwarded-Proto: https and trustedProxyHeaders=true passes.
 	req := httptest.NewRequest(http.MethodPost, "http://panel.example.com/api/v1/login", nil)
 	req.Host = "panel.example.com"
 	req.Header.Set("Origin", "https://panel.example.com")
-	if !isSameOrigin(req, false) {
-		t.Fatalf("expected HTTPS proxy upgrade on same host to pass without trustedProxyHeaders")
+	if isSameOrigin(req, false) {
+		t.Fatalf("expected cross-scheme HTTPS Origin on plain HTTP to be rejected without trustedProxyHeaders")
+	}
+	req.Header.Set("X-Forwarded-Proto", "https")
+	if !isSameOrigin(req, true) {
+		t.Fatalf("expected HTTPS Origin on same host to pass with trusted X-Forwarded-Proto: https")
 	}
 
-	// Default HTTPS port 443 should normalize identically against bare Host.
+	// Default HTTPS port 443 should normalize identically against bare Host when request is secure.
 	req.Header.Set("Origin", "https://panel.example.com:443")
-	if !isSameOrigin(req, false) {
-		t.Fatalf("expected HTTPS :443 Origin to match bare Host without trustedProxyHeaders")
+	if !isSameOrigin(req, true) {
+		t.Fatalf("expected HTTPS :443 Origin to match bare Host with trusted X-Forwarded-Proto: https")
+	}
+	if isSameOrigin(req, false) {
+		t.Fatalf("expected HTTPS :443 Origin on plain HTTP to be rejected without trustedProxyHeaders")
 	}
 
 	// Non-default port mismatch (e.g. :80 vs https default :443) must still fail.
 	reqPortMismatch := httptest.NewRequest(http.MethodPost, "http://panel.example.com:80/api/v1/login", nil)
 	reqPortMismatch.Host = "panel.example.com:80"
+	reqPortMismatch.Header.Set("X-Forwarded-Proto", "https")
 	reqPortMismatch.Header.Set("Origin", "https://panel.example.com")
-	if isSameOrigin(reqPortMismatch, false) {
+	if isSameOrigin(reqPortMismatch, true) {
 		t.Fatalf("expected port mismatch (:80 vs https) to be rejected")
 	}
 

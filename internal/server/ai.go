@@ -80,7 +80,7 @@ func aiRequestErrorMessage(err error) string {
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		err = urlErr.Err
 	}
-	return sfTruncateUTF8Bytes(scDefaultedTrim(err.Error(), "请求失败"), 180)
+	return sfTruncateUTF8Bytes(scDefaultedTrim(sanitizeLogSecrets(err.Error()), "请求失败"), 180)
 }
 func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string, headers map[string]string, body []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, scIf[io.Reader](body != nil, bytes.NewReader(body), nil))
@@ -98,14 +98,15 @@ func aiDoJSON(ctx context.Context, client *http.Client, method, endpoint string,
 	const maxSuccess = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSuccess+1))
 	if err != nil {
-		return scIf(sfIsTimeoutErr(err), errors.New("读取 AI 响应超时（超过 18s），请稍后重试"), fmt.Errorf("读取 AI 响应失败: %w", err))
+		return scIf(sfIsTimeoutErr(err), errors.New("读取 AI 响应超时（超过 18s），请稍后重试"), fmt.Errorf("读取 AI 响应失败: %s", sanitizeLogSecrets(err.Error())))
 	}
 	env, envMsg := struct{ Error *struct{ Message string } }{}, ""
 	if json.Unmarshal(raw, &env) == nil && env.Error != nil {
-		envMsg = strings.TrimSpace(sfTruncateUTF8Bytes(env.Error.Message, maxHTTPErrorBodyBytes))
+		envMsg = strings.TrimSpace(sfTruncateUTF8Bytes(sanitizeLogSecrets(sfTruncateUTF8Bytes(env.Error.Message, maxHTTPErrorBodyBytes+512)), maxHTTPErrorBodyBytes))
 	}
 	if resp.StatusCode >= 300 {
-		return scIf(resp.StatusCode < 400, fmt.Errorf("AI 响应重定向(%d)，已拒绝跟随重定向，请检查 Base URL（如使用 https:// 或完整路径）", resp.StatusCode), fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, scDefaultedTrim(envMsg, strings.TrimSpace(sfTruncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes)))))
+		rawMsg := strings.TrimSpace(sfTruncateUTF8Bytes(sanitizeLogSecrets(sfTruncateUTF8Bytes(string(raw), maxHTTPErrorBodyBytes+512)), maxHTTPErrorBodyBytes))
+		return scIf(resp.StatusCode < 400, fmt.Errorf("AI 响应重定向(%d)，已拒绝跟随重定向，请检查 Base URL（如使用 https:// 或完整路径）", resp.StatusCode), fmt.Errorf("AI 响应错误: %d %s", resp.StatusCode, scDefaultedTrim(envMsg, rawMsg)))
 	}
 	if err := sfFirstErr(
 		sfRuleCheck{len(raw) > maxSuccess, fmt.Sprintf("AI 响应超过 %d 字节上限，已截断", maxSuccess)},

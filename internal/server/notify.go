@@ -428,7 +428,7 @@ func sfTruncateBytes(text string, limit int) string {
 	return out.String()
 }
 func sfSampleBody(body []byte) string {
-	text := strings.TrimSpace(string(body))
+	text := sanitizeLogSecrets(strings.TrimSpace(string(body)))
 	if runes := []rune(text); len(runes) > 120 {
 		return string(runes[:120]) + "…"
 	}
