@@ -302,21 +302,6 @@ const PUBLIC_I18N = {
     closeDialog: "Close",
   },
 };
-const timeFormatterCache = new Map();
-function getTimeFormatter(locale) {
-  const key = locale || "zh-CN";
-  if (!timeFormatterCache.has(key)) {
-    timeFormatterCache.set(
-      key,
-      new Intl.DateTimeFormat(key, {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      })
-    );
-  }
-  return timeFormatterCache.get(key);
-}
 const regionDisplayNamesCache = new Map();
 function regionDisplayNamesFor(locale) {
   if (typeof Intl === "undefined" || !Intl.DisplayNames) return null;
@@ -8514,7 +8499,7 @@ function formatTime(timestamp) {
   if (!Number.isFinite(ts) || ts <= 0) return "--";
   const date = new Date(ts * 1000);
   if (!Number.isFinite(date.getTime())) return "--";
-  return getTimeFormatter(publicLocale).format(date);
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
 function formatUptime(seconds = 0) {
