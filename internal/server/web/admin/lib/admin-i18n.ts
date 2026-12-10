@@ -96,7 +96,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["人机验证", "Human verification"],
   ["Turnstile 脚本加载失败", "Turnstile script failed to load"],
   ["Turnstile 加载失败", "Turnstile failed to load"],
-  ["Cloudflare Turnstile", "Cloudflare Turnstile"],
   ["完成验证后再提交管理员凭证。", "Complete verification before submitting administrator credentials."],
   ["正在验证身份…", "Verifying..."],
   ["确认登录", "Sign in"],
@@ -239,7 +238,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["获取模型列表失败", "Failed to fetch model list"],
   ["运维助手配置已保存", "Ops assistant configuration saved"],
   ["保存 AI 配置失败", "Failed to save AI configuration"],
-  ["Telegram AI 指令服务商", "Telegram AI command provider"],
   ["选择命令服务商…", "Select command provider..."],
   ["（未配置）", " (not configured)"],
   ["例如：请重点关注网络流量、下载量与离线情况…", "Example: focus on network traffic, downloads, and offline status..."],
@@ -477,10 +475,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["未分组", "Ungrouped"],
   ["节点配置编辑", "Node configuration editor"],
   ["Agent 更新", "Agent update"],
-  ["远程更新要求 Agent 使用 HTTPS 控制面", "Remote updates require the agent to use an HTTPS control plane"],
   ["地区代码", "Region code"],
 
-  ["/ 主机名：", "/ Hostname: "],
   ["配置文件不是有效的 JSON", "The configuration file is not valid JSON"],
   ["服务商配置", "Providers"],
   ["编辑服务商", "Edit provider"],
@@ -682,7 +678,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["网络连通性", "Network connectivity"],
   ["节点名称", "Node name"],
   ["节点健康度", "Node health"],
-  ["已接入 Agent", "Connected agents"],
   ["主控状态", "Server status"],
   ["资源热点", "Resource hotspots"],
   ["资源使用正常", "Resource usage is normal"],
@@ -864,7 +859,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ],
   ["telegram token 不能为空", "Telegram token cannot be empty"],
   ["telegram token 格式不正确", "Invalid Telegram token format"],
-  ["telegram 用户 ID 无效", "Invalid Telegram user ID"],
   ["测试节点地址不能为空", "Probe target address cannot be empty"],
   ["测试节点地址包含非法字符", "Probe target address contains invalid characters"],
   ["测试节点地址格式不正确", "Invalid probe target address format"],
@@ -888,10 +882,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   [
     "Docker 部署请设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock 以启用后台一键更新；否则请拉取最新镜像并重建容器",
     "For Docker deployments, set CM_ENABLE_DOCKER_UPDATE=1 and mount /var/run/docker.sock to enable one-click updates; otherwise pull the latest image and recreate the container",
-  ],
-  [
-    "Docker 部署的 Agent 需同时设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock 才能启用后台一键更新；否则请拉取最新镜像并重建容器",
-    "Docker-managed Agents require CM_ENABLE_DOCKER_UPDATE=1 and /var/run/docker.sock mounted for one-click updates; otherwise pull the latest image and recreate the container",
   ],
   [
     "当前 Docker Agent 未启用远程更新（请更新至支持容器内直接更新的新版镜像并保持 /app 可写；若使用只读根文件系统，可设置 CM_ENABLE_DOCKER_UPDATE=1 并挂载 /var/run/docker.sock）",
@@ -947,7 +937,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["基础 URL 格式无效", "Invalid base URL format"],
   ["基础 URL 不允许包含查询参数或锚点", "Base URL cannot contain query parameters or fragments"],
   ["邮件地址无效", "Invalid email address"],
-  ["邮件地址仅支持纯邮箱格式", "Email address must be a plain email address"],
   // 本轮产品审查新增：登录错误本地化、锁定保护、后台路径引导、配置导入恢复、升级状态与草稿保护
   ["存在校验错误", "Has validation errors"],
   ["账号格式无效，请检查后重试。", "Invalid username format. Check and try again."],
@@ -1112,1022 +1101,343 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
 ] as const;
 
 const zhToEn = new Map<string, string>(ADMIN_ZH_TO_EN_ENTRIES);
-// 反向表按 trim 后的英文建键：translateExact 查表前会 trim，而部分英文条目本身
-// 带首尾空格（如分段横幅片段），不 trim 会让英文→中文切换时这些片段无法回译。
-const enToZh = new Map<string, string>(
-  ADMIN_ZH_TO_EN_ENTRIES.map(([zh, en]) => [en.trim(), zh] as [string, string]),
-);
+
+// 精确词表与动态正则的所有中文源文案均包含 CJK/全角标点或 ℃；
+// 跳过纯 ASCII/数字文本（如 42.5%、11:04:28、↑ 1.2 MB/s）可避免 1 Hz 刷新时遍历全部正则。
+const ADMIN_TRANSLATABLE_CHAR_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef℃]/;
+
+const RENEWAL_PERIOD_EN: Record<string, string> = {
+  月: "Monthly",
+  季: "Quarterly",
+  半年: "Semi-annual",
+  年: "Yearly",
+};
 
 function pluralEn(count: string, singular: string, plural = `${singular}s`) {
   return `${count} ${count === "1" ? singular : plural}`;
 }
 
-const ADMIN_TEXT_PATTERNS: Array<{
-  zh: RegExp;
-  toEn: (match: RegExpMatchArray) => string;
-  en: RegExp;
-  toZh: (match: RegExpMatchArray) => string;
-}> = [
-  {
-    zh: /^(.+?)，但节点列表刷新失败：(.+)$/,
-    toEn: (match) =>
-      `${translateExact(match[1], "en-US")}, but node refresh failed: ${translateExact(match[2], "en-US")}`,
-    en: /^(.+?),\s+but node refresh failed:\s*(.+)$/,
-    toZh: (match) =>
-      `${translateExact(match[1], "zh-CN")}，但节点列表刷新失败：${translateExact(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^(.+?)，但历史数据清理失败：(.+)$/,
-    toEn: (match) =>
-      `${translateExact(match[1], "en-US")}, but history cleanup failed: ${translateExact(match[2], "en-US")}`,
-    en: /^(.+?),\s+but history cleanup failed:\s*(.+)$/,
-    toZh: (match) =>
-      `${translateExact(match[1], "zh-CN")}，但历史数据清理失败：${translateExact(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^编辑服务商\s+(.+)$/,
-    toEn: (match) => `Edit provider ${match[1]}`,
-    en: /^Edit provider\s+(.+)$/,
-    toZh: (match) => `编辑服务商 ${match[1]}`,
-  },
-  {
-    zh: /^(.+?)\s+验证成功$/,
-    toEn: (match) => `${translateSegment(match[1], "en-US")} verified successfully`,
-    en: /^(.+?)\s+verified successfully$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")} 验证成功`,
-  },
-  {
-    zh: /^(.+?)\s+模型列表已刷新$/,
-    toEn: (match) => `Model list refreshed for ${translateSegment(match[1], "en-US")}`,
-    en: /^Model list refreshed for\s+(.+)$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")} 模型列表已刷新`,
-  },
-  {
-    zh: /^已缓存\s+(\d+)\s+个模型候选$/,
-    toEn: (match) => `${match[1]} model candidates cached`,
-    en: /^(\d+)\s+model candidates cached$/,
-    toZh: (match) => `已缓存 ${match[1]} 个模型候选`,
-  },
-  {
-    zh: /^实时同步\s+(.+)$/,
-    toEn: (match) => `Live sync ${match[1]}`,
-    en: /^Live sync\s+(.+)$/,
-    toZh: (match) => `实时同步 ${match[1]}`,
-  },
-  {
-    zh: /^已删除的渠道\s+·\s+(.+)$/,
-    toEn: (match) => `Deleted channel · ${match[1]}`,
-    en: /^Deleted channel\s+·\s+(.+)$/,
-    toZh: (match) => `已删除的渠道 · ${match[1]}`,
-  },
-  {
-    zh: /^路径:\s*(.*)$/,
-    toEn: (match) => `Path: ${match[1]}`.trimEnd(),
-    en: /^Path:\s*(.*)$/,
-    toZh: (match) => `路径: ${match[1]}`.trimEnd(),
-  },
-  {
-    zh: /^TG\s+(已配|未配)，飞书(已配|未配)$/,
-    toEn: (match) =>
+type AdminTextPattern = readonly [RegExp, (match: RegExpMatchArray) => string];
+
+// 仅做 zh-CN -> en-US 方向映射；切回 zh-CN 时由下方 WeakMap 原样还原原文，无需反向引擎。
+const ADMIN_TEXT_PATTERNS: readonly AdminTextPattern[] = [
+  // 高频实时刷新文案（1 Hz 仪表盘/节点列表）优先命中，避免穿越百条低频错误正则。
+  [/^(\d+) 天 (\d+) 小时$/, (match) => `${match[1]}d ${match[2]}h`],
+  [/^(\d+) 小时 (\d+) 分钟$/, (match) => `${match[1]}h ${match[2]}m`],
+  [/^(\d+)\s+分钟$/, (match) => `${match[1]} min`],
+  [/^(\d+) \/ (\d+) 在线$/, (match) => `${match[1]} / ${match[2]} online`],
+  [/^涉及 (\d+) 台节点$/, (match) => `Across ${match[1]} node${Number(match[1]) === 1 ? "" : "s"}`],
+  [/^内存 (.+) · 运行 (.+)$/, (match) => `Memory ${match[1]} · up ${translateSegment(match[2])}`],
+  [
+    /^(.+?)，但节点列表刷新失败：(.+)$/,
+    (match) =>
+      `${translateExact(match[1])}, but node refresh failed: ${translateExact(match[2])}`,
+  ],
+  [
+    /^(.+?)，但历史数据清理失败：(.+)$/,
+    (match) =>
+      `${translateExact(match[1])}, but history cleanup failed: ${translateExact(match[2])}`,
+  ],
+  [/^编辑服务商\s+(.+)$/, (match) => `Edit provider ${match[1]}`],
+  [/^(.+?)\s+验证成功$/, (match) => `${translateSegment(match[1])} verified successfully`],
+  [/^(.+?)\s+模型列表已刷新$/, (match) => `Model list refreshed for ${translateSegment(match[1])}`],
+  [/^已缓存\s+(\d+)\s+个模型候选$/, (match) => `${match[1]} model candidates cached`],
+  [/^实时同步\s+(.+)$/, (match) => `Live sync ${match[1]}`],
+  [/^已删除的渠道\s+·\s+(.+)$/, (match) => `Deleted channel · ${match[1]}`],
+  [/^路径:\s*(.*)$/, (match) => `Path: ${match[1]}`.trimEnd()],
+  [
+    /^TG\s+(已配|未配)，飞书(已配|未配)$/,
+    (match) =>
       `TG ${match[1] === "已配" ? "configured" : "not configured"}, Feishu ${
         match[2] === "已配" ? "configured" : "not configured"
       }`,
-    en: /^TG\s+(configured|not configured),\s+Feishu\s+(configured|not configured)$/,
-    toZh: (match) =>
-      `TG ${match[1] === "configured" ? "已配" : "未配"}，飞书${
-        match[2] === "configured" ? "已配" : "未配"
-      }`,
-  },
-  {
-    zh: /^请在\s+(\d+)\s+分\s+(\d+)\s+秒后重试。$/,
-    toEn: (match) => `Retry in ${match[1]} min ${match[2]} sec.`,
-    en: /^Retry in\s+(\d+)\s+min\s+(\d+)\s+sec\.$/,
-    toZh: (match) => `请在 ${match[1]} 分 ${match[2]} 秒后重试。`,
-  },
-  {
-    zh: /^尝试次数过多，请在\s+(\d+)\s+秒后重试$/,
-    toEn: (match) => `Too many attempts. Retry in ${match[1]} sec.`,
-    en: /^Too many attempts\. Retry in\s+(\d+)\s+sec\.$/,
-    toZh: (match) => `尝试次数过多，请在 ${match[1]} 秒后重试`,
-  },
-  {
-    zh: /^使用\s+(.+)\s+登录$/,
-    toEn: (match) => `Sign in with ${match[1]}`,
-    en: /^Sign in with\s+(.+)$/,
-    toZh: (match) => `使用 ${match[1]} 登录`,
-  },
-  {
-    zh: /^后台路径已更新为\s+(.+)，正在跳转至新地址…$/,
-    toEn: (match) => `Admin path updated to ${match[1]}, redirecting...`,
-    en: /^Admin path updated to\s+(.+),\s+redirecting\.\.\.$/,
-    toZh: (match) => `后台路径已更新为 ${match[1]}，正在跳转至新地址…`,
-  },
-  {
-    zh: /^后台路径已更新为\s+(.+)$/,
-    toEn: (match) => `Admin path updated to ${match[1]}`,
-    en: /^Admin path updated to\s+(.+)$/,
-    toZh: (match) => `后台路径已更新为 ${match[1]}`,
-  },
-  {
-    zh: /^服务端更新已开始，目标版本\s+(.+)$/,
-    toEn: (match) => `Server update started. Target version: ${match[1]}`,
-    en: /^Server update started\. Target version:\s+(.+)$/,
-    toZh: (match) => `服务端更新已开始，目标版本 ${match[1]}`,
-  },
-  {
-    zh: /^发现新版本\s+(.+)$/,
-    toEn: (match) => `New version ${match[1]} available`,
-    en: /^New version\s+(.+?)\s+available$/,
-    toZh: (match) => `发现新版本 ${match[1]}`,
-  },
-  {
-    zh: /^Node ID:\s+(.+)\s+\/\s+主机名：(.+)\s+\/\s+Agent:\s+(.+)$/,
-    toEn: (match) => `Node ID: ${match[1]} / Hostname: ${match[2]} / Agent: ${match[3]}`,
-    en: /^Node ID:\s+(.+)\s+\/\s+Hostname:\s+(.+)\s+\/\s+Agent:\s+(.+)$/,
-    toZh: (match) => `Node ID: ${match[1]} / 主机名：${match[2]} / Agent: ${match[3]}`,
-  },
-  {
-    zh: /^CPU\s+(.+)%\s+\/\s+内存\s+(.+)%$/,
-    toEn: (match) => `CPU ${match[1]}% / Memory ${match[2]}%`,
-    en: /^CPU\s+(.+)%\s+\/\s+Memory\s+(.+)%$/,
-    toZh: (match) => `CPU ${match[1]}% / 内存 ${match[2]}%`,
-  },
-  {
-    zh: /^带宽：(.+)$/,
-    toEn: (match) => `Bandwidth: ${match[1]}`,
-    en: /^Bandwidth:\s*(.+)$/,
-    toZh: (match) => `带宽：${match[1]}`,
-  },
-  {
-    zh: /^留空或填 0 为每\s+(\d+)\s+秒。$/,
-    toEn: (match) => `Leave blank or enter 0 for every ${match[1]} seconds.`,
-    en: /^Leave blank or enter 0 for every\s+(\d+)\s+seconds\.$/,
-    toZh: (match) => `留空或填 0 为每 ${match[1]} 秒。`,
-  },
-  {
-    zh: /^(\d+)\s+个节点$/,
-    toEn: (match) => pluralEn(match[1], "node"),
-    en: /^(\d+)\s+nodes?$/,
-    toZh: (match) => `${match[1]} 个节点`,
-  },
-  {
-    zh: /^(\d+)\s+个分组\s+·\s+(\d+)\s+个节点$/,
-    toEn: (match) => `${pluralEn(match[1], "group")} · ${pluralEn(match[2], "node")}`,
-    en: /^(\d+)\s+groups?\s+·\s+(\d+)\s+nodes?$/,
-    toZh: (match) => `${match[1]} 个分组 · ${match[2]} 个节点`,
-  },
-  {
-    // O-01：探测设置「下发」列的「N 个分组」。
-    zh: /^(\d+)\s+个分组$/,
-    toEn: (match) => pluralEn(match[1], "group"),
-    en: /^(\d+)\s+groups?$/,
-    toZh: (match) => `${match[1]} 个分组`,
-  },
-  {
-    // P1：没有下发范围、由节点抽屉手动选择的节点数。
-    zh: /^(\d+)\s+个节点（手动）$/,
-    toEn: (match) => `${pluralEn(match[1], "node")} (manual)`,
-    en: /^(\d+)\s+nodes? \(manual\)$/,
-    toZh: (match) => `${match[1]} 个节点（手动）`,
-  },
-  {
-    // P1：探测设置列表顶部的未下发提示。
-    zh: /^(\d+)\s+个探测目标未下发到任何节点，不会产生探测数据。$/,
-    toEn: (match) =>
+  ],
+  [/^请在\s+(\d+)\s+分\s+(\d+)\s+秒后重试。$/, (match) => `Retry in ${match[1]} min ${match[2]} sec.`],
+  [/^尝试次数过多，请在\s+(\d+)\s+秒后重试$/, (match) => `Too many attempts. Retry in ${match[1]} sec.`],
+  [/^使用\s+(.+)\s+登录$/, (match) => `Sign in with ${match[1]}`],
+  [/^后台路径已更新为\s+(.+)，正在跳转至新地址…$/, (match) => `Admin path updated to ${match[1]}, redirecting...`],
+  [/^后台路径已更新为\s+(.+)$/, (match) => `Admin path updated to ${match[1]}`],
+  [/^服务端更新已开始，目标版本\s+(.+)$/, (match) => `Server update started. Target version: ${match[1]}`],
+  [/^发现新版本\s+(.+)$/, (match) => `New version ${match[1]} available`],
+  [
+    /^Node ID:\s+(.+)\s+\/\s+主机名：(.+)\s+\/\s+Agent:\s+(.+)$/,
+    (match) => `Node ID: ${match[1]} / Hostname: ${match[2]} / Agent: ${match[3]}`,
+  ],
+  [/^CPU\s+(.+)%\s+\/\s+内存\s+(.+)%$/, (match) => `CPU ${match[1]}% / Memory ${match[2]}%`],
+  [/^带宽：(.+)$/, (match) => `Bandwidth: ${match[1]}`],
+  [/^留空或填 0 为每\s+(\d+)\s+秒。$/, (match) => `Leave blank or enter 0 for every ${match[1]} seconds.`],
+  [/^(\d+)\s+个节点$/, (match) => pluralEn(match[1], "node")],
+  [
+    /^(\d+)\s+个分组\s+·\s+(\d+)\s+个节点$/,
+    (match) => `${pluralEn(match[1], "group")} · ${pluralEn(match[2], "node")}`,
+  ],
+  // O-01：探测设置「下发」列的「N 个分组」。
+  [/^(\d+)\s+个分组$/, (match) => pluralEn(match[1], "group")],
+  // P1：没有下发范围、由节点抽屉手动选择的节点数。
+  [/^(\d+)\s+个节点（手动）$/, (match) => `${pluralEn(match[1], "node")} (manual)`],
+  // P1：探测设置列表顶部的未下发提示。
+  [
+    /^(\d+)\s+个探测目标未下发到任何节点，不会产生探测数据。$/,
+    (match) =>
       `${match[1]} ${match[1] === "1" ? "probe is" : "probes are"} not deployed to any node and will not generate probe data.`,
-    en: /^(\d+)\s+probes? (?:is|are) not deployed to any node and will not generate probe data\.$/,
-    toZh: (match) => `${match[1]} 个探测目标未下发到任何节点，不会产生探测数据。`,
-  },
-  {
-    zh: /^(\d+)\s+个标签$/,
-    toEn: (match) => pluralEn(match[1], "tag"),
-    en: /^(\d+)\s+tags?$/,
-    toZh: (match) => `${match[1]} 个标签`,
-  },
-  {
-    zh: /^(\d+)\s+个标签 · (\d+)\s+个节点$/,
-    toEn: (match) => `${pluralEn(match[1], "tag")} · ${pluralEn(match[2], "node")}`,
-    en: /^(\d+)\s+tags? · (\d+)\s+nodes?$/,
-    toZh: (match) => `${match[1]} 个标签 · ${match[2]} 个节点`,
-  },
-  {
-    zh: /^共\s+(\d+)\s+个有效标签$/,
-    toEn: (match) => `${pluralEn(match[1], "valid tag")} total`,
-    en: /^(\d+)\s+valid tags? total$/,
-    toZh: (match) => `共 ${match[1]} 个有效标签`,
-  },
-  {
-    zh: /^已选\s+(\d+)\s+个探测目标。\s+其中\s+(\d+)\s+个 TCP 目标使用了自定义间隔。$/,
-    toEn: (match) => `${match[1]} probes selected. ${match[2]} TCP probes use a custom interval.`,
-    en: /^(\d+)\s+probes selected\.\s+(\d+)\s+TCP probes use a custom interval\.$/,
-    toZh: (match) => `已选 ${match[1]} 个探测目标。 其中 ${match[2]} 个 TCP 目标使用了自定义间隔。`,
-  },
-  {
-    zh: /^已选\s+(\d+)\s+个探测目标。$/,
-    toEn: (match) => `${match[1]} probes selected.`,
-    en: /^(\d+)\s+probes selected\.$/,
-    toZh: (match) => `已选 ${match[1]} 个探测目标。`,
-  },
-  {
-    zh: /^其中\s+(\d+)\s+个 TCP 目标使用了自定义间隔。$/,
-    toEn: (match) => `${match[1]} TCP probes use a custom interval.`,
-    en: /^(\d+)\s+TCP probes use a custom interval\.$/,
-    toZh: (match) => `其中 ${match[1]} 个 TCP 目标使用了自定义间隔。`,
-  },
-  {
-    zh: /^(\d+)\s+秒$/,
-    toEn: (match) => `${match[1]} seconds`,
-    en: /^(\d+)\s+seconds$/,
-    toZh: (match) => `${match[1]} 秒`,
-  },
-  {
-    zh: /^(\d+)\s+秒前$/,
-    toEn: (match) => `${match[1]} seconds ago`,
-    en: /^(\d+)\s+seconds ago$/,
-    toZh: (match) => `${match[1]} 秒前`,
-  },
-  {
-    zh: /^(\d+)\s+分钟前$/,
-    toEn: (match) => `${match[1]} minutes ago`,
-    en: /^(\d+)\s+minutes ago$/,
-    toZh: (match) => `${match[1]} 分钟前`,
-  },
-  {
-    zh: /^(\d+)\s+小时前$/,
-    toEn: (match) => `${match[1]} hours ago`,
-    en: /^(\d+)\s+hours ago$/,
-    toZh: (match) => `${match[1]} 小时前`,
-  },
-  {
-    zh: /^(\d+)\s+天前$/,
-    toEn: (match) => `${match[1]} days ago`,
-    en: /^(\d+)\s+days ago$/,
-    toZh: (match) => `${match[1]} 天前`,
-  },
+  ],
+  [/^(\d+)\s+个标签$/, (match) => pluralEn(match[1], "tag")],
+  [/^(\d+)\s+个标签 · (\d+)\s+个节点$/, (match) => `${pluralEn(match[1], "tag")} · ${pluralEn(match[2], "node")}`],
+  [/^共\s+(\d+)\s+个有效标签$/, (match) => `${pluralEn(match[1], "valid tag")} total`],
+  [
+    /^已选\s+(\d+)\s+个探测目标。\s+其中\s+(\d+)\s+个 TCP 目标使用了自定义间隔。$/,
+    (match) => `${match[1]} probes selected. ${match[2]} TCP probes use a custom interval.`,
+  ],
+  [/^已选\s+(\d+)\s+个探测目标。$/, (match) => `${match[1]} probes selected.`],
+  [/^其中\s+(\d+)\s+个 TCP 目标使用了自定义间隔。$/, (match) => `${match[1]} TCP probes use a custom interval.`],
+  [/^(\d+)\s+秒$/, (match) => `${match[1]} seconds`],
+  [/^(\d+)\s+秒前$/, (match) => `${match[1]} seconds ago`],
+  [/^(\d+)\s+分钟前$/, (match) => `${match[1]} minutes ago`],
+  [/^(\d+)\s+小时前$/, (match) => `${match[1]} hours ago`],
+  [/^(\d+)\s+天前$/, (match) => `${match[1]} days ago`],
   // F4 告警规则：列表「条件 / 范围 / 状态」列、抽屉多选摘要与模拟评估值的动态文案。
   // 具体的「分组：X 等 N 项」须排在通用「X 等 N 项」之前。
-  {
-    zh: /^告警中\s+(\d+)\s+台$/,
-    toEn: (match) => `${match[1]} alerting`,
-    en: /^(\d+)\s+alerting$/,
-    toZh: (match) => `告警中 ${match[1]} 台`,
-  },
-  {
-    zh: /^离线判定\s+(\d+)\s+分钟$/,
-    toEn: (match) => `Offline after ${match[1]} min`,
-    en: /^Offline after\s+(\d+)\s+min$/,
-    toZh: (match) => `离线判定 ${match[1]} 分钟`,
-  },
-  {
-    zh: /^提前\s+([0-9][0-9\s·]*?)\s*天提醒$/,
-    toEn: (match) => `Remind ${match[1]} days ahead`,
-    en: /^Remind\s+([0-9][0-9\s·]*?)\s+days ahead$/,
-    toZh: (match) => `提前 ${match[1]} 天提醒`,
-  },
-  {
-    zh: /^流量配额\s+≥\s+([0-9.]+)%$/,
-    toEn: (match) => `Traffic quota ≥ ${match[1]}%`,
-    en: /^Traffic quota\s+≥\s+([0-9.]+)%$/,
-    toZh: (match) => `流量配额 ≥ ${match[1]}%`,
-  },
-  {
-    // 窗口类阈值规则的条件描述：「CPU 使用率 > 90% · 近 5 分钟内 70% 时间越限」。
-    // 不说“持续 N 分钟”：判的是窗口内越限时间占比，不是连续越限。
-    zh: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|℃|ms|个|Mbps)?\s*·\s*近\s+(\d+)\s+分钟内\s+(\d+)%\s+时间越限$/,
-    toEn: (match) =>
-      `${translateSegment(match[1], "en-US")} ${match[2]} ${match[3]}${translateRuleUnit(match[4])} · over ${match[6]}% of the last ${match[5]} min`,
-    en: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|°C|ms|Mbps)?\s*·\s*over\s+(\d+)%\s+of\s+the\s+last\s+(\d+)\s+min$/,
-    toZh: (match) =>
-      `${translateSegment(match[1], "zh-CN")} ${match[2]} ${match[3]}${translateRuleUnitToZh(match[4])} · 近 ${match[6]} 分钟内 ${match[5]}% 时间越限`,
-  },
-  {
-    // 规则抽屉「持续时间」下方的判定口径说明（按规则实际 ratio 展示）。
-    zh: /^窗口内超过\s+(\d+)%\s+的时间越限才告警，越限时间降到\s+(\d+)%\s+以下才恢复，避免偶发波动反复通知。$/,
-    toEn: (match) =>
+  [/^告警中\s+(\d+)\s+台$/, (match) => `${match[1]} alerting`],
+  [/^离线判定\s+(\d+)\s+分钟$/, (match) => `Offline after ${match[1]} min`],
+  [/^提前\s+([0-9][0-9\s·]*?)\s*天提醒$/, (match) => `Remind ${match[1]} days ahead`],
+  [/^流量配额\s+≥\s+([0-9.]+)%$/, (match) => `Traffic quota ≥ ${match[1]}%`],
+  // 窗口类阈值规则的条件描述：「CPU 使用率 > 90% · 近 5 分钟内 70% 时间越限」。
+  // 不说“持续 N 分钟”：判的是窗口内越限时间占比，不是连续越限。
+  [
+    /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|℃|ms|个|Mbps)?\s*·\s*近\s+(\d+)\s+分钟内\s+(\d+)%\s+时间越限$/,
+    (match) =>
+      `${translateSegment(match[1])} ${match[2]} ${match[3]}${translateRuleUnit(match[4])} · over ${match[6]}% of the last ${match[5]} min`,
+  ],
+  // 规则抽屉「持续时间」下方的判定口径说明（按规则实际 ratio 展示）。
+  [
+    /^窗口内超过\s+(\d+)%\s+的时间越限才告警，越限时间降到\s+(\d+)%\s+以下才恢复，避免偶发波动反复通知。$/,
+    (match) =>
       `Alerts trigger only when more than ${match[1]}% of the window is over the threshold, and clear once it drops to ${match[2]}% or below. This prevents repeated notifications from brief fluctuations.`,
-    en: /^Alerts trigger only when more than\s+(\d+)%\s+of the window is over the threshold, and clear once it drops to\s+(\d+)%\s+or below\. This prevents repeated notifications from brief fluctuations\.$/,
-    toZh: (match) =>
-      `窗口内超过 ${match[1]}% 的时间越限才告警，越限时间降到 ${match[2]}% 以下才恢复，避免偶发波动反复通知。`,
-  },
-  {
-    zh: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|℃|ms|个|Mbps)?$/,
-    toEn: (match) =>
-      `${translateSegment(match[1], "en-US")} ${match[2]} ${match[3]}${translateRuleUnit(match[4])}`,
-    en: /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|°C|ms|Mbps)?$/,
-    toZh: (match) =>
-      `${translateSegment(match[1], "zh-CN")} ${match[2]} ${match[3]}${translateRuleUnitToZh(match[4])}`,
-  },
-  {
-    zh: /^全部节点\s+·\s+排除\s+(\d+)\s+台$/,
-    toEn: (match) => `All nodes · ${match[1]} excluded`,
-    en: /^All nodes\s+·\s+(\d+)\s+excluded$/,
-    toZh: (match) => `全部节点 · 排除 ${match[1]} 台`,
-  },
-  {
-    zh: /^(\d+)\s+个节点\s+·\s+分组：(.+?)\s+等\s+(\d+)\s+项$/,
-    toEn: (match) =>
-      `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2], "en-US")} (${match[3]} total)`,
-    en: /^(\d+)\s+nodes?\s+·\s+Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
-    toZh: (match) =>
-      `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")} 等 ${match[3]} 项`,
-  },
-  {
-    zh: /^(\d+)\s+个节点\s+·\s+分组：(.+)$/,
-    toEn: (match) => `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2], "en-US")}`,
-    en: /^(\d+)\s+nodes?\s+·\s+Group:\s+(.+)$/,
-    toZh: (match) => `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^(探测延迟|丢包率)（(.+)）$/,
-    toEn: (match) => `${translateSegment(match[1], "en-US")} (${match[2]})`,
-    en: /^(Probe latency|Packet loss) \((.+)\)$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")}（${match[2]}）`,
-  },
-  {
-    zh: /^分组：(.+?)\s+等\s+(\d+)\s+项$/,
-    toEn: (match) => `Group: ${translateNameSegment(match[1], "en-US")} (${match[2]} total)`,
-    en: /^Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
-    toZh: (match) => `分组：${translateNameSegment(match[1], "zh-CN")} 等 ${match[2]} 项`,
-  },
-  {
-    zh: /^分组：(.+)$/,
-    toEn: (match) => `Group: ${translateNameSegment(match[1], "en-US")}`,
-    en: /^Group:\s+(.+)$/,
-    toZh: (match) => `分组：${translateNameSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^已选\s+(\d+)\s+个节点$/,
-    toEn: (match) => `${pluralEn(match[1], "node")} selected`,
-    en: /^(\d+)\s+nodes? selected$/,
-    toZh: (match) => `已选 ${match[1]} 个节点`,
-  },
-  {
-    zh: /^已选\s+(\d+)\s+项$/,
-    toEn: (match) => `${match[1]} selected`,
-    en: /^(\d+)\s+selected$/,
-    toZh: (match) => `已选 ${match[1]} 项`,
-  },
-  {
-    zh: /^(\d+)\s+分钟$/,
-    toEn: (match) => `${match[1]} min`,
-    en: /^(\d+)\s+min$/,
-    toZh: (match) => `${match[1]} 分钟`,
-  },
-  {
-    zh: /^(-?\d+)\s*个$/,
-    toEn: (match) => `${match[1]} count`,
-    en: /^(-?\d+)\s+count$/,
-    toZh: (match) => `${match[1]} 个`,
-  },
-  {
-    zh: /^(-?\d+)\s+天$/,
-    toEn: (match) => `${match[1]} ${Math.abs(Number(match[1])) === 1 ? "day" : "days"}`,
-    en: /^(-?\d+)\s+days?$/,
-    toZh: (match) => `${match[1]} 天`,
-  },
-  {
-    zh: /^(-?[0-9.]+)\s*℃$/,
-    toEn: (match) => `${match[1]}°C`,
-    en: /^(-?[0-9.]+)\s*°C$/,
-    toZh: (match) => `${match[1]}℃`,
-  },
-  {
-    zh: /^(.+?)\s+等\s+(\d+)\s+项$/,
-    toEn: (match) => `${match[1]} (${match[2]} total)`,
-    en: /^(.+?)\s+\((\d+)\s+total\)$/,
-    toZh: (match) => `${match[1]} 等 ${match[2]} 项`,
-  },
-  {
-    zh: /^已检查到最新版本\s+(.+)$/,
-    toEn: (match) => `Latest version detected: ${match[1]}`,
-    en: /^Latest version detected:\s+(.+)$/,
-    toZh: (match) => `已检查到最新版本 ${match[1]}`,
-  },
-  {
-    zh: /^Agent 更新任务已下发，目标版本\s+(.+)$/,
-    toEn: (match) => `Agent update task dispatched. Target version: ${match[1]}`,
-    en: /^Agent update task dispatched\. Target version:\s+(.+)$/,
-    toZh: (match) => `Agent 更新任务已下发，目标版本 ${match[1]}`,
-  },
-  {
-    zh: /^确认删除节点“(.+)”？$/,
-    toEn: (match) => `Delete node "${match[1]}"?`,
-    en: /^Delete node "(.+)"\?$/,
-    toZh: (match) => `确认删除节点“${match[1]}”？`,
-  },
-  {
-    zh: /^TCP 端口需为 1 - (\d+)。$/,
-    toEn: (match) => `TCP port must be 1 - ${match[1]}.`,
-    en: /^TCP port must be 1 - (\d+)\.$/,
-    toZh: (match) => `TCP 端口需为 1 - ${match[1]}。`,
-  },
-  {
-    zh: /^探测间隔需为 0 - (\d+) 秒。$/,
-    toEn: (match) => `Probe interval must be 0 - ${match[1]} seconds.`,
-    en: /^Probe interval must be 0 - (\d+) seconds\.$/,
-    toZh: (match) => `探测间隔需为 0 - ${match[1]} 秒。`,
-  },
-  {
-    zh: /^兼容服务商\s+(\d+)$/,
-    toEn: (match) => `Compatible provider ${match[1]}`,
-    en: /^Compatible provider\s+(\d+)$/,
-    toZh: (match) => `兼容服务商 ${match[1]}`,
-  },
-  {
-    zh: /^服务商类型：(.+)$/,
-    toEn: (match) => `Provider type: ${translateSegment(match[1], "en-US")}`,
-    en: /^Provider type:\s*(.+)$/,
-    toZh: (match) => `服务商类型：${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    // §6 术语表：分组排序副标题统一为新术语「分组 · 第 N 位 / 共 M 个」。
-    zh: /^分组 · 第\s+(\d+)\s+位 \/ 共\s+(\d+)\s+个$/,
-    toEn: (match) => `Group · position ${match[1]} of ${match[2]}`,
-    en: /^Group · position (\d+) of (\d+)$/,
-    toZh: (match) => `分组 · 第 ${match[1]} 位 / 共 ${match[2]} 个`,
-  },
-  {
-    zh: /^标签 · 所属分组\s+(.+)$/,
-    toEn: (match) => `Tag · group ${translateNameSegment(match[1], "en-US")}`,
-    en: /^Tag · group\s+(.+)$/,
-    toZh: (match) => `标签 · 所属分组 ${translateNameSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^第\s+(\d+)\s+\/\s+(\d+)\s+位$/,
-    toEn: (match) => `Position ${match[1]} of ${match[2]}`,
-    en: /^Position (\d+) of (\d+)$/,
-    toZh: (match) => `第 ${match[1]} / ${match[2]} 位`,
-  },
-  {
-    zh: /^第\s+(\d+)\s+个分组$/,
-    toEn: (match) => `group ${match[1]}`,
-    en: /^group (\d+)$/,
-    toZh: (match) => `第 ${match[1]} 个分组`,
-  },
-  {
-    zh: /^第\s+(\d+)\s+个分组\s+名称不能为空。$/,
-    toEn: (match) => `Group ${match[1]}: name cannot be empty.`,
-    en: /^Group (\d+): name cannot be empty\.$/,
-    toZh: (match) => `第 ${match[1]} 个分组 名称不能为空。`,
-  },
-  {
-    zh: /^分组“(.+)”重复，请保留唯一名称。$/,
-    toEn: (match) => `Group "${match[1]}" is duplicated; keep names unique.`,
-    en: /^Group "(.+)" is duplicated; keep names unique\.$/,
-    toZh: (match) => `分组“${match[1]}”重复，请保留唯一名称。`,
-  },
-  {
-    zh: /^(.+?)\s+下第\s+(\d+)\s+个标签名称不能为空。$/,
-    toEn: (match) =>
-      `Tag ${match[2]} under ${translateNameSegment(match[1], "en-US")}: name cannot be empty.`,
-    en: /^Tag\s+(\d+)\s+under\s+(.+?): name cannot be empty\.$/,
-    toZh: (match) =>
-      `${translateNameSegment(match[2], "zh-CN")} 下第 ${match[1]} 个标签名称不能为空。`,
-  },
-  {
-    zh: /^(.+?)\s+下的标签与展示页固定标签冲突，请换一个名称。$/,
-    toEn: (match) =>
-      `Tags under ${translateNameSegment(match[1], "en-US")} conflict with a fixed monitor page label; choose another name.`,
-    en: /^Tags under (.*?) conflict with a fixed monitor page label; choose another name\.$/,
-    toZh: (match) =>
-      `${translateNameSegment(match[1], "zh-CN")} 下的标签与展示页固定标签冲突，请换一个名称。`,
-  },
-  {
-    zh: /^(.+?)\s+下标签“(.+)”重复，请保留唯一名称。$/,
-    toEn: (match) =>
-      `Tag "${match[2]}" under ${translateNameSegment(match[1], "en-US")} is duplicated; keep names unique.`,
-    en: /^Tag "(.*)" under (.*?) is duplicated; keep names unique\.$/,
-    toZh: (match) =>
-      `${translateNameSegment(match[2], "zh-CN")} 下标签“${match[1]}”重复，请保留唯一名称。`,
-  },
-  {
-    zh: /^单个节点最多选择\s+(\d+)\s+个探测项。$/,
-    toEn: (match) => `A node can select at most ${match[1]} probes.`,
-    en: /^A node can select at most (\d+) probes\.$/,
-    toZh: (match) => `单个节点最多选择 ${match[1]} 个探测项。`,
-  },
-  {
-    zh: /^已下发\s+(\d+)$/,
-    toEn: (match) => `Dispatched ${match[1]}`,
-    en: /^Dispatched (\d+)$/,
-    toZh: (match) => `已下发 ${match[1]}`,
-  },
-  {
-    zh: /^已是最新\s+(\d+)$/,
-    toEn: (match) => `Up to date ${match[1]}`,
-    en: /^Up to date (\d+)$/,
-    toZh: (match) => `已是最新 ${match[1]}`,
-  },
-  {
-    zh: /^失败\s+(\d+)$/,
-    toEn: (match) => `Failed ${match[1]}`,
-    en: /^Failed (\d+)$/,
-    toZh: (match) => `失败 ${match[1]}`,
-  },
-  {
-    // 末尾接「；失败原因」时不在这里吞掉整句：留给 translateExact 按「；」拆分逐句翻译。
-    zh: /^批量更新完成：([^；]+)$/,
-    toEn: (match) =>
+  ],
+  [
+    /^(.+?)\s+(>|<)\s+([0-9.]+)\s*(%|℃|ms|个|Mbps)?$/,
+    (match) =>
+      `${translateSegment(match[1])} ${match[2]} ${match[3]}${translateRuleUnit(match[4])}`,
+  ],
+  [/^全部节点\s+·\s+排除\s+(\d+)\s+台$/, (match) => `All nodes · ${match[1]} excluded`],
+  [
+    /^(\d+)\s+个节点\s+·\s+分组：(.+?)\s+等\s+(\d+)\s+项$/,
+    (match) =>
+      `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2])} (${match[3]} total)`,
+  ],
+  [
+    /^(\d+)\s+个节点\s+·\s+分组：(.+)$/,
+    (match) => `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2])}`,
+  ],
+  [/^(探测延迟|丢包率)（(.+)）$/, (match) => `${translateSegment(match[1])} (${match[2]})`],
+  [/^分组：(.+?)\s+等\s+(\d+)\s+项$/, (match) => `Group: ${translateNameSegment(match[1])} (${match[2]} total)`],
+  [/^分组：(.+)$/, (match) => `Group: ${translateNameSegment(match[1])}`],
+  [/^已选\s+(\d+)\s+个节点$/, (match) => `${pluralEn(match[1], "node")} selected`],
+  [/^已选\s+(\d+)\s+项$/, (match) => `${match[1]} selected`],
+  [/^(-?\d+)\s*个$/, (match) => `${match[1]} count`],
+  [/^(-?\d+)\s+天$/, (match) => `${match[1]} ${Math.abs(Number(match[1])) === 1 ? "day" : "days"}`],
+  [/^(-?[0-9.]+)\s*℃$/, (match) => `${match[1]}°C`],
+  [/^(.+?)\s+等\s+(\d+)\s+项$/, (match) => `${match[1]} (${match[2]} total)`],
+  [/^已检查到最新版本\s+(.+)$/, (match) => `Latest version detected: ${match[1]}`],
+  [/^Agent 更新任务已下发，目标版本\s+(.+)$/, (match) => `Agent update task dispatched. Target version: ${match[1]}`],
+  [/^确认删除节点“(.+)”？$/, (match) => `Delete node "${match[1]}"?`],
+  [/^TCP 端口需为 1 - (\d+)。$/, (match) => `TCP port must be 1 - ${match[1]}.`],
+  [/^探测间隔需为 0 - (\d+) 秒。$/, (match) => `Probe interval must be 0 - ${match[1]} seconds.`],
+  [/^兼容服务商\s+(\d+)$/, (match) => `Compatible provider ${match[1]}`],
+  [/^服务商类型：(.+)$/, (match) => `Provider type: ${translateSegment(match[1])}`],
+  // §6 术语表：分组排序副标题统一为新术语「分组 · 第 N 位 / 共 M 个」。
+  [/^分组 · 第\s+(\d+)\s+位 \/ 共\s+(\d+)\s+个$/, (match) => `Group · position ${match[1]} of ${match[2]}`],
+  [/^标签 · 所属分组\s+(.+)$/, (match) => `Tag · group ${translateNameSegment(match[1])}`],
+  [/^第\s+(\d+)\s+\/\s+(\d+)\s+位$/, (match) => `Position ${match[1]} of ${match[2]}`],
+  [/^第\s+(\d+)\s+个分组$/, (match) => `group ${match[1]}`],
+  [/^第\s+(\d+)\s+个分组\s+名称不能为空。$/, (match) => `Group ${match[1]}: name cannot be empty.`],
+  [/^分组“(.+)”重复，请保留唯一名称。$/, (match) => `Group "${match[1]}" is duplicated; keep names unique.`],
+  [
+    /^(.+?)\s+下第\s+(\d+)\s+个标签名称不能为空。$/,
+    (match) =>
+      `Tag ${match[2]} under ${translateNameSegment(match[1])}: name cannot be empty.`,
+  ],
+  [
+    /^(.+?)\s+下的标签与展示页固定标签冲突，请换一个名称。$/,
+    (match) =>
+      `Tags under ${translateNameSegment(match[1])} conflict with a fixed monitor page label; choose another name.`,
+  ],
+  [
+    /^(.+?)\s+下标签“(.+)”重复，请保留唯一名称。$/,
+    (match) =>
+      `Tag "${match[2]}" under ${translateNameSegment(match[1])} is duplicated; keep names unique.`,
+  ],
+  [/^单个节点最多选择\s+(\d+)\s+个探测项。$/, (match) => `A node can select at most ${match[1]} probes.`],
+  [/^已下发\s+(\d+)$/, (match) => `Dispatched ${match[1]}`],
+  [/^已是最新\s+(\d+)$/, (match) => `Up to date ${match[1]}`],
+  [/^失败\s+(\d+)$/, (match) => `Failed ${match[1]}`],
+  // 末尾接「；失败原因」时不在这里吞掉整句：留给 translateExact 按「；」拆分逐句翻译。
+  [
+    /^批量更新完成：([^；]+)$/,
+    (match) =>
       `Bulk update completed: ${match[1]
         .split("，")
-        .map((part) => translateSegment(part.trim(), "en-US"))
+        .map((part) => translateSegment(part.trim()))
         .join(", ")}`,
-    en: /^Bulk update completed: ([^;]+)$/,
-    toZh: (match) =>
-      `批量更新完成：${match[1]
-        .split(", ")
-        .map((part) => translateSegment(part.trim(), "zh-CN"))
-        .join("，")}`,
-  },
+  ],
   // A-19②：批量 Agent 更新确认框——目标台数与无法远程更新的台数、原因分组
   // （模板字符串是单一文本节点，整句走模式匹配）。
-  {
-    zh: /^确认对\s+(\d+)\s+台节点下发 Agent 更新？$/,
-    toEn: (match) =>
+  [
+    /^确认对\s+(\d+)\s+台节点下发 Agent 更新？$/,
+    (match) =>
       `Dispatch Agent updates to ${match[1]} ${Number(match[1]) === 1 ? "node" : "nodes"}?`,
-    en: /^Dispatch Agent updates to (\d+) nodes?\?$/,
-    toZh: (match) => `确认对 ${match[1]} 台节点下发 Agent 更新？`,
-  },
-  {
-    zh: /^另有\s+(\d+)\s+台无法远程更新$/,
-    toEn: (match) =>
+  ],
+  [
+    /^另有\s+(\d+)\s+台无法远程更新$/,
+    (match) =>
       `${match[1]} ${Number(match[1]) === 1 ? "node" : "nodes"} cannot be updated remotely`,
-    en: /^(\d+) nodes? cannot be updated remotely$/,
-    toZh: (match) => `另有 ${match[1]} 台无法远程更新`,
-  },
+  ],
   // 原因分组项「<原因> <台数> 台」：原因逐条走精确表，未收录时保持原文。
-  {
-    zh: /^([^；]+?)\s+(\d+)\s+台$/,
-    toEn: (match) =>
-      `${translateSegment(match[1], "en-US")} (${match[2]} ${Number(match[2]) === 1 ? "node" : "nodes"})`,
-    en: /^([^;]+?)\s+\((\d+) nodes?\)$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")} ${match[2]} 台`,
-  },
-  {
-    zh: /^等\s+(\d+)\s+类原因$/,
-    toEn: (match) => `${match[1]} more ${Number(match[1]) === 1 ? "category" : "categories"}`,
-    en: /^(\d+) more (?:category|categories)$/,
-    toZh: (match) => `等 ${match[1]} 类原因`,
-  },
-  {
-    zh: /^例如：(\d+)…$/,
-    toEn: (match) => `Example: ${match[1]}...`,
-    en: /^Example: (\d+)\.\.\.$/,
-    toZh: (match) => `例如：${match[1]}…`,
-  },
-  {
-    zh: /^(.+)\s+名称不能为空。$/,
-    toEn: (match) => `${match[1]} name cannot be empty.`,
-    en: /^(.+)\s+name cannot be empty\.$/,
-    toZh: (match) => `${match[1]} 名称不能为空。`,
-  },
+  [
+    /^([^；]+?)\s+(\d+)\s+台$/,
+    (match) =>
+      `${translateSegment(match[1])} (${match[2]} ${Number(match[2]) === 1 ? "node" : "nodes"})`,
+  ],
+  [/^等\s+(\d+)\s+类原因$/, (match) => `${match[1]} more ${Number(match[1]) === 1 ? "category" : "categories"}`],
+  [/^例如：(\d+)…$/, (match) => `Example: ${match[1]}...`],
+  [/^(.+)\s+名称不能为空。$/, (match) => `${match[1]} name cannot be empty.`],
   // F5 渠道测试结果与列表行摘要（动态数字）。
-  {
-    zh: /^已送达 · (\d+) ms$/,
-    toEn: (match) => `Delivered in ${match[1]} ms`,
-    en: /^Delivered in (\d+) ms$/,
-    toZh: (match) => `已送达 · ${match[1]} ms`,
-  },
-  {
-    zh: /^(\d+) 个会话$/,
-    toEn: (match) => `${match[1]} chats`,
-    en: /^(\d+) chats$/,
-    toZh: (match) => `${match[1]} 个会话`,
-  },
-  {
-    zh: /^@ (\d+) 个手机号$/,
-    toEn: (match) => `@ ${match[1]} phone numbers`,
-    en: /^@ (\d+) phone numbers$/,
-    toZh: (match) => `@ ${match[1]} 个手机号`,
-  },
+  [/^已送达 · (\d+) ms$/, (match) => `Delivered in ${match[1]} ms`],
+  [/^(\d+) 个会话$/, (match) => `${match[1]} chats`],
+  [/^@ (\d+) 个手机号$/, (match) => `@ ${match[1]} phone numbers`],
   // F7 首页动态文案：KPI 副标题、运行时长与「内存 · 运行」组合（时长内部再走
   // 下方的天/小时模板逐段翻译）。
-  {
-    zh: /^(\d+) \/ (\d+) 在线$/,
-    toEn: (match) => `${match[1]} / ${match[2]} online`,
-    en: /^(\d+) \/ (\d+) online$/,
-    toZh: (match) => `${match[1]} / ${match[2]} 在线`,
-  },
-  {
-    zh: /^(\d+) 台离线$/,
-    toEn: (match) => `${match[1]} offline`,
-    en: /^(\d+) offline$/,
-    toZh: (match) => `${match[1]} 台离线`,
-  },
-  {
-    zh: /^平均延迟 ([\d.]+) ms$/,
-    toEn: (match) => `Avg latency ${match[1]} ms`,
-    en: /^Avg latency ([\d.]+) ms$/,
-    toZh: (match) => `平均延迟 ${match[1]} ms`,
-  },
-  {
-    zh: /^内存 (.+) · 运行 (.+)$/,
-    toEn: (match) => `Memory ${match[1]} · up ${translateSegment(match[2], "en-US")}`,
-    en: /^Memory (.+) · up (.+)$/,
-    toZh: (match) => `内存 ${translateSegment(match[1], "zh-CN")} · 运行 ${translateSegment(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^(\d+) 天 (\d+) 小时$/,
-    toEn: (match) => `${match[1]}d ${match[2]}h`,
-    en: /^(\d+)d (\d+)h$/,
-    toZh: (match) => `${match[1]} 天 ${match[2]} 小时`,
-  },
-  {
-    zh: /^(\d+) 小时 (\d+) 分钟$/,
-    toEn: (match) => `${match[1]}h ${match[2]}m`,
-    en: /^(\d+)h (\d+)m$/,
-    toZh: (match) => `${match[1]} 小时 ${match[2]} 分钟`,
-  },
+  [/^(\d+) 台离线$/, (match) => `${match[1]} offline`],
+  [/^平均延迟 ([\d.]+) ms$/, (match) => `Avg latency ${match[1]} ms`],
   // A-01 步骤 3：节点抽屉「仅此节点」规则删除确认与保存合并提示（动态规则名）。
-  {
-    zh: /^删除规则『(.+?)』？此规则只作用于本节点，删除后不可恢复。$/,
-    toEn: (match) => `Delete rule "${translateNameSegment(match[1], "en-US")}"? It only applies to this node and cannot be restored once deleted.`,
-    en: /^Delete rule "(.+?)"\? It only applies to this node and cannot be restored once deleted\.$/,
-    toZh: (match) => `删除规则『${translateNameSegment(match[1], "zh-CN")}』？此规则只作用于本节点，删除后不可恢复。`,
-  },
-  {
-    zh: /^规则『(.+?)』已在别处删除，未保存对它的修改$/,
-    toEn: (match) => `Rule "${translateNameSegment(match[1], "en-US")}" was deleted elsewhere; your changes to it were not saved`,
-    en: /^Rule "(.+?)" was deleted elsewhere; your changes to it were not saved$/,
-    toZh: (match) => `规则『${translateNameSegment(match[1], "zh-CN")}』已在别处删除，未保存对它的修改`,
-  },
+  [
+    /^删除规则『(.+?)』？此规则只作用于本节点，删除后不可恢复。$/,
+    (match) => `Delete rule "${translateNameSegment(match[1])}"? It only applies to this node and cannot be restored once deleted.`,
+  ],
+  [
+    /^规则『(.+?)』已在别处删除，未保存对它的修改$/,
+    (match) => `Rule "${translateNameSegment(match[1])}" was deleted elsewhere; your changes to it were not saved`,
+  ],
   // A-02：流量配额下拉与已用量行（动态数字 / 日期）。
-  {
-    zh: /^每月 (\d+) 日$/,
-    toEn: (match) => `Day ${match[1]} monthly`,
-    en: /^Day (\d+) monthly$/,
-    toZh: (match) => `每月 ${match[1]} 日`,
-  },
+  [/^每月 (\d+) 日$/, (match) => `Day ${match[1]} monthly`],
   // A-10：首页「告警中」KPI 卡副标题（动态节点数）。
-  {
-    zh: /^涉及 (\d+) 台节点$/,
-    toEn: (match) => `Across ${match[1]} node${Number(match[1]) === 1 ? "" : "s"}`,
-    en: /^Across (\d+) nodes?$/,
-    toZh: (match) => `涉及 ${match[1]} 台节点`,
-  },
   // F7 网络连通性表尾：未配置探测目标的节点计数（动态数字）。
-  {
-    zh: /^另有\s+(\d+)\s+个节点未配置探测目标$/,
-    toEn: (match) =>
+  [
+    /^另有\s+(\d+)\s+个节点未配置探测目标$/,
+    (match) =>
       `${match[1]} ${Number(match[1]) === 1 ? "node has" : "nodes have"} no probe targets configured`,
-    en: /^(\d+) nodes? (?:has|have) no probe targets configured$/,
-    toZh: (match) => `另有 ${match[1]} 个节点未配置探测目标`,
-  },
+  ],
   // P1：必填项缺失的渠道悬停提示。字段名逐个走精确表（设备 Key / Webhook 地址等），
   // 避免英文界面下在中文名单里夹杂。
-  {
-    zh: /^缺少必填项：(.+)$/,
-    toEn: (match) =>
+  [
+    /^缺少必填项：(.+)$/,
+    (match) =>
       `Missing required fields: ${match[1]
         .split("、")
         .map((label) => zhToEn.get(label.trim()) || label.trim())
         .join(", ")}`,
-    en: /^Missing required fields:\s*(.+)$/,
-    toZh: (match) =>
-      `缺少必填项：${match[1]
-        .split(",")
-        .map((label) => enToZh.get(label.trim()) || label.trim())
-        .join("、")}`,
-  },
+  ],
   // P1：导入配置后的渠道密钥计数（单复数）。
-  {
-    zh: /^(\d+)\s+个通知渠道需要重新填写密钥$/,
-    toEn: (match) =>
+  [
+    /^(\d+)\s+个通知渠道需要重新填写密钥$/,
+    (match) =>
       `${match[1]} notification ${
         match[1] === "1" ? "channel needs its keys re-entered" : "channels need their keys re-entered"
       }`,
-    en: /^(\d+)\s+notification channels? (?:needs its keys re-entered|need their keys re-entered)$/,
-    toZh: (match) => `${match[1]} 个通知渠道需要重新填写密钥`,
-  },
+  ],
   // P1：告警页横幅——部分启用渠道缺必填项（单复数）。
-  {
-    zh: /^(\d+)\s+个渠道缺少必填项，告警无法通过它们发出。$/,
-    toEn: (match) =>
+  [
+    /^(\d+)\s+个渠道缺少必填项，告警无法通过它们发出。$/,
+    (match) =>
       `${match[1]} ${
         match[1] === "1" ? "channel is" : "channels are"
       } missing required fields; alerts cannot be sent through ${match[1] === "1" ? "it" : "them"}.`,
-    en: /^(\d+)\s+channels? (?:is|are) missing required fields; alerts cannot be sent through (?:it|them)\.$/,
-    toZh: (match) => `${match[1]} 个渠道缺少必填项，告警无法通过它们发出。`,
-  },
+  ],
   // 节点续期摘要（日期 + 周期缩写）与探测间隔输入框 aria-label。
-  {
-    zh: /^(\d{4}\/\d{1,2}\/\d{1,2})\s+·\s+(月|季|半年|年)$/,
-    toEn: (match) => {
-      const map: Record<string, string> = {
-        月: "Monthly",
-        季: "Quarterly",
-        半年: "Semi-annual",
-        年: "Yearly",
-      };
-      return `${match[1]} · ${map[match[2]] || match[2]}`;
-    },
-    en: /^(\d{4}\/\d{1,2}\/\d{1,2})\s+·\s+(Monthly|Quarterly|Semi-annual|Yearly)$/,
-    toZh: (match) => {
-      const map: Record<string, string> = {
-        Monthly: "月",
-        Quarterly: "季",
-        "Semi-annual": "半年",
-        Yearly: "年",
-      };
-      return `${match[1]} · ${map[match[2]] || match[2]}`;
-    },
-  },
-  {
-    zh: /^(.+)\s+探测间隔（秒）$/,
-    toEn: (match) => `${match[1]} probe interval (seconds)`,
-    en: /^(.+)\s+probe interval \(seconds\)$/,
-    toZh: (match) => `${match[1]} 探测间隔（秒）`,
-  },
-  {
-    zh: /^留空默认使用自动检测（(.+)），填 none 隐藏$/,
-    toEn: (match) => `Leave blank for auto-detected (${match[1]}), or enter none to hide`,
-    en: /^Leave blank for auto-detected \((.+)\), or enter none to hide$/,
-    toZh: (match) => `留空默认使用自动检测（${match[1]}），填 none 隐藏`,
-  },
-  {
-    zh: /^留空默认使用自动检测（(.+)）$/,
-    toEn: (match) => `Leave blank for auto-detected (${match[1]})`,
-    en: /^Leave blank for auto-detected \((.+)\)$/,
-    toZh: (match) => `留空默认使用自动检测（${match[1]}）`,
-  },
-  {
-    zh: /^通电\s+(\d+)\s+小时$/,
-    toEn: (match) => `${match[1]}h power-on`,
-    en: /^(\d+)h power-on$/,
-    toZh: (match) => `通电 ${match[1]} 小时`,
-  },
-  {
-    zh: /^(.+?)（未配置）$/,
-    toEn: (match) => `${translateSegment(match[1], "en-US")} (not configured)`,
-    en: /^(.+?)\s+\(not configured\)$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")}（未配置）`,
-  },
-  {
-    zh: /^(飞书|钉钉|企业微信|邮件)\s+·\s+(.+)$/,
-    toEn: (match) => `${translateSegment(match[1], "en-US")} · ${match[2]}`,
-    en: /^(Feishu|DingTalk|WeCom|Email)\s+·\s+(.+)$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")} · ${match[2]}`,
-  },
-  {
-    zh: /^请输入\s*(.+?)。$/,
-    toEn: (match) => `Enter ${translateSegment(match[1], "en-US")}.`,
-    en: /^Enter\s+(.+?)\.$/,
-    toZh: (match) => `请输入${translateSegment(match[1], "zh-CN")}。`,
-  },
+  [/^(\d{4}\/\d{1,2}\/\d{1,2})\s+·\s+(月|季|半年|年)$/, (match) => `${match[1]} · ${RENEWAL_PERIOD_EN[match[2]] || match[2]}`],
+  [/^(.+)\s+探测间隔（秒）$/, (match) => `${match[1]} probe interval (seconds)`],
+  [
+    /^留空默认使用自动检测（(.+)），填 none 隐藏$/,
+    (match) => `Leave blank for auto-detected (${match[1]}), or enter none to hide`,
+  ],
+  [/^留空默认使用自动检测（(.+)）$/, (match) => `Leave blank for auto-detected (${match[1]})`],
+  [/^通电\s+(\d+)\s+小时$/, (match) => `${match[1]}h power-on`],
+  [/^(.+?)（未配置）$/, (match) => `${translateSegment(match[1])} (not configured)`],
+  [/^(飞书|钉钉|企业微信|邮件)\s+·\s+(.+)$/, (match) => `${translateSegment(match[1])} · ${match[2]}`],
+  [/^请输入\s*(.+?)。$/, (match) => `Enter ${translateSegment(match[1])}.`],
   // 后端动态错误模式（Turnstile / AI / 告警规则 / 通知渠道 / SSRF / 端点 / 更新）
-  {
-    zh: /^解析 Docker 目标镜像失败:\s*(.+)$/,
-    toEn: (match) => `Failed to parse Docker target image: ${translateSegment(match[1], "en-US")}`,
-    en: /^Failed to parse Docker target image:\s*(.+)$/,
-    toZh: (match) => `解析 Docker 目标镜像失败: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^Turnstile 校验失败：(.+)$/,
-    toEn: (match) => `Turnstile verification failed: ${match[1]}`,
-    en: /^Turnstile verification failed:\s*(.+)$/,
-    toZh: (match) => `Turnstile 校验失败：${match[1]}`,
-  },
-  {
-    zh: /^Turnstile 校验未通过：(.+)$/,
-    toEn: (match) => `Turnstile verification rejected: ${match[1]}`,
-    en: /^Turnstile verification rejected:\s*(.+)$/,
-    toZh: (match) => `Turnstile 校验未通过：${match[1]}`,
-  },
-  {
-    zh: /^目标 (.+?) 是内网\/保留地址，已被安全策略拒绝。如果服务器使用 Clash\/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”$/,
-    toEn: (match) =>
+  [
+    /^解析 Docker 目标镜像失败:\s*(.+)$/,
+    (match) => `Failed to parse Docker target image: ${translateSegment(match[1])}`,
+  ],
+  [/^Turnstile 校验失败：(.+)$/, (match) => `Turnstile verification failed: ${match[1]}`],
+  [/^Turnstile 校验未通过：(.+)$/, (match) => `Turnstile verification rejected: ${match[1]}`],
+  [
+    /^目标 (.+?) 是内网\/保留地址，已被安全策略拒绝。如果服务器使用 Clash\/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”$/,
+    (match) =>
       `Target ${match[1]} is a private/reserved address and was blocked by security policy. If this server uses a fake-ip proxy or targets a self-hosted internal service, enable "Allow private network addresses" in this channel.`,
-    en: /^Target (.+?) is a private\/reserved address and was blocked by security policy\. If this server uses a fake-ip proxy or targets a self-hosted internal service, enable "Allow private network addresses" in this channel\.$/,
-    toZh: (match) =>
-      `目标 ${match[1]} 是内网/保留地址，已被安全策略拒绝。如果服务器使用 Clash/Surge 等 fake-ip 代理，或目标是内网自建服务，请在该渠道中开启“允许内网地址”`,
-  },
-  {
-    zh: /^告警规则 ID 重复：(.+)$/,
-    toEn: (match) => `Duplicate alert rule ID: ${match[1]}`,
-    en: /^Duplicate alert rule ID:\s*(.+)$/,
-    toZh: (match) => `告警规则 ID 重复：${match[1]}`,
-  },
-  {
-    zh: /^告警规则「(.+?)」引用了不存在的通知渠道：(.+)$/,
-    toEn: (match) => `Alert rule "${match[1]}" references a non-existent channel: ${match[2]}`,
-    en: /^Alert rule "(.+?)" references a non-existent channel:\s*(.+)$/,
-    toZh: (match) => `告警规则「${match[1]}」引用了不存在的通知渠道：${match[2]}`,
-  },
-  {
-    zh: /^未知的告警指标：(.+)$/,
-    toEn: (match) => `Unknown alert metric: ${match[1]}`,
-    en: /^Unknown alert metric:\s*(.+)$/,
-    toZh: (match) => `未知的告警指标：${match[1]}`,
-  },
-  {
-    zh: /^告警比较符仅支持 > 或 <（(.+)）$/,
-    toEn: (match) => `Alert operator only supports > or < (${match[1]})`,
-    en: /^Alert operator only supports > or < \((.+)\)$/,
-    toZh: (match) => `告警比较符仅支持 > 或 <（${match[1]}）`,
-  },
-  {
-    zh: /^重复提醒仅支持 once 或 backoff（(.+)）$/,
-    toEn: (match) => `Repeat mode only supports once or backoff (${match[1]})`,
-    en: /^Repeat mode only supports once or backoff \((.+)\)$/,
-    toZh: (match) => `重复提醒仅支持 once 或 backoff（${match[1]}）`,
-  },
-  {
-    zh: /^规则范围仅支持 all 或 include（(.+)）$/,
-    toEn: (match) => `Rule scope mode only supports all or include (${match[1]})`,
-    en: /^Rule scope mode only supports all or include \((.+)\)$/,
-    toZh: (match) => `规则范围仅支持 all 或 include（${match[1]}）`,
-  },
-  {
-    zh: /^AI Prompt 过长，最多 (\d+) 字符$/,
-    toEn: (match) => `AI prompt is too long (max ${match[1]} characters)`,
-    en: /^AI prompt is too long \(max (\d+) characters\)$/,
-    toZh: (match) => `AI Prompt 过长，最多 ${match[1]} 字符`,
-  },
-  {
-    zh: /^通知渠道「(.+?)」配置无效:\s*(.+)$/,
-    toEn: (match) =>
-      `Notification channel "${match[1]}" has invalid configuration: ${translateSegment(match[2], "en-US")}`,
-    en: /^Notification channel "(.+?)" has invalid configuration:\s*(.+)$/,
-    toZh: (match) => `通知渠道「${match[1]}」配置无效: ${translateSegment(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^OpenAI 兼容服务商 (.+?):\s*(.+)$/,
-    toEn: (match) =>
-      `OpenAI-compatible provider ${translateSegment(match[1], "en-US")}: ${translateSegment(match[2], "en-US")}`,
-    en: /^OpenAI-compatible provider (.+?):\s*(.+)$/,
-    toZh: (match) =>
-      `OpenAI 兼容服务商 ${translateSegment(match[1], "zh-CN")}: ${translateSegment(match[2], "zh-CN")}`,
-  },
-  {
-    zh: /^(.+?) API Key 未配置$/,
-    toEn: (match) => `${translateSegment(match[1], "en-US")} API Key is not configured`,
-    en: /^(.+?) API Key is not configured$/,
-    toZh: (match) => `${translateSegment(match[1], "zh-CN")} API Key 未配置`,
-  },
-  {
-    zh: /^AI 请求失败:\s*(.+)$/,
-    toEn: (match) => `AI request failed: ${translateSegment(match[1], "en-US")}`,
-    en: /^AI request failed:\s*(.+)$/,
-    toZh: (match) => `AI 请求失败: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^AI 响应错误:\s*(.+)$/,
-    toEn: (match) => `AI response error: ${match[1]}`,
-    en: /^AI response error:\s*(.+)$/,
-    toZh: (match) => `AI 响应错误: ${match[1]}`,
-  },
-  {
-    zh: /^AI 响应解析失败:\s*(.+)$/,
-    toEn: (match) => `Failed to parse AI response: ${match[1]}`,
-    en: /^Failed to parse AI response:\s*(.+)$/,
-    toZh: (match) => `AI 响应解析失败: ${match[1]}`,
-  },
-  {
-    zh: /^读取 AI 响应失败:\s*(.+)$/,
-    toEn: (match) => `Failed to read AI response: ${match[1]}`,
-    en: /^Failed to read AI response:\s*(.+)$/,
-    toZh: (match) => `读取 AI 响应失败: ${match[1]}`,
-  },
-  {
-    zh: /^(alert_offline_sec|login_fail_window_sec|login_lock_sec) 超过上限 (\d+) 秒$/,
-    toEn: (match) => `${match[1]} exceeds the maximum limit of ${match[2]} seconds`,
-    en: /^(alert_offline_sec|login_fail_window_sec|login_lock_sec) exceeds the maximum limit of (\d+) seconds$/,
-    toZh: (match) => `${match[1]} 超过上限 ${match[2]} 秒`,
-  },
-  {
-    zh: /^测试节点数量不能超过 (\d+) 个$/,
-    toEn: (match) => `Number of probe targets cannot exceed ${match[1]}`,
-    en: /^Number of probe targets cannot exceed (\d+)$/,
-    toZh: (match) => `测试节点数量不能超过 ${match[1]} 个`,
-  },
-  {
-    zh: /^更新目标版本无效:\s*(.+)$/,
-    toEn: (match) => `Invalid target update version: ${match[1]}`,
-    en: /^Invalid target update version:\s*(.+)$/,
-    toZh: (match) => `更新目标版本无效: ${match[1]}`,
-  },
-  {
-    zh: /^不支持的通知渠道类型:\s*(.+)$/,
-    toEn: (match) => `Unsupported notification channel type: ${match[1]}`,
-    en: /^Unsupported notification channel type:\s*(.+)$/,
-    toZh: (match) => `不支持的通知渠道类型: ${match[1]}`,
-  },
-  {
-    zh: /^通知渠道类型\s+(.+?)\s+的发送暂未支持$/,
-    toEn: (match) => `Sending is not yet supported for notification channel type ${match[1]}`,
-    en: /^Sending is not yet supported for notification channel type\s+(.+)$/,
-    toZh: (match) => `通知渠道类型 ${match[1]} 的发送暂未支持`,
-  },
-  {
-    zh: /^告警发送失败:\s*(.+)$/,
-    toEn: (match) => `Failed to send alert: ${translateSegment(match[1], "en-US")}`,
-    en: /^Failed to send alert:\s*(.+)$/,
-    toZh: (match) => `告警发送失败: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^webhook 响应错误:\s*(.+)$/,
-    toEn: (match) => `Webhook response error: ${match[1]}`,
-    en: /^Webhook response error:\s*(.+)$/,
-    toZh: (match) => `webhook 响应错误: ${match[1]}`,
-  },
-  {
-    zh: /^邮件服务器连接失败:\s*(.+)$/,
-    toEn: (match) => `Failed to connect to SMTP server: ${translateSegment(match[1], "en-US")}`,
-    en: /^Failed to connect to SMTP server:\s*(.+)$/,
-    toZh: (match) => `邮件服务器连接失败: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^邮件认证失败:\s*(.+)$/,
-    toEn: (match) => `Email authentication failed: ${match[1]}`,
-    en: /^Email authentication failed:\s*(.+)$/,
-    toZh: (match) => `邮件认证失败: ${match[1]}`,
-  },
-  {
-    zh: /^telegram 发送失败:\s*(.+)$/,
-    toEn: (match) => `Failed to send Telegram message: ${translateSegment(match[1], "en-US")}`,
-    en: /^Failed to send Telegram message:\s*(.+)$/,
-    toZh: (match) => `telegram 发送失败: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^telegram API 地址无效:\s*(.+)$/,
-    toEn: (match) => `Invalid Telegram API endpoint: ${translateSegment(match[1], "en-US")}`,
-    en: /^Invalid Telegram API endpoint:\s*(.+)$/,
-    toZh: (match) => `telegram API 地址无效: ${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^(\S+) 不能使用协议相对 URL$/,
-    toEn: (match) => `${match[1]} cannot use a protocol-relative URL`,
-    en: /^(\S+) cannot use a protocol-relative URL$/,
-    toZh: (match) => `${match[1]} 不能使用协议相对 URL`,
-  },
-  {
-    zh: /^(\S+) 需为 http\/https 或相对路径$/,
-    toEn: (match) => `${match[1]} must be an http/https URL or a relative path`,
-    en: /^(\S+) must be an http\/https URL or a relative path$/,
-    toZh: (match) => `${match[1]} 需为 http/https 或相对路径`,
-  },
-  {
-    zh: /^(\S+) 不能包含路径穿越$/,
-    toEn: (match) => `${match[1]} cannot contain path traversal`,
-    en: /^(\S+) cannot contain path traversal$/,
-    toZh: (match) => `${match[1]} 不能包含路径穿越`,
-  },
-  {
-    zh: /^(\S+) 无效$/,
-    toEn: (match) => `Invalid ${match[1]}`,
-    en: /^Invalid (\S+)$/,
-    toZh: (match) => `${match[1]} 无效`,
-  },
-  {
-    zh: /^告警\s+(\d+)$/,
-    toEn: (match) => `Alerting ${match[1]}`,
-    en: /^Alerting\s+(\d+)$/,
-    toZh: (match) => `告警 ${match[1]}`,
-  },
-  {
-    zh: /^正常\s+(\d+)$/,
-    toEn: (match) => `OK ${match[1]}`,
-    en: /^OK\s+(\d+)$/,
-    toZh: (match) => `正常 ${match[1]}`,
-  },
-  {
-    zh: /^当前匹配\s+(\d+)\s+\/\s+(\d+)\s+条$/,
-    toEn: (match) => `Showing ${match[1]} / ${match[2]} matching logs`,
-    en: /^Showing\s+(\d+)\s+\/\s+(\d+)\s+matching logs$/,
-    toZh: (match) => `当前匹配 ${match[1]} / ${match[2]} 条`,
-  },
-  {
-    zh: /^(\d+)\s+个通知渠道缺少密钥（已自动停用）$/,
-    toEn: (match) => `${match[1]} notification channel(s) missing secrets (auto-disabled)`,
-    en: /^(\d+)\s+notification channel\(s\) missing secrets \(auto-disabled\)$/,
-    toZh: (match) => `${match[1]} 个通知渠道缺少密钥（已自动停用）`,
-  },
-  {
-    zh: /^(\d+)\s+个 AI 服务商缺少 API Key$/,
-    toEn: (match) => `${match[1]} AI provider(s) missing an API key`,
-    en: /^(\d+)\s+AI provider\(s\) missing an API key$/,
-    toZh: (match) => `${match[1]} 个 AI 服务商缺少 API Key`,
-  },
-  {
-    zh: /^更新中\s+(\d+)\/(\d+)$/,
-    toEn: (match) => `Updating ${match[1]}/${match[2]}`,
-    en: /^Updating\s+(\d+)\/(\d+)$/,
-    toZh: (match) => `更新中 ${match[1]}/${match[2]}`,
-  },
-  {
-    zh: /^告警规则已保存，节点设置保存失败：(.+)$/,
-    toEn: (match) =>
-      `Alert rules saved, but saving node settings failed: ${translateSegment(match[1], "en-US")}`,
-    en: /^Alert rules saved, but saving node settings failed:\s*(.+)$/,
-    toZh: (match) =>
-      `告警规则已保存，节点设置保存失败：${translateSegment(match[1], "zh-CN")}`,
-  },
-  {
-    zh: /^移除\s+(.+)$/,
-    toEn: (match) => `Remove ${match[1]}`,
-    en: /^Remove\s+(.+)$/,
-    toZh: (match) => `移除 ${match[1]}`,
-  },
+  ],
+  [/^告警规则 ID 重复：(.+)$/, (match) => `Duplicate alert rule ID: ${match[1]}`],
+  [
+    /^告警规则「(.+?)」引用了不存在的通知渠道：(.+)$/,
+    (match) => `Alert rule "${match[1]}" references a non-existent channel: ${match[2]}`,
+  ],
+  [/^未知的告警指标：(.+)$/, (match) => `Unknown alert metric: ${match[1]}`],
+  [/^告警比较符仅支持 > 或 <（(.+)）$/, (match) => `Alert operator only supports > or < (${match[1]})`],
+  [/^重复提醒仅支持 once 或 backoff（(.+)）$/, (match) => `Repeat mode only supports once or backoff (${match[1]})`],
+  [/^规则范围仅支持 all 或 include（(.+)）$/, (match) => `Rule scope mode only supports all or include (${match[1]})`],
+  [/^AI Prompt 过长，最多 (\d+) 字符$/, (match) => `AI prompt is too long (max ${match[1]} characters)`],
+  [
+    /^通知渠道「(.+?)」配置无效:\s*(.+)$/,
+    (match) =>
+      `Notification channel "${match[1]}" has invalid configuration: ${translateSegment(match[2])}`,
+  ],
+  [
+    /^OpenAI 兼容服务商 (.+?):\s*(.+)$/,
+    (match) =>
+      `OpenAI-compatible provider ${translateSegment(match[1])}: ${translateSegment(match[2])}`,
+  ],
+  [/^(.+?) API Key 未配置$/, (match) => `${translateSegment(match[1])} API Key is not configured`],
+  [/^AI 请求失败:\s*(.+)$/, (match) => `AI request failed: ${translateSegment(match[1])}`],
+  [/^AI 响应错误:\s*(.+)$/, (match) => `AI response error: ${match[1]}`],
+  [/^AI 响应解析失败:\s*(.+)$/, (match) => `Failed to parse AI response: ${match[1]}`],
+  [/^读取 AI 响应失败:\s*(.+)$/, (match) => `Failed to read AI response: ${match[1]}`],
+  [
+    /^(alert_offline_sec|login_fail_window_sec|login_lock_sec) 超过上限 (\d+) 秒$/,
+    (match) => `${match[1]} exceeds the maximum limit of ${match[2]} seconds`,
+  ],
+  [/^测试节点数量不能超过 (\d+) 个$/, (match) => `Number of probe targets cannot exceed ${match[1]}`],
+  [/^更新目标版本无效:\s*(.+)$/, (match) => `Invalid target update version: ${match[1]}`],
+  [/^不支持的通知渠道类型:\s*(.+)$/, (match) => `Unsupported notification channel type: ${match[1]}`],
+  [
+    /^通知渠道类型\s+(.+?)\s+的发送暂未支持$/,
+    (match) => `Sending is not yet supported for notification channel type ${match[1]}`,
+  ],
+  [/^告警发送失败:\s*(.+)$/, (match) => `Failed to send alert: ${translateSegment(match[1])}`],
+  [/^webhook 响应错误:\s*(.+)$/, (match) => `Webhook response error: ${match[1]}`],
+  [/^邮件服务器连接失败:\s*(.+)$/, (match) => `Failed to connect to SMTP server: ${translateSegment(match[1])}`],
+  [/^邮件认证失败:\s*(.+)$/, (match) => `Email authentication failed: ${match[1]}`],
+  [/^telegram 发送失败:\s*(.+)$/, (match) => `Failed to send Telegram message: ${translateSegment(match[1])}`],
+  [/^telegram API 地址无效:\s*(.+)$/, (match) => `Invalid Telegram API endpoint: ${translateSegment(match[1])}`],
+  [/^(\S+) 不能使用协议相对 URL$/, (match) => `${match[1]} cannot use a protocol-relative URL`],
+  [/^(\S+) 需为 http\/https 或相对路径$/, (match) => `${match[1]} must be an http/https URL or a relative path`],
+  [/^(\S+) 不能包含路径穿越$/, (match) => `${match[1]} cannot contain path traversal`],
+  [/^(\S+) 无效$/, (match) => `Invalid ${match[1]}`],
+  [/^告警\s+(\d+)$/, (match) => `Alerting ${match[1]}`],
+  [/^正常\s+(\d+)$/, (match) => `OK ${match[1]}`],
+  [/^当前匹配\s+(\d+)\s+\/\s+(\d+)\s+条$/, (match) => `Showing ${match[1]} / ${match[2]} matching logs`],
+  [
+    /^(\d+)\s+个通知渠道缺少密钥（已自动停用）$/,
+    (match) => `${match[1]} notification channel(s) missing secrets (auto-disabled)`,
+  ],
+  [/^(\d+)\s+个 AI 服务商缺少 API Key$/, (match) => `${match[1]} AI provider(s) missing an API key`],
+  [/^更新中\s+(\d+)\/(\d+)$/, (match) => `Updating ${match[1]}/${match[2]}`],
+  [
+    /^告警规则已保存，节点设置保存失败：(.+)$/,
+    (match) =>
+      `Alert rules saved, but saving node settings failed: ${translateSegment(match[1])}`,
+  ],
+  [/^移除\s+(.+)$/, (match) => `Remove ${match[1]}`],
 ];
 
 export function normalizeAdminLocale(value?: string | null): AdminLocale {
@@ -2166,18 +1476,25 @@ export function adminBrowserTitleForLocale(locale: AdminLocale, siteTitle: strin
   return `${normalizedTitle} ${adminText(locale, "管理后台")}`;
 }
 
-function translateSegment(segment: string, locale: AdminLocale) {
-  const exact = (locale === "en-US" ? zhToEn : enToZh).get(segment);
-  if (exact) {
-    return exact;
-  }
-  for (const pattern of ADMIN_TEXT_PATTERNS) {
-    const match = segment.match(locale === "en-US" ? pattern.zh : pattern.en);
+function matchAdminPattern(segment: string): string {
+  for (const [pattern, toEn] of ADMIN_TEXT_PATTERNS) {
+    const match = segment.match(pattern);
     if (match) {
-      return locale === "en-US" ? pattern.toEn(match) : pattern.toZh(match);
+      return toEn(match);
     }
   }
   return segment;
+}
+
+function translateSegment(segment: string): string {
+  if (!ADMIN_TRANSLATABLE_CHAR_RE.test(segment)) {
+    return segment;
+  }
+  const exact = zhToEn.get(segment);
+  if (exact) {
+    return exact;
+  }
+  return matchAdminPattern(segment);
 }
 
 // F4 规则条件单位：℃ → °C，「个」在英文中省略，Mbps 保留前导空格；% / ms 保持原样。
@@ -2194,17 +1511,6 @@ function translateRuleUnit(unit: string | undefined) {
   }
 }
 
-function translateRuleUnitToZh(unit: string | undefined) {
-  switch (unit) {
-    case "°C":
-      return "℃";
-    case "Mbps":
-      return " Mbps";
-    default:
-      return unit || "";
-  }
-}
-
 // 分组/标签名等用户自定义名称不参与翻译；仅组件内置兜底文案允许翻译。
 const ADMIN_NAME_FALLBACK_PATTERNS = [
   /^未命名分组$/,
@@ -2212,43 +1518,44 @@ const ADMIN_NAME_FALLBACK_PATTERNS = [
   /^未命名规则$/,
   /^节点离线$/,
   /^第\s+\d+\s+个分组$/,
-  /^Unnamed group$/,
-  /^Unnamed tag$/,
-  /^Unnamed rule$/,
-  /^Node offline$/,
-  /^group \d+$/,
 ];
 
-function translateNameSegment(segment: string, locale: AdminLocale) {
+function translateNameSegment(segment: string) {
   return ADMIN_NAME_FALLBACK_PATTERNS.some((pattern) => pattern.test(segment))
-    ? translateSegment(segment, locale)
+    ? translateSegment(segment)
     : segment;
 }
 
-function translateExact(value: string, locale: AdminLocale) {
+function translateExact(value: string): string {
+  if (!ADMIN_TRANSLATABLE_CHAR_RE.test(value)) {
+    return value;
+  }
   const trimmed = value.trim();
   if (!trimmed) {
     return value;
   }
-  const translated = translateSegment(trimmed, locale);
+  const exact = zhToEn.get(trimmed);
+  if (exact) {
+    return value.replace(trimmed, () => exact);
+  }
+  const translated = matchAdminPattern(trimmed);
   if (translated !== trimmed) {
     return value.replace(trimmed, () => translated);
   }
   // 复合 toast 用「；」拼接多个独立句子：逐段翻译后重组。
-  const listSeparator = locale === "en-US" ? "；" : "; ";
-  if (trimmed.includes(listSeparator)) {
+  if (trimmed.includes("；")) {
     let anySegmentTranslated = false;
     const translatedList = trimmed
-      .split(listSeparator)
+      .split("；")
       .map((segment) => {
         const cleanSegment = segment.trim();
-        const nextSegment = translateSegment(cleanSegment, locale);
+        const nextSegment = translateSegment(cleanSegment);
         if (nextSegment !== cleanSegment) {
           anySegmentTranslated = true;
         }
         return nextSegment;
       })
-      .join(locale === "en-US" ? "; " : "；");
+      .join("; ");
     if (anySegmentTranslated && translatedList !== trimmed) {
       return value.replace(trimmed, () => translatedList);
     }
@@ -2312,7 +1619,7 @@ function translateTextNode(node: Text, locale: AdminLocale) {
   if (record && current === record.translated) {
     return;
   }
-  const next = translateExact(current, locale);
+  const next = translateExact(current);
   if (next !== current) {
     originalTextNodeValues.set(node, { original: current, translated: next });
     node.nodeValue = next;
@@ -2345,7 +1652,7 @@ function translateElementAttributes(element: Element, locale: AdminLocale) {
     if (record && current === record.translated) {
       continue;
     }
-    const next = translateExact(current, locale);
+    const next = translateExact(current);
     if (next !== current) {
       if (!attrMap) {
         attrMap = new Map<string, OriginalTranslationRecord>();

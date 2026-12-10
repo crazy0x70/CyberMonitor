@@ -586,9 +586,11 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
     render: (entry) => {
       const value = String(entry.node.stats.public_ipv4 || "").trim();
       return value ? (
-        <span className="data-text block truncate text-sm" title={value}>{value}</span>
+        <span className="data-text block truncate text-sm" title={value} data-admin-i18n-skip="">
+          {value}
+        </span>
       ) : (
-        <span className="text-sm text-kumo-subtle">--</span>
+        <span className="text-sm text-kumo-subtle" data-admin-i18n-skip="">--</span>
       );
     },
   },
@@ -600,9 +602,11 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
     render: (entry) => {
       const value = String(entry.node.stats.public_ipv6 || "").trim();
       return value ? (
-        <span className="data-text block truncate text-sm" title={value}>{value}</span>
+        <span className="data-text block truncate text-sm" title={value} data-admin-i18n-skip="">
+          {value}
+        </span>
       ) : (
-        <span className="text-sm text-kumo-subtle">--</span>
+        <span className="text-sm text-kumo-subtle" data-admin-i18n-skip="">--</span>
       );
     },
   },
@@ -615,7 +619,7 @@ const nodeTableColumns: ReadonlyArray<AdminDataTableColumn<NodeListEntry>> = [
       const updateMeta = resolveAgentUpdateStateMeta(entry.node.agent_update_state);
       return (
         <span className="inline-flex items-center gap-1.5">
-          <span>{formatVersionLabel(entry.node.stats.agent_version)}</span>
+          <span data-admin-i18n-skip="">{formatVersionLabel(entry.node.stats.agent_version)}</span>
           {updateMeta?.active ? (
             <span
               className={adminStatusBadgeClass(updateMeta.tone)}

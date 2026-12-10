@@ -403,7 +403,10 @@ const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = 
     label: "CPU",
     align: "center",
     render: (row) => (
-      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.cpuPct))}>
+      <span
+        className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.cpuPct))}
+        data-admin-i18n-skip=""
+      >
         {row.cpuPct == null ? "—" : formatDashboardPercent(row.cpuPct)}
       </span>
     ),
@@ -413,7 +416,10 @@ const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = 
     label: "内存",
     align: "center",
     render: (row) => (
-      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.memPct))}>
+      <span
+        className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.memPct))}
+        data-admin-i18n-skip=""
+      >
         {row.memPct == null ? "—" : formatDashboardPercent(row.memPct)}
       </span>
     ),
@@ -423,7 +429,10 @@ const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = 
     label: "磁盘",
     align: "center",
     render: (row) => (
-      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.diskPct))}>
+      <span
+        className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.diskPct))}
+        data-admin-i18n-skip=""
+      >
         {row.diskPct == null ? "—" : formatDashboardPercent(row.diskPct)}
       </span>
     ),
@@ -433,7 +442,7 @@ const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = 
     label: "实时带宽",
     align: "center",
     render: (row) => (
-      <span className="text-[13px] tabular-nums text-kumo-subtle">
+      <span className="text-[13px] tabular-nums text-kumo-subtle" data-admin-i18n-skip="">
         {row.online
           ? `↑ ${formatByteRate(row.txBytesPerSec)} · ↓ ${formatByteRate(row.rxBytesPerSec)}`
           : "—"}
@@ -463,6 +472,7 @@ const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = 
           "text-[13px] font-semibold tabular-nums",
           availabilityToneClass(row.samples === 0 ? undefined : row.availabilityPct),
         )}
+        data-admin-i18n-skip=""
       >
         {row.samples === 0 ? "—" : formatDashboardPercent(row.availabilityPct)}
       </span>
@@ -626,7 +636,10 @@ export default function Dashboard({ nodes, nodesLoaded, onNavigate, settings }: 
         as="section"
         title="首页"
         actions={
-          <span className="data-text text-[13px] tabular-nums text-kumo-subtle">
+          <span
+            className="data-text text-[13px] tabular-nums text-kumo-subtle"
+            data-admin-i18n-skip=""
+          >
             {clockText}
           </span>
         }
@@ -800,6 +813,7 @@ export default function Dashboard({ nodes, nodesLoaded, onNavigate, settings }: 
                           "shrink-0 text-[13px] font-semibold tabular-nums",
                           hot ? "text-kumo-danger" : "text-kumo-warning",
                         )}
+                        data-admin-i18n-skip=""
                       >
                         {formatDashboardPercent(hotspot.valuePct)}
                       </span>
