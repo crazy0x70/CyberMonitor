@@ -396,6 +396,9 @@ const state = {
   renderMode: "flat",
   tagSections: new Map(),
   historyCacheTimer: null,
+  historyCacheIdleId: null,
+  historyCacheDirty: false,
+  historyCacheLRU: new Set(),
   historyCacheLoading: false,
   publicTrafficCounters: new Map(),
   snapshotFallbackTimer: null,
@@ -427,7 +430,12 @@ const HISTORY_CACHE_RANGE_LIMITS = {
   "24h": { maxAgeSeconds: 86400, maxPoints: 1500 },
   "7d": { maxAgeSeconds: 604800, maxPoints: 1000 },
 };
-const HISTORY_CACHE_SAVE_DELAY = 1500;
+const HISTORY_CACHE_SAVE_DELAY = 15000;
+const HISTORY_CACHE_IDLE_TIMEOUT_MS = 5000;
+const HISTORY_CACHE_PERSIST_RANGE = DEFAULT_TEST_RANGE_KEY;
+const HISTORY_CACHE_MAX_PERSIST_NODES = 8;
+const HISTORY_CACHE_PERSIST_MAX_POINTS = 180;
+const HISTORY_CACHE_MAX_BYTES = 190 * 1024;
 const HISTORY_FAILURE_RETRY_DELAY_MS = 30000;
 const WS_RECONNECT_BASE_DELAY = 1000;
 const WS_RECONNECT_MAX_DELAY = 15000;
@@ -2479,50 +2487,125 @@ function loadTestHistoryCache() {
   }
 }
 
+function touchHistoryCacheLRU(cacheKey) {
+  if (!cacheKey) return;
+  state.historyCacheLRU.delete(cacheKey);
+  state.historyCacheLRU.add(cacheKey);
+  const maxTracked = HISTORY_CACHE_MAX_PERSIST_NODES * 4;
+  while (state.historyCacheLRU.size > maxTracked) {
+    state.historyCacheLRU.delete(state.historyCacheLRU.values().next().value);
+  }
+}
+
 function scheduleHistoryCacheSave() {
   if (state.historyCacheLoading) return;
-  if (state.historyCacheTimer) return;
+  state.historyCacheDirty = true;
+  if (state.historyCacheTimer || state.historyCacheIdleId !== null) return;
   state.historyCacheTimer = setTimeout(() => {
     state.historyCacheTimer = null;
+    if (!state.historyCacheDirty || state.historyCacheIdleId !== null) return;
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      state.historyCacheIdleId = window.requestIdleCallback(
+        () => {
+          state.historyCacheIdleId = null;
+          persistHistoryCache();
+        },
+        { timeout: HISTORY_CACHE_IDLE_TIMEOUT_MS }
+      );
+      return;
+    }
     persistHistoryCache();
   }, HISTORY_CACHE_SAVE_DELAY);
 }
 
-function persistHistoryCache() {
-  const storage = safeLocalStorage();
-  if (!storage) return;
-  const nodes = {};
-  state.testHistory.forEach((ranges, cacheKey) => {
-    if (!ranges || ranges.size === 0) return;
-    const serializedRanges = {};
-    ranges.forEach((tests, rangeKey) => {
-      if (!tests || tests.size === 0) return;
+function flushHistoryCacheNow() {
+  if (state.historyCacheTimer) {
+    clearTimeout(state.historyCacheTimer);
+    state.historyCacheTimer = null;
+  }
+  if (state.historyCacheIdleId !== null) {
+    if (typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(state.historyCacheIdleId);
+    }
+    state.historyCacheIdleId = null;
+  }
+  if (state.historyCacheDirty) {
+    persistHistoryCache();
+  }
+}
 
-      if (!RANGE_OPTIONS.some((item) => item.key === rangeKey)) return;
-      const entries = {};
-      tests.forEach((entry, key) => {
-        if (!entry) return;
-        trimTestHistoryEntry(entry, rangeKey);
-        const serialized = serializeTestHistoryEntry(entry);
-        if (serialized) {
-          entries[key] = serialized;
-        }
-      });
-      if (Object.keys(entries).length > 0) {
-        serializedRanges[rangeKey] = entries;
+function collectPersistHistoryKeys() {
+  const selected = new Set();
+  const tryAdd = (cacheKey) => {
+    if (!cacheKey || selected.has(cacheKey) || selected.size >= HISTORY_CACHE_MAX_PERSIST_NODES) {
+      return;
+    }
+    const tests = state.testHistory.get(cacheKey)?.get(HISTORY_CACHE_PERSIST_RANGE);
+    if (tests && tests.size > 0) {
+      selected.add(cacheKey);
+    }
+  };
+
+  if (state.nodes instanceof Map) {
+    state.nodes.forEach((card, nodeId) => {
+      if (selected.size < HISTORY_CACHE_MAX_PERSIST_NODES && card?._refs?.details?.open) {
+        tryAdd(resolveHistoryNodeCacheKey(nodeId));
       }
     });
-    if (Object.keys(serializedRanges).length > 0) {
-      nodes[cacheKey] = serializedRanges;
+  }
+
+  for (const source of [state.historyCacheLRU, state.testHistory]) {
+    if (selected.size >= HISTORY_CACHE_MAX_PERSIST_NODES || !(source instanceof Set || source instanceof Map)) {
+      continue;
     }
-  });
-  const payload = {
-    version: HISTORY_CACHE_VERSION,
-    saved_at: Math.floor(Date.now() / 1000),
-    nodes,
-  };
+    const keys = Array.from(source.keys());
+    for (let i = keys.length - 1; i >= 0 && selected.size < HISTORY_CACHE_MAX_PERSIST_NODES; i -= 1) {
+      tryAdd(keys[i]);
+    }
+  }
+
+  return selected;
+}
+
+function persistHistoryCache({ force = false } = {}) {
+  if (!force && !state.historyCacheDirty) return;
+  state.historyCacheDirty = false;
+  const storage = safeLocalStorage();
+  if (!storage) return;
+
+  const header = `{"version":${HISTORY_CACHE_VERSION},"saved_at":${Math.floor(Date.now() / 1000)},"nodes":{`;
+  const footer = "}}";
+  let totalBytes = header.length + footer.length;
+  const nodeChunks = [];
+
+  for (const cacheKey of collectPersistHistoryKeys()) {
+    const tests = state.testHistory.get(cacheKey)?.get(HISTORY_CACHE_PERSIST_RANGE);
+    if (!tests || tests.size === 0) continue;
+    const entries = {};
+    let entryCount = 0;
+    tests.forEach((entry, key) => {
+      if (!entry) return;
+      trimTestHistoryEntry(entry, HISTORY_CACHE_PERSIST_RANGE);
+      const serialized = serializeTestHistoryEntry(entry, HISTORY_CACHE_PERSIST_MAX_POINTS);
+      if (serialized) {
+        entries[key] = serialized;
+        entryCount += 1;
+      }
+    });
+    if (entryCount === 0) continue;
+    const chunk = `${JSON.stringify(cacheKey)}:${JSON.stringify({
+      [HISTORY_CACHE_PERSIST_RANGE]: entries,
+    })}`;
+    const sepBytes = nodeChunks.length > 0 ? 1 : 0;
+    if (nodeChunks.length > 0 && totalBytes + sepBytes + chunk.length > HISTORY_CACHE_MAX_BYTES) {
+      break;
+    }
+    nodeChunks.push(chunk);
+    totalBytes += sepBytes + chunk.length;
+  }
+
   try {
-    storage.setItem(HISTORY_CACHE_KEY, JSON.stringify(payload));
+    storage.setItem(HISTORY_CACHE_KEY, `${header}${nodeChunks.join(",")}${footer}`);
   } catch (error) {
     const isQuotaError =
       error?.name === "QuotaExceededError" ||
@@ -2540,19 +2623,31 @@ function persistHistoryCache() {
   }
 }
 
-function serializeTestHistoryEntry(entry) {
+function serializeTestHistoryEntry(entry, maxPoints = HISTORY_CACHE_PERSIST_MAX_POINTS) {
   if (!entry || !Array.isArray(entry.times)) return null;
-  const normalizeValue = (value) => {
-    if (value === null || value === undefined) return null;
-    const number = Number(value);
-    return Number.isFinite(number) ? number : null;
-  };
+  const len = entry.times.length;
+  const rawLatency = Array.isArray(entry.latency) ? entry.latency : [];
+  const rawLoss = Array.isArray(entry.loss) ? entry.loss : [];
+  let times = entry.times;
+  let latency = rawLatency;
+  let loss = rawLoss;
+  if (maxPoints > 1 && len > maxPoints) {
+    times = new Array(maxPoints);
+    latency = new Array(maxPoints);
+    loss = new Array(maxPoints);
+    const span = len - 1;
+    const denom = maxPoints - 1;
+    for (let i = 0; i < maxPoints; i += 1) {
+      const idx = Math.floor((i * span) / denom);
+      times[i] = entry.times[idx];
+      latency[i] = rawLatency[idx] ?? null;
+      loss[i] = rawLoss[idx] ?? null;
+    }
+  }
   return {
-    latency: Array.isArray(entry.latency)
-      ? entry.latency.map(normalizeValue)
-      : [],
-    loss: Array.isArray(entry.loss) ? entry.loss.map(normalizeValue) : [],
-    times: entry.times.slice(),
+    latency,
+    loss,
+    times,
     last_at: entry.lastAt || 0,
     min_interval_sec: entry.minIntervalSec || 0,
     avg_interval_sec: entry.avgIntervalSec || 0,
@@ -2877,6 +2972,7 @@ function cleanupDetachedHistory(nodes) {
   for (const cacheKey of collectHistoryRequestCacheKeys()) {
     if (!activeHistoryKeys.has(cacheKey)) {
       state.testHistory.delete(cacheKey);
+      state.historyCacheLRU.delete(cacheKey);
       state.historyMaxLastAt.delete(cacheKey);
       trimHistoryRequestStateByKey(cacheKey);
       state.testHistoryGeneration.delete(cacheKey);
@@ -2913,13 +3009,18 @@ function applyTestHistory(history) {
     const cacheKey = String(nodeId || "").trim();
     if (!cacheKey) return;
     if (!rangeBuckets || typeof rangeBuckets !== "object") return;
+    let nodeUpdated = false;
     Object.entries(rangeBuckets).forEach(([rangeKey, tests]) => {
 
       if (!RANGE_OPTIONS.some((item) => item.key === rangeKey)) return;
       if (mergeHistoryRangeByKey(cacheKey, rangeKey, tests)) {
         updated = true;
+        nodeUpdated = true;
       }
     });
+    if (nodeUpdated) {
+      touchHistoryCacheLRU(cacheKey);
+    }
   });
   if (updated) {
     scheduleHistoryCacheSave();
@@ -3134,7 +3235,10 @@ async function fetchNodeHistory(nodeId, rangeKey = DEFAULT_TEST_RANGE_KEY) {
       }
       if (payload?.tests && typeof payload.tests === "object") {
         replaceHistoryRange(nodeId, resolvedRange, payload.tests);
-        scheduleHistoryCacheSave();
+        touchHistoryCacheLRU(cacheKey);
+        if (resolvedRange === HISTORY_CACHE_PERSIST_RANGE) {
+          scheduleHistoryCacheSave();
+        }
       }
       clearNodeHistoryFailure(requestKey);
       clearNodeHistoryFailure(historyRequestKey(nodeId, resolvedRange));
@@ -6714,6 +6818,7 @@ function renderNetworkSection(fields, nodeId, { skipChart = false, chartWidth = 
         : 0;
   const context = resolveNetworkRenderContext(nodeId);
   const { activeRange, renderHistoryMap, latestHistoryAt } = context;
+  touchHistoryCacheLRU(resolveHistoryNodeCacheKey(nodeId));
   if (!state.testRange.has(nodeId)) {
     state.testRange.set(nodeId, DEFAULT_TEST_RANGE_KEY);
   }
@@ -7140,6 +7245,26 @@ function resolveLatencyInterpolationGapSec(times, validIndices, options = {}) {
   return Math.min(derivedGapSec * multiplier, maxGapSecCap);
 }
 
+let spikeWinBuf = new Float64Array(7);
+let spikeDevBuf = new Float64Array(7);
+let spikeNormBuf = new Float64Array(0);
+let spikeMedBuf = new Float64Array(0);
+let spikeOutlierBuf = new Uint8Array(0);
+
+function medianInPlaceFloat64(buf, len) {
+  for (let a = 1; a < len; a += 1) {
+    const val = buf[a];
+    let b = a - 1;
+    while (b >= 0 && buf[b] > val) {
+      buf[b + 1] = buf[b];
+      b -= 1;
+    }
+    buf[b + 1] = val;
+  }
+  const mid = len >> 1;
+  return (len & 1) ? buf[mid] : (buf[mid - 1] + buf[mid]) / 2;
+}
+
 // P-03（第 5 轮）：Hampel 滤波削峰 —— 只削孤立的向上尖峰；连续劣化保留。
 // 返回 { series, raw }，raw 为 Map<index, 原始值>，仅包含被替换的点。
 // 算法：对每个非 null 点取 [i-half, i+half] 窗口（window=7）内的非 null 值（不足 3 个跳过），
@@ -7149,54 +7274,96 @@ function resolveLatencyInterpolationGapSec(times, validIndices, options = {}) {
 function clipLatencySpikes(series, { window = 7, k = 3, floorMs = 5 } = {}) {
   const half = Math.max(1, Math.floor(Number(window) / 2));
   const values = Array.isArray(series) ? series : [];
+  const n = values.length;
   const result = values.slice();
   const raw = new Map();
-  const marks = new Array(values.length).fill(null);
-
-  const medianOf = (list) => {
-    const sorted = list.slice().sort((left, right) => left - right);
-    const mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2;
-  };
-
-  for (let i = 0; i < values.length; i += 1) {
-    const x = normalizeNumber(values[i]);
-    if (x === null) continue;
-    const windowValues = [];
-    for (
-      let j = Math.max(0, i - half);
-      j <= Math.min(values.length - 1, i + half);
-      j += 1
-    ) {
-      const v = normalizeNumber(values[j]);
-      if (v !== null) windowValues.push(v);
-    }
-    if (windowValues.length < 3) continue;
-    const med = medianOf(windowValues);
-    const mad = medianOf(windowValues.map((v) => Math.abs(v - med)));
-    const threshold = Math.max(k * 1.4826 * mad, floorMs, med * 0.5);
-    marks[i] = { med, outlier: x - med > threshold };
+  if (n === 0 || !Number.isFinite(half)) {
+    return { series: result, raw };
   }
 
-  for (let i = 0; i < values.length; i += 1) {
-    const mark = marks[i];
-    if (!mark || !mark.outlier) continue;
+  const maxWin = half * 2 + 1;
+  if (spikeWinBuf.length < maxWin) {
+    spikeWinBuf = new Float64Array(maxWin);
+    spikeDevBuf = new Float64Array(maxWin);
+  }
+  if (spikeNormBuf.length < n) {
+    spikeNormBuf = new Float64Array(n);
+    spikeMedBuf = new Float64Array(n);
+    spikeOutlierBuf = new Uint8Array(n);
+  }
+
+  const winBuf = spikeWinBuf;
+  const devBuf = spikeDevBuf;
+  const norm = spikeNormBuf;
+  const meds = spikeMedBuf;
+  const outliers = spikeOutlierBuf;
+
+  for (let i = 0; i < n; i += 1) {
+    const v = values[i];
+    if (typeof v === "number") {
+      norm[i] = Number.isFinite(v) ? v : NaN;
+    } else {
+      const parsed = normalizeNumber(v);
+      norm[i] = parsed === null ? NaN : parsed;
+    }
+    outliers[i] = 0;
+  }
+
+  let hasOutlier = false;
+  const lastIdx = n - 1;
+  const nonNegFloor = floorMs >= 0;
+  const kScale = k * 1.4826;
+  for (let i = 0; i < n; i += 1) {
+    const x = norm[i];
+    if (x !== x) continue;
+    const start = i > half ? i - half : 0;
+    const end = i + half < lastIdx ? i + half : lastIdx;
+    let count = 0;
+    let below = 0;
+    for (let j = start; j <= end; j += 1) {
+      const v = norm[j];
+      if (v === v) {
+        winBuf[count] = v;
+        count += 1;
+        if (v < x) below += 1;
+      }
+    }
+    if (count < 3) continue;
+    if (nonNegFloor && below < ((count + 1) >> 1)) continue;
+    const med = medianInPlaceFloat64(winBuf, count);
+    const diff = x - med;
+    const baseThreshold = floorMs > med * 0.5 ? floorMs : med * 0.5;
+    if (!(diff > baseThreshold)) continue;
+    for (let a = 0; a < count; a += 1) {
+      devBuf[a] = Math.abs(winBuf[a] - med);
+    }
+    const mad = medianInPlaceFloat64(devBuf, count);
+    const threshold = Math.max(kScale * mad, floorMs, med * 0.5);
+    if (diff > threshold) {
+      meds[i] = med;
+      outliers[i] = 1;
+      hasOutlier = true;
+    }
+  }
+
+  if (!hasOutlier) {
+    return { series: result, raw };
+  }
+
+  for (let i = 0; i < n; i += 1) {
+    if (outliers[i] === 0) continue;
     let outlierCount = 0;
     let nonNullCount = 0;
-    for (
-      let j = Math.max(0, i - half);
-      j <= Math.min(values.length - 1, i + half);
-      j += 1
-    ) {
-      if (normalizeNumber(values[j]) === null) continue;
+    const start = i > half ? i - half : 0;
+    const end = i + half < lastIdx ? i + half : lastIdx;
+    for (let j = start; j <= end; j += 1) {
+      if (norm[j] !== norm[j]) continue;
       nonNullCount += 1;
-      if (marks[j] && marks[j].outlier) outlierCount += 1;
+      outlierCount += outliers[j];
     }
     if (outlierCount > nonNullCount / 2) continue;
     raw.set(i, values[i]);
-    result[i] = mark.med;
+    result[i] = meds[i];
   }
 
   return { series: result, raw };
@@ -7218,7 +7385,7 @@ function updateTestHistory(nodeId, tests) {
   if (targetRanges.length === 0) {
     return;
   }
-  let updated = false;
+  let persistUpdated = false;
   targetRanges.forEach((rangeKey) => {
     const requestKey = historyRequestKey(nodeId, rangeKey);
     let rangeUpdated = false;
@@ -7252,15 +7419,9 @@ function updateTestHistory(nodeId, tests) {
           entry.avgIntervalSec = entry.avgIntervalSec * 0.9 + intervalSec * 0.1;
         }
       }
-      const value =
-        test.latency_ms !== null && test.latency_ms !== undefined
-          ? test.latency_ms
-          : null;
-      let loss =
-        test.packet_loss !== null && test.packet_loss !== undefined
-          ? test.packet_loss
-          : null;
-      if (loss === null || loss === undefined || !Number.isFinite(loss)) {
+      const value = normalizeNumber(test.latency_ms);
+      let loss = normalizeNumber(test.packet_loss);
+      if (loss === null) {
         loss = value === null ? 100 : 0;
       }
       entry.latency.push(value);
@@ -7273,14 +7434,16 @@ function updateTestHistory(nodeId, tests) {
       if (checkedAt > cachedMax) {
         state.historyMaxLastAt.set(cacheKey, checkedAt);
       }
-      updated = true;
+      if (rangeKey === HISTORY_CACHE_PERSIST_RANGE) {
+        persistUpdated = true;
+      }
       rangeUpdated = true;
     });
     if (rangeUpdated && isHistoryFetchMarkerFresh(requestKey)) {
       state.testHistoryFetched.set(requestKey, Date.now());
     }
   });
-  if (updated) {
+  if (persistUpdated) {
     scheduleHistoryCacheSave();
   }
 }
@@ -7935,13 +8098,14 @@ function niceStep(value) {
   else if (fraction <= 2) niceFraction = 2;
   else if (fraction <= 5) niceFraction = 5;
   else niceFraction = 10;
-  return niceFraction * pow;
+  const candidate = niceFraction * pow;
+  return Number.isFinite(candidate) ? candidate : value;
 }
 
 const LATENCY_Y_TICK_MIN_STEP = 0.1;
+const LATENCY_Y_TICK_OVERFLOW_STEPS = [2.5e307, 3e307, 4e307];
 
 function computeLatencyYTicks(values) {
-
   const finite = (Array.isArray(values) ? values : []).filter(
     (value) =>
       value !== null &&
@@ -7957,7 +8121,14 @@ function computeLatencyYTicks(values) {
   if (!(max > 0)) {
     return { ticks: [0, 10, 20, 30, 40], step: 10, maxValue: 40 };
   }
-  const step = Math.max(LATENCY_Y_TICK_MIN_STEP, niceStep(max / 4));
+  let step = Math.max(LATENCY_Y_TICK_MIN_STEP, niceStep(max / 4));
+  if (!Number.isFinite(step * 4)) {
+    const quarter = max / 4;
+    step =
+      LATENCY_Y_TICK_OVERFLOW_STEPS.find(
+        (candidate) => candidate >= quarter && Number.isFinite(candidate * 4)
+      ) ?? quarter;
+  }
   const quantize = (value) =>
     step >= 1 ? Math.round(value) : Math.round(value * 10) / 10;
   const ticks = [0, 1, 2, 3, 4].map((index) => quantize(step * index));
@@ -8543,6 +8714,7 @@ startPublicSnapshotFallbackPolling();
 // 仅停止后台易受节流误伤的超时断连看门狗；切回前台时立即冲刷最新渲染帧并恢复看门狗。
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    flushHistoryCacheNow();
     suspendWatchdogForHiddenTab();
     return;
   }
@@ -8575,6 +8747,7 @@ document.addEventListener("resume", () => {
 // 仅在关闭页面或同标签页跳转离开时释放共享锁并关闭 socket，使浏览器可保留 BFCache；
 // 切回时在 pageshow 立即无缝恢复连接与数据，避免整页重新加载或闪现断线提示。
 window.addEventListener("pagehide", () => {
+  flushHistoryCacheNow();
   state.wsPageHidden = true;
   state.wsPausedOnServer = false;
   releaseLiveWebSocketLock();
