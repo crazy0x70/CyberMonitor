@@ -274,6 +274,7 @@ export function validateAdminPathInput(raw: string): string | null {
   const rawSegments = decoded.value.split("/");
   if (
     !decoded.ok ||
+    /\s/.test(decoded.value) ||
     CTRL_CHAR_RE.test(decoded.value) ||
     /[?#]/.test(decoded.value) ||
     rawSegments.some((s) => s === "." || s === ".." || s.includes(":") || s.includes("\\") || CTRL_CHAR_RE.test(s))

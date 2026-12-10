@@ -7465,7 +7465,7 @@ func normalizeAdminPath(path string) (string, error) {
 	parsed, err := url.Parse(t)
 	dec, ok := scUnescapePath(t, 3, nil)
 	rawSegs := strings.Split(dec, "/")
-	bad := t == "" || strings.HasPrefix(t, "//") || strings.ContainsAny(t, "?#") || scHasCtrl(t) || (err == nil && parsed.Scheme != "") || !ok || strings.ContainsAny(dec, "?#") || scHasCtrl(dec) ||
+	bad := t == "" || strings.HasPrefix(t, "//") || strings.ContainsAny(t, "?#") || scHasCtrl(t) || strings.IndexFunc(t, unicode.IsSpace) >= 0 || (err == nil && parsed.Scheme != "") || !ok || strings.ContainsAny(dec, "?#") || scHasCtrl(dec) || strings.IndexFunc(dec, unicode.IsSpace) >= 0 ||
 		slices.ContainsFunc(rawSegs, func(s string) bool { return s == "." || s == ".." || strings.ContainsAny(s, ":\\") || scHasCtrl(s) })
 	segs := scFilterMap(rawSegs, func(s string) (string, bool) { return s, s != "" })
 	if bad || len(segs) == 0 {
