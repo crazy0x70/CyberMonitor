@@ -1742,6 +1742,7 @@ html[data-theme="dark"] .group-tab.active {
   flex: none;
   font-size: var(--t-caption);
   font-weight: 500;
+  line-height: 16px;
   letter-spacing: 0; /* P-05（第 4 轮）：中文标签不加字距 */
   color: var(--label-3);
 }
@@ -1766,11 +1767,14 @@ html[data-theme="dark"] .group-tab.active {
 
 .traffic-mode-tag {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
   font-style: normal;
   font-size: var(--fs-2xs);
   font-weight: 500;
-  line-height: 1.35;
-  padding: 1px 6px;
+  line-height: 1;
+  padding: 0 6px;
   border-radius: var(--r-xs);
   background: var(--surface-raised);
   border: 1px solid var(--hairline);
