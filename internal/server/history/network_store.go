@@ -22,7 +22,32 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
+
+type OverviewMetricKind uint8
+
+const (
+	OverviewMetricAvailability OverviewMetricKind = iota + 1
+	OverviewMetricLatency
+	OverviewMetricLoss
+)
+
+type NetworkSeriesMeta struct {
+	NodeID string
+	Type   string
+	Host   string
+	Port   int
+	Name   string
+	Metric OverviewMetricKind
+}
+
+type OverviewNodeVisitor interface {
+	BeginNode(idx int)
+	BeginSeries(meta NetworkSeriesMeta) bool
+	ObserveValue(v float64)
+	EndNode(idx int)
+}
 
 type MigrationSample struct {
 	NodeID string
@@ -269,6 +294,119 @@ func (s *NetworkStore) QueryOverviewStats(ctx context.Context, nodeID string, fr
 		log.Printf("history 概览查询丢弃 %d 个超出基数上限（%d）的序列 node=%s", dropped, maxSeriesPerQuery, strings.TrimSpace(nodeID))
 	}
 	return result, nil
+}
+func (s *NetworkStore) ScanOverviewNodes(ctx context.Context, from, to time.Time, nodeIDs []string, visitor OverviewNodeVisitor) error {
+	if s == nil || !s.isOpen() {
+		return errNilNetworkStore
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if visitor == nil || len(nodeIDs) == 0 || to.Before(from) {
+		return nil
+	}
+	cutoffMs := to.UTC().Add(-networkRetention).UnixMilli()
+	mint, maxt := max(from.UnixMilli(), cutoffMs), to.UnixMilli()
+	if mint > maxt {
+		for i := range nodeIDs {
+			visitor.BeginNode(i)
+			visitor.EndNode(i)
+		}
+		return nil
+	}
+	q, err := s.db.Querier(mint, maxt)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	hints := &storage.SelectHints{Start: mint, End: maxt}
+	matchers := [2]*labels.Matcher{networkAllNameMatcher, nil}
+	var it chunkenc.Iterator
+	for i, rawNodeID := range nodeIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		visitor.BeginNode(i)
+		nodeID := strings.TrimSpace(rawNodeID)
+		if nodeID == "" {
+			visitor.EndNode(i)
+			continue
+		}
+		matchers[1] = nodeMatcher(nodeID)
+		ss := q.Select(ctx, false, hints, matchers[:]...)
+		for ss.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			series := ss.At()
+			var metricName, testType, host, name, portStr string
+			series.Labels().Range(func(l labels.Label) {
+				switch l.Name {
+				case labels.MetricName:
+					metricName = l.Value
+				case "type":
+					testType = l.Value
+				case "host":
+					host = l.Value
+				case "name":
+					name = l.Value
+				case "port":
+					portStr = l.Value
+				}
+			})
+			var kind OverviewMetricKind
+			switch strings.TrimSpace(metricName) {
+			case networkAvailabilityMetric:
+				kind = OverviewMetricAvailability
+			case networkLatencyMetric:
+				kind = OverviewMetricLatency
+			case networkLossMetric:
+				kind = OverviewMetricLoss
+			default:
+				continue
+			}
+			testType = strings.ToLower(strings.TrimSpace(testType))
+			if testType == "" {
+				testType = "icmp"
+			}
+			host = strings.ToLower(strings.TrimSpace(host))
+			name = strings.ToLower(strings.TrimSpace(name))
+			if host == "" && name == "" {
+				continue
+			}
+			port, _ := strconv.Atoi(strings.TrimSpace(portStr))
+			if !visitor.BeginSeries(NetworkSeriesMeta{
+				NodeID: nodeID,
+				Type:   testType,
+				Host:   host,
+				Port:   port,
+				Name:   name,
+				Metric: kind,
+			}) {
+				continue
+			}
+			it = series.Iterator(it)
+			for seen, vt := 0, it.Next(); vt != chunkenc.ValNone; vt = it.Next() {
+				if seen++; seen&1023 == 0 && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if vt == chunkenc.ValFloat {
+					tsMs, v := it.At()
+					if tsMs >= cutoffMs && v-v == 0 {
+						visitor.ObserveValue(v)
+					}
+				}
+			}
+			if err := it.Err(); err != nil {
+				return err
+			}
+		}
+		if err := ss.Err(); err != nil {
+			return err
+		}
+		visitor.EndNode(i)
+	}
+	return nil
 }
 func (s *NetworkStore) ensureLatestSeriesTimeLoaded(now time.Time) error {
 	if s.latestLoaded {

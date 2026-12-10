@@ -280,15 +280,25 @@ func BuildNetworkTestKey(test metrics.NetworkTestResult) string {
 	return key
 }
 func ParseNetworkSeriesKey(key string) (networkTestIdentity, error) {
-	parts := strings.SplitN(key, "|", 4)
-	if len(parts) != 4 {
+	p1 := strings.IndexByte(key, '|')
+	if p1 < 0 {
 		return networkTestIdentity{}, fmt.Errorf("invalid network history key %q", key)
 	}
-	port, err := strconv.Atoi(parts[2])
+	rest1 := key[p1+1:]
+	p2 := strings.IndexByte(rest1, '|')
+	if p2 < 0 {
+		return networkTestIdentity{}, fmt.Errorf("invalid network history key %q", key)
+	}
+	rest2 := rest1[p2+1:]
+	p3 := strings.IndexByte(rest2, '|')
+	if p3 < 0 {
+		return networkTestIdentity{}, fmt.Errorf("invalid network history key %q", key)
+	}
+	port, err := strconv.Atoi(rest2[:p3])
 	if err != nil {
 		return networkTestIdentity{}, fmt.Errorf("invalid network history port in key %q: %w", key, err)
 	}
-	return networkTestIdentity{strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), port, strings.TrimSpace(parts[3])}, nil
+	return networkTestIdentity{strings.TrimSpace(key[:p1]), strings.TrimSpace(rest1[:p2]), port, strings.TrimSpace(rest2[p3+1:])}, nil
 }
 func normalizeNetworkSeriesKey(id networkTestIdentity) (networkTestIdentity, string) {
 	if id.Type = strings.ToLower(strings.TrimSpace(id.Type)); id.Type == "" {
