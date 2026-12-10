@@ -173,9 +173,14 @@ type Config struct {
 type Store struct {
 	mu, agentMutationMu                 sync.RWMutex
 	nodeMutationMu, persistMu           sync.Mutex
+	periodicPersistMu                   sync.Mutex
 	nodeMutationLocks                   map[string]*nodeMutationLock
 	persistPending, pendingClearNodes   bool
-	periodicPersistInFlight             atomic.Bool
+	periodicPersistClosed               bool
+	periodicPersistCh                   chan struct{}
+	periodicPersistStop                 chan struct{}
+	periodicPersistDone                 chan struct{}
+	persistDirtyGen, persistedGen       uint64
 	nodes                               map[string]NodeState
 	profiles                            map[string]*NodeProfile
 	settings                            Settings
@@ -193,6 +198,7 @@ type Store struct {
 	agentIngestRate, agentRegisterRate  map[string]agentRateWindow
 	alertDeliveryWG                     sync.WaitGroup
 	restartHook                         func()
+	persistSaveHook                     func(string, PersistedData) error
 	expiryConfigGen, probesOverviewGen  atomic.Uint64
 	scSnap                              scSnapshotCache
 }
@@ -1314,7 +1320,7 @@ func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) e
 		<-tickDone
 		scWaitTimeout(telegramDone, 5*time.Second)
 		scWaitTimeout(scDoneCh(store.alertDeliveryWG.Wait), 5*time.Second)
-		store.scPersistIf(persist)
+		scLogErr("%v", store.close(persist))
 	}
 	listeners, errCh := make([]net.Listener, 0, len(servers)), make(chan error, len(servers))
 	for _, srv := range servers {
@@ -1595,25 +1601,13 @@ func (s *Store) updateNodeStats(stats metrics.NodeStats) (bool, *offlineRecovery
 	if sess, ok := s.offlineSessions[stats.NodeID]; ok && sess.StartedAt > 0 {
 		recovery = &offlineRecoveryCandidate{stats.NodeID, sess.StartedAt, now.UTC()}
 	}
+	s.persistDirtyGen++
 	periodic, hm := !persist && s.shouldPersistLocked(now), s.historyManager
 	s.mu.Unlock()
 	if persist {
 		s.persistLogged()
-	} else if periodic && s.dataPath != "" && s.periodicPersistInFlight.CompareAndSwap(false, true) {
-		func() {
-			defer s.periodicPersistInFlight.Store(false)
-			s.persistMu.Lock()
-			defer s.persistMu.Unlock()
-			var data PersistedData
-			due := scRLock(&s.mu, func() bool {
-				if !s.shouldPersistLocked(time.Now()) {
-					return false
-				}
-				data = s.snapshotPersistedLocked()
-				return true
-			})
-			scWhen(due, func() { scLogErr("%v", s.writePersistedSnapshotLocked(data)) })
-		}()
+	} else if periodic {
+		s.schedulePeriodicPersist()
 	}
 	if accept && hm != nil {
 		scWhen(len(storedStats.NetworkTests) > 0 && mergedStats.NetworkTestsChanged, func() {
@@ -3741,9 +3735,9 @@ func (s *Store) scPersistIntent(apply, rollback func()) error {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	apply()
-	snap := s.snapshotPersistedLocked()
+	snap, gen := s.snapshotPersistedLocked(), s.persistDirtyGen
 	s.mu.Unlock()
-	if err := s.writePersistedSnapshotLocked(snap); err != nil {
+	if err := s.writePersistedSnapshotLocked(snap, gen); err != nil {
 		scWhen(rollback != nil, func() { scLock(&s.mu, rollback) })
 		log.Printf("%v", err)
 		return err
@@ -4068,16 +4062,117 @@ func (s *Store) persist() error {
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	return s.writePersistedSnapshotLocked(scRLock(&s.mu, s.snapshotPersistedLocked))
+	return s.persistLocked()
+}
+func (s *Store) persistLocked() error {
+	s.mu.RLock()
+	snap, gen := s.snapshotPersistedLocked(), s.persistDirtyGen
+	s.mu.RUnlock()
+	return s.writePersistedSnapshotLocked(snap, gen)
 }
 func (s *Store) persistLogged() { scLogErr("%v", s.persist()) }
-func (s *Store) writePersistedSnapshotLocked(data PersistedData) error {
-	if err := savePersistedData(s.dataPath, data); err != nil {
+func (s *Store) schedulePeriodicPersist() {
+	if s == nil || s.dataPath == "" {
+		return
+	}
+	s.periodicPersistMu.Lock()
+	if s.periodicPersistClosed {
+		s.periodicPersistMu.Unlock()
+		return
+	}
+	if s.periodicPersistCh == nil {
+		ch, stop, done := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+		s.periodicPersistCh, s.periodicPersistStop, s.periodicPersistDone = ch, stop, done
+		go s.runPeriodicPersistWorker(ch, stop, done)
+	}
+	ch := s.periodicPersistCh
+	s.periodicPersistMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+func (s *Store) runPeriodicPersistWorker(ch, stop, done chan struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ch:
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			scRecover("周期持久化", s.runPeriodicPersistOnce)
+		}
+	}
+}
+func (s *Store) runPeriodicPersistOnce() {
+	if s.dataPath == "" {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	var data PersistedData
+	var gen uint64
+	due := scRLock(&s.mu, func() bool {
+		if !s.shouldPersistLocked(time.Now()) {
+			return false
+		}
+		data, gen = s.snapshotPersistedLocked(), s.persistDirtyGen
+		return true
+	})
+	scWhen(due, func() { scLogErr("%v", s.writePersistedSnapshotLocked(data, gen)) })
+}
+func (s *Store) stopPeriodicPersistWorker() {
+	s.periodicPersistMu.Lock()
+	s.periodicPersistClosed = true
+	stop, done := s.periodicPersistStop, s.periodicPersistDone
+	s.periodicPersistStop = nil
+	s.periodicPersistMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+}
+func (s *Store) Close() error { return s.close(false) }
+func (s *Store) close(forcePersist bool) error {
+	if s == nil {
+		return nil
+	}
+	s.stopPeriodicPersistWorker()
+	if s.dataPath == "" {
+		return nil
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	dirty := forcePersist || s.persistPending || scRLock(&s.mu, func() bool {
+		return s.persistDirtyGen > s.persistedGen
+	})
+	if !dirty {
+		return nil
+	}
+	return s.persistLocked()
+}
+func (s *Store) writePersistedSnapshotLocked(data PersistedData, gen uint64) error {
+	save := savePersistedData
+	if s.persistSaveHook != nil {
+		save = s.persistSaveHook
+	}
+	if err := save(s.dataPath, data); err != nil {
 		s.persistPending = true
 		return fmt.Errorf("%w: %v", errPersistFailed, wrapDataPathError("持久化失败", s.dataPath, err))
 	}
 	s.persistPending = false
-	scLock(&s.mu, func() { s.lastPersist = time.Now() })
+	scLock(&s.mu, func() {
+		s.lastPersist = time.Now()
+		if gen > s.persistedGen {
+			s.persistedGen = gen
+		}
+	})
 	return nil
 }
 func (s *Store) shouldPersistLocked(now time.Time) bool {
