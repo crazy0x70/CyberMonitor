@@ -5509,8 +5509,6 @@ function updateCardDetailFields(card, node) {
 }
 
 const MODAL_CLOSE_MS = 240;
-let diskModalElements = null;
-let gpuModalElements = null;
 
 function hasDiskDetails(stats) {
   return Array.isArray(stats?.disk_details) && stats.disk_details.length >= 1;
@@ -5601,6 +5599,7 @@ function createDetailModalController(config) {
   let lastTrigger = null;
   let signature = "";
   let closeTimer = null;
+  let elements = null;
 
   const clearCloseTimer = () => {
     if (closeTimer) {
@@ -5609,7 +5608,19 @@ function createDetailModalController(config) {
     }
   };
 
-  const getRefs = () => config.getElements();
+  const getRefs = () => (elements && elements.backdrop?.isConnected ? elements : null);
+
+  const ensureElements = () => {
+    const existing = getRefs();
+    if (existing) return existing;
+    elements = ensureDetailModalElements({
+      prefix: config.prefix,
+      titleKey: config.titleKey,
+      hasMeta: config.hasMeta,
+      onClose: () => close(),
+    });
+    return elements;
+  };
 
   const open = (targetNodeId, triggerEl, options = {}) => {
     const normalized = String(targetNodeId || "").trim();
@@ -5623,14 +5634,14 @@ function createDetailModalController(config) {
     if (other && other.isOpen()) {
       other.close({ restoreFocus: false });
     }
-    const refs = config.ensureElements();
+    const refs = ensureElements();
     clearCloseTimer();
 
     nodeId = normalized;
     lastTrigger = triggerEl || document.activeElement || null;
     signature = config.buildSignature(node);
 
-    config.render(node);
+    config.render(node, refs);
     refs.bodyEl.scrollTop = 0;
     refs.backdrop.hidden = false;
     document.documentElement.classList.add("disk-modal-open");
@@ -5707,8 +5718,8 @@ function createDetailModalController(config) {
       return;
     }
     signature = nextSignature;
-    config.render(node);
-    const refs = getRefs();
+    const refs = ensureElements();
+    config.render(node, refs);
     if (refs?.bodyEl) {
       syncModalBodyScrollable(refs.bodyEl);
     }
@@ -5729,212 +5740,216 @@ function getActiveDetailModal() {
   return null;
 }
 
-function ensureDiskModalElements() {
-  if (diskModalElements && diskModalElements.backdrop?.isConnected) {
-    return diskModalElements;
+function createModalEl(tag, className) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  return el;
+}
+
+function reconcileChildPool(container, count, createChild) {
+  while (container.children.length > count) {
+    container.lastElementChild.remove();
   }
-  let backdrop = document.getElementById("disk-details-backdrop");
+  while (container.children.length < count) {
+    container.appendChild(createChild());
+  }
+}
+
+function ensureDetailModalElements({ prefix, titleKey, hasMeta = false, onClose }) {
+  const backdropId = `${prefix}-details-backdrop`;
+  const dialogId = `${prefix}-details-dialog`;
+  const titleId = `${prefix}-modal-title`;
+  let backdrop = document.getElementById(backdropId);
   if (!backdrop) {
+    const metaMarkup = hasMeta
+      ? `<div class="disk-modal-meta" id="${prefix}-modal-meta" hidden></div>`
+      : "";
     const frag = parseMarkup(`
-      <div id="disk-details-backdrop" class="disk-modal-backdrop" hidden>
-        <div id="disk-details-dialog" class="disk-modal" role="dialog" aria-modal="true" aria-labelledby="disk-modal-title" tabindex="-1">
+      <div id="${backdropId}" class="disk-modal-backdrop" hidden>
+        <div id="${dialogId}" class="disk-modal" role="dialog" aria-modal="true" aria-labelledby="${titleId}" tabindex="-1">
           <div class="disk-modal-header">
             <div class="disk-modal-heading">
-              <div class="disk-modal-node" id="disk-modal-node"></div>
+              <div class="disk-modal-node" id="${prefix}-modal-node"></div>
               <div class="disk-modal-title-row">
-                <h2 class="disk-modal-title" id="disk-modal-title">${escapeHTML(t("diskDetailsTitle"))}</h2>
-                <span class="disk-modal-count" id="disk-modal-count"></span>
+                <h2 class="disk-modal-title" id="${titleId}">${escapeHTML(t(titleKey))}</h2>
+                <span class="disk-modal-count" id="${prefix}-modal-count"></span>
               </div>
-              <div class="disk-modal-meta" id="disk-modal-meta" hidden></div>
+              ${metaMarkup}
             </div>
-            <button type="button" id="disk-modal-close" class="disk-modal-close" aria-label="${escapeHTML(t("closeDialog"))}">
+            <button type="button" id="${prefix}-modal-close" class="disk-modal-close" aria-label="${escapeHTML(t("closeDialog"))}">
               <span aria-hidden="true">&times;</span>
             </button>
           </div>
-          <div class="disk-modal-body" id="disk-modal-body"></div>
+          <div class="disk-modal-body" id="${prefix}-modal-body"></div>
         </div>
       </div>
     `);
     document.body.appendChild(frag);
-    backdrop = document.getElementById("disk-details-backdrop");
+    backdrop = document.getElementById(backdropId);
   }
-  const dialog = backdrop.querySelector("#disk-details-dialog");
-  const nodeEl = backdrop.querySelector("#disk-modal-node");
-  const titleEl = backdrop.querySelector("#disk-modal-title");
-  const countEl = backdrop.querySelector("#disk-modal-count");
-  const metaEl = backdrop.querySelector("#disk-modal-meta");
-  const closeBtn = backdrop.querySelector("#disk-modal-close");
-  const bodyEl = backdrop.querySelector("#disk-modal-body");
-
-  let metaPrefixEl = metaEl.querySelector(".disk-modal-meta-prefix");
-  let metaTimeEl = metaEl.querySelector(".num");
-  if (!metaPrefixEl || !metaTimeEl) {
-    metaPrefixEl = document.createElement("span");
-    metaPrefixEl.className = "disk-modal-meta-prefix";
-    metaTimeEl = document.createElement("span");
-    metaTimeEl.className = "num";
-    metaEl.replaceChildren(metaPrefixEl, metaTimeEl);
-  }
-
-  if (!backdrop._diskModalBound) {
-    backdrop._diskModalBound = true;
-    closeBtn.addEventListener("click", () => {
-      diskModalController.close();
-    });
-    backdrop.addEventListener("click", (event) => {
-      if (event.target === backdrop) {
-        diskModalController.close();
-      }
-    });
-  }
-
-  diskModalElements = {
+  const refs = {
     backdrop,
-    dialog,
-    nodeEl,
-    titleEl,
-    countEl,
-    metaEl,
-    metaPrefixEl,
-    metaTimeEl,
-    closeBtn,
-    bodyEl,
+    dialog: backdrop.querySelector(`#${dialogId}`),
+    nodeEl: backdrop.querySelector(`#${prefix}-modal-node`),
+    titleEl: backdrop.querySelector(`#${titleId}`),
+    countEl: backdrop.querySelector(`#${prefix}-modal-count`),
+    closeBtn: backdrop.querySelector(`#${prefix}-modal-close`),
+    bodyEl: backdrop.querySelector(`#${prefix}-modal-body`),
   };
-  return diskModalElements;
+  if (hasMeta) {
+    const metaEl = backdrop.querySelector(`#${prefix}-modal-meta`);
+    let metaPrefixEl = metaEl.querySelector(".disk-modal-meta-prefix");
+    let metaTimeEl = metaEl.querySelector(".num");
+    if (!metaPrefixEl || !metaTimeEl) {
+      metaPrefixEl = createModalEl("span", "disk-modal-meta-prefix");
+      metaTimeEl = createModalEl("span", "num");
+      metaEl.replaceChildren(metaPrefixEl, metaTimeEl);
+    }
+    refs.metaEl = metaEl;
+    refs.metaPrefixEl = metaPrefixEl;
+    refs.metaTimeEl = metaTimeEl;
+  }
+  if (!backdrop._detailModalBound) {
+    backdrop._detailModalBound = true;
+    refs.closeBtn.addEventListener("click", onClose);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) onClose();
+    });
+  }
+  return refs;
+}
+
+function createDetailBarBlock() {
+  const section = createModalEl("div", "disk-item-capacity");
+  const row = createModalEl("div", "disk-item-capacity-row");
+  const labelEl = createModalEl("span", "disk-metric-label");
+  const valueEl = createModalEl("span", "disk-item-capacity-value");
+  const trackEl = createModalEl("div", "disk-usage-track");
+  const fillEl = createModalEl("div", "disk-usage-fill");
+  row.append(labelEl, valueEl);
+  trackEl.appendChild(fillEl);
+  section.append(row, trackEl);
+  return { section, labelEl, valueEl, trackEl, fillEl };
+}
+
+function createDetailMetricCell(extraClass = "") {
+  const cell = createModalEl("div", extraClass ? `disk-metric ${extraClass}` : "disk-metric");
+  const labelEl = createModalEl("span", "disk-metric-label");
+  const valueEl = createModalEl("span", "disk-metric-value");
+  cell.append(labelEl, valueEl);
+  return { cell, labelEl, valueEl };
+}
+
+function createDetailItemScaffold({ nameClass = "", includeModel = false } = {}) {
+  const item = createModalEl("section", "disk-item");
+  const head = createModalEl("div", "disk-item-head");
+  const identity = createModalEl("div", "disk-item-identity");
+  const nameEl = createModalEl("div", nameClass ? `disk-item-name ${nameClass}` : "disk-item-name");
+  const modelEl = includeModel ? createModalEl("div", "disk-item-model") : null;
+  identity.append(nameEl);
+  if (modelEl) identity.append(modelEl);
+  const badgesEl = createModalEl("div", "disk-item-badges");
+  const primaryBadgeEl = createModalEl("span", "disk-badge disk-badge-type");
+  const secondaryBadgeEl = createModalEl("span", "disk-badge disk-badge-system");
+  badgesEl.append(primaryBadgeEl, secondaryBadgeEl);
+  head.append(identity, badgesEl);
+  const metricsEl = createModalEl("div", "disk-item-metrics");
+  return { item, head, nameEl, modelEl, badgesEl, primaryBadgeEl, secondaryBadgeEl, metricsEl };
+}
+
+function patchDetailValue(el, text, isEmpty) {
+  setText(el, isEmpty ? "—" : text);
+  el.classList.toggle("empty-value", Boolean(isEmpty));
+}
+
+function patchDetailBarBlock(block, { show = true, label, value = "", pct = 0, showTrack = true, isEmpty = false, isOffline = false }) {
+  block.section.hidden = !show;
+  if (!show) return;
+  if (label !== undefined) setText(block.labelEl, label);
+  patchDetailValue(block.valueEl, value, isEmpty);
+  block.trackEl.hidden = !showTrack;
+  if (showTrack) applyUsageTrack(block.trackEl, block.fillEl, pct, isOffline);
+}
+
+function patchDetailMetricCell(cellRef, show, labelText, valueText, { keepVisibleWhenEmpty = false } = {}) {
+  const visible = Boolean(show);
+  if (keepVisibleWhenEmpty) {
+    setText(cellRef.labelEl, labelText);
+    patchDetailValue(cellRef.valueEl, valueText, !visible);
+  } else {
+    cellRef.cell.hidden = !visible;
+    if (visible) {
+      setText(cellRef.labelEl, labelText);
+      patchDetailValue(cellRef.valueEl, valueText, false);
+    }
+  }
+  return visible;
+}
+
+function buildDetailModalSignature(node, items, extraParts, formatItem) {
+  const stats = node?.stats || {};
+  const parts = [
+    publicLocale,
+    node?.region || "",
+    resolveDisplayName(node, stats),
+    resolveNodeStatus(node),
+    ...extraParts,
+    items.length,
+  ];
+  for (let i = 0; i < items.length; i += 1) {
+    parts.push(formatItem(items[i] || {}, i));
+  }
+  return parts.join("||");
+}
+
+function renderDetailModalHeader(refs, node, titleKey, countText) {
+  const stats = node?.stats || {};
+  setText(refs.nodeEl, `${flagEmoji(node?.region)}${resolveDisplayName(node, stats)}`.trim());
+  setText(refs.titleEl, t(titleKey));
+  setText(refs.countEl, countText);
+  refs.closeBtn.setAttribute("aria-label", t("closeDialog"));
+}
+
+function patchDetailBadges(refs, primaryText, secondaryText) {
+  refs.primaryBadgeEl.hidden = !primaryText;
+  setText(refs.primaryBadgeEl, primaryText);
+  refs.secondaryBadgeEl.hidden = !secondaryText;
+  setText(refs.secondaryBadgeEl, secondaryText);
+  refs.badgesEl.hidden = !primaryText && !secondaryText;
+}
+
+function isFiniteNonNeg(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function positiveFinite(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 function createDiskItemElement() {
-  const item = document.createElement("section");
-  item.className = "disk-item";
-
-  const head = document.createElement("div");
-  head.className = "disk-item-head";
-
-  const identity = document.createElement("div");
-  identity.className = "disk-item-identity";
-
-  const nameEl = document.createElement("div");
-  nameEl.className = "disk-item-name";
-
-  const modelEl = document.createElement("div");
-  modelEl.className = "disk-item-model";
-
-  identity.append(nameEl, modelEl);
-
-  const badgesEl = document.createElement("div");
-  badgesEl.className = "disk-item-badges";
-
-  const typeBadgeEl = document.createElement("span");
-  typeBadgeEl.className = "disk-badge disk-badge-type";
-
-  const systemBadgeEl = document.createElement("span");
-  systemBadgeEl.className = "disk-badge disk-badge-system";
-
-  badgesEl.append(typeBadgeEl, systemBadgeEl);
-  head.append(identity, badgesEl);
-
-  const capSection = document.createElement("div");
-  capSection.className = "disk-item-capacity";
-
-  const capRow = document.createElement("div");
-  capRow.className = "disk-item-capacity-row";
-
-  const capLabelEl = document.createElement("span");
-  capLabelEl.className = "disk-metric-label";
-
-  const capValueEl = document.createElement("span");
-  capValueEl.className = "disk-item-capacity-value";
-
-  capRow.append(capLabelEl, capValueEl);
-
-  const trackEl = document.createElement("div");
-  trackEl.className = "disk-usage-track";
-
-  const fillEl = document.createElement("div");
-  fillEl.className = "disk-usage-fill";
-
-  trackEl.appendChild(fillEl);
-  capSection.append(capRow, trackEl);
-
-  const metrics = document.createElement("div");
-  metrics.className = "disk-item-metrics";
-
-  const powerMetric = document.createElement("div");
-  powerMetric.className = "disk-metric";
-  const powerLabelEl = document.createElement("span");
-  powerLabelEl.className = "disk-metric-label";
-  const powerValueEl = document.createElement("span");
-  powerValueEl.className = "disk-metric-value";
-  powerMetric.append(powerLabelEl, powerValueEl);
-
-  const totalIOMetric = document.createElement("div");
-  totalIOMetric.className = "disk-metric";
-  const totalIOLabelEl = document.createElement("span");
-  totalIOLabelEl.className = "disk-metric-label";
-  const totalIOValueEl = document.createElement("span");
-  totalIOValueEl.className = "disk-metric-value";
-  totalIOMetric.append(totalIOLabelEl, totalIOValueEl);
-
-  const rateRowEl = document.createElement("div");
-  rateRowEl.className = "disk-metric disk-metric-wide";
-  const rateLabelEl = document.createElement("span");
-  rateLabelEl.className = "disk-metric-label";
-  const rateValueEl = document.createElement("span");
-  rateValueEl.className = "disk-metric-value";
-  rateRowEl.append(rateLabelEl, rateValueEl);
-
-  metrics.append(powerMetric, totalIOMetric, rateRowEl);
-  item.append(head, capSection, metrics);
-
-  item._refs = {
-    nameEl,
-    modelEl,
-    badgesEl,
-    typeBadgeEl,
-    systemBadgeEl,
-    capLabelEl,
-    capValueEl,
-    trackEl,
-    fillEl,
-    metricsEl: metrics,
-    powerLabelEl,
-    powerValueEl,
-    totalIOLabelEl,
-    totalIOValueEl,
-    rateRowEl,
-    rateLabelEl,
-    rateValueEl,
-  };
-  return item;
+  const scaffold = createDetailItemScaffold({ includeModel: true });
+  const capBlock = createDetailBarBlock();
+  const [powerCell, totalIOCell, rateCell] = ["", "", "disk-metric-wide"].map(createDetailMetricCell);
+  scaffold.metricsEl.append(powerCell.cell, totalIOCell.cell, rateCell.cell);
+  scaffold.item.append(scaffold.head, capBlock.section, scaffold.metricsEl);
+  scaffold.item._refs = { ...scaffold, capBlock, powerCell, totalIOCell, rateCell };
+  return scaffold.item;
 }
 
 function patchDiskItemElement(itemEl, disk, isOffline) {
   const refs = itemEl?._refs;
   if (!refs) return;
 
-  // 1) 盘名 + 型号（仅公开安全字段，绝不渲染序列号）
   const name = String(disk?.name || "").trim() || "—";
   const model = String(disk?.model || "").trim();
   setText(refs.nameEl, name);
   refs.modelEl.hidden = !model;
   setText(refs.modelEl, model);
-  if (model) {
-    refs.modelEl.title = model;
-  } else {
-    refs.modelEl.removeAttribute("title");
-  }
+  if (model) refs.modelEl.title = model;
+  else refs.modelEl.removeAttribute("title");
 
-  // 2) 类型 pill + 系统盘 badge
-  const type = formatDiskDeviceType(disk?.type);
-  const isSystem = disk?.system === true;
-  refs.typeBadgeEl.hidden = !type;
-  setText(refs.typeBadgeEl, type);
-  refs.systemBadgeEl.hidden = !isSystem;
-  setText(refs.systemBadgeEl, t("diskSystemBadge"));
-  refs.badgesEl.hidden = !type && !isSystem;
+  patchDetailBadges(refs, formatDiskDeviceType(disk?.type), disk?.system === true ? t("diskSystemBadge") : "");
 
-  // 3) 容量 + 5px 使用率条
-  setText(refs.capLabelEl, t("diskCapacity"));
   const total = Number(disk?.total);
   const hasTotal = Number.isFinite(total) && total > 0;
   const used = Number(disk?.used);
@@ -5945,126 +5960,75 @@ function patchDiskItemElement(itemEl, disk, isOffline) {
   const hasPercent = Number.isFinite(rawPercent) && rawPercent > 0;
 
   if (hasTotal && (hasUsed || hasPercent || hasFree)) {
-    const effectiveUsed = hasUsed
-      ? used
-      : hasFree
-        ? Math.max(0, total - free)
-        : 0;
-    const pct = hasPercent
-      ? clamp(rawPercent)
-      : clamp((effectiveUsed / total) * 100);
-    setText(
-      refs.capValueEl,
-      `${formatBytes(effectiveUsed)} / ${formatBytes(total)} (${Math.round(pct)}%)`
-    );
-    refs.capValueEl.classList.remove("empty-value");
-    refs.trackEl.hidden = false;
-    applyUsageTrack(refs.trackEl, refs.fillEl, pct, isOffline);
-  } else if (hasTotal) {
-    setText(refs.capValueEl, formatBytes(total));
-    refs.capValueEl.classList.remove("empty-value");
-    refs.trackEl.hidden = true;
-  } else if (hasUsed) {
-    setText(refs.capValueEl, formatBytes(used));
-    refs.capValueEl.classList.remove("empty-value");
-    refs.trackEl.hidden = true;
+    const effectiveUsed = hasUsed ? used : hasFree ? Math.max(0, total - free) : 0;
+    const pct = hasPercent ? clamp(rawPercent) : clamp((effectiveUsed / total) * 100);
+    patchDetailBarBlock(refs.capBlock, {
+      label: t("diskCapacity"),
+      value: `${formatBytes(effectiveUsed)} / ${formatBytes(total)} (${Math.round(pct)}%)`,
+      pct,
+      showTrack: true,
+      isOffline,
+    });
   } else {
-    setText(refs.capValueEl, "—");
-    refs.capValueEl.classList.add("empty-value");
-    refs.trackEl.hidden = true;
+    const fallbackBytes = hasTotal ? total : hasUsed ? used : 0;
+    patchDetailBarBlock(refs.capBlock, {
+      label: t("diskCapacity"),
+      value: fallbackBytes ? formatBytes(fallbackBytes) : "",
+      isEmpty: !fallbackBytes,
+      showTrack: false,
+    });
   }
 
-  // 4) 通电时间
-  setText(refs.powerLabelEl, t("diskPowerOnHours"));
-  const rawHours = disk?.power_on_hours;
-  const hasHours =
-    typeof rawHours === "number" && Number.isFinite(rawHours) && rawHours >= 0;
-  if (hasHours) {
-    setText(refs.powerValueEl, t("diskPowerOnFormat", Math.floor(rawHours)));
-    refs.powerValueEl.classList.remove("empty-value");
-  } else {
-    setText(refs.powerValueEl, "—");
-    refs.powerValueEl.classList.add("empty-value");
-  }
+  const hasHours = isFiniteNonNeg(disk?.power_on_hours);
+  patchDetailMetricCell(
+    refs.powerCell,
+    hasHours,
+    t("diskPowerOnHours"),
+    hasHours ? t("diskPowerOnFormat", Math.floor(disk.power_on_hours)) : "",
+    { keepVisibleWhenEmpty: true }
+  );
 
-  // 5) 累计读写
-  setText(refs.totalIOLabelEl, t("diskTotalIO"));
-  const hasRead =
-    typeof disk?.read_bytes === "number" &&
-    Number.isFinite(disk.read_bytes) &&
-    disk.read_bytes >= 0;
-  const hasWrite =
-    typeof disk?.write_bytes === "number" &&
-    Number.isFinite(disk.write_bytes) &&
-    disk.write_bytes >= 0;
-  if (hasRead || hasWrite) {
-    setText(
-      refs.totalIOValueEl,
-      `${t("diskReadPrefix")} ${formatBytes(hasRead ? disk.read_bytes : 0)} · ${t("diskWritePrefix")} ${formatBytes(hasWrite ? disk.write_bytes : 0)}`
-    );
-    refs.totalIOValueEl.classList.remove("empty-value");
-  } else {
-    setText(refs.totalIOValueEl, "—");
-    refs.totalIOValueEl.classList.add("empty-value");
-  }
+  const hasRead = isFiniteNonNeg(disk?.read_bytes);
+  const hasWrite = isFiniteNonNeg(disk?.write_bytes);
+  const hasIO = hasRead || hasWrite;
+  patchDetailMetricCell(
+    refs.totalIOCell,
+    hasIO,
+    t("diskTotalIO"),
+    hasIO
+      ? `${t("diskReadPrefix")} ${formatBytes(hasRead ? disk.read_bytes : 0)} · ${t("diskWritePrefix")} ${formatBytes(hasWrite ? disk.write_bytes : 0)}`
+      : "",
+    { keepVisibleWhenEmpty: true }
+  );
 
-  // 6) 读写速率（仅在线且速率 > 0 时显示）
-  const readRate =
-    typeof disk?.read_bytes_per_sec === "number" &&
-    Number.isFinite(disk.read_bytes_per_sec) &&
-    disk.read_bytes_per_sec > 0
-      ? disk.read_bytes_per_sec
-      : 0;
-  const writeRate =
-    typeof disk?.write_bytes_per_sec === "number" &&
-    Number.isFinite(disk.write_bytes_per_sec) &&
-    disk.write_bytes_per_sec > 0
-      ? disk.write_bytes_per_sec
-      : 0;
-  const showRate = !isOffline && (readRate > 0 || writeRate > 0);
-  refs.rateRowEl.hidden = !showRate;
-  if (showRate) {
-    setText(refs.rateLabelEl, t("diskRateIO"));
-    setText(
-      refs.rateValueEl,
-      `${t("diskReadPrefix")} ${formatRate(readRate)} · ${t("diskWritePrefix")} ${formatRate(writeRate)}`
-    );
-  }
-  refs.metricsEl.hidden = !(hasHours || hasRead || hasWrite || showRate);
+  const readRate = positiveFinite(disk?.read_bytes_per_sec);
+  const writeRate = positiveFinite(disk?.write_bytes_per_sec);
+  const showRate = patchDetailMetricCell(
+    refs.rateCell,
+    !isOffline && (readRate > 0 || writeRate > 0),
+    t("diskRateIO"),
+    `${t("diskReadPrefix")} ${formatRate(readRate)} · ${t("diskWritePrefix")} ${formatRate(writeRate)}`
+  );
+  refs.metricsEl.hidden = !(hasHours || hasIO || showRate);
 }
 
 function buildDiskModalSignature(node) {
   const stats = node?.stats || {};
   const disks = Array.isArray(stats.disk_details) ? stats.disk_details : [];
-  const parts = [
-    publicLocale,
-    node?.region || "",
-    resolveDisplayName(node, stats),
-    resolveNodeStatus(node),
-    Number(stats.disk_details_updated_at || 0),
-    disks.length,
-  ];
-  for (let i = 0; i < disks.length; i += 1) {
-    const d = disks[i] || {};
-    parts.push(
+  return buildDetailModalSignature(
+    node,
+    disks,
+    [Number(stats.disk_details_updated_at || 0)],
+    (d) =>
       `${d.name || ""}|${d.model || ""}|${d.type || ""}|${d.system === true ? 1 : 0}|${d.total ?? ""}|${d.used ?? ""}|${d.free ?? ""}|${d.used_percent ?? ""}|${d.power_on_hours ?? ""}|${d.read_bytes ?? ""}|${d.write_bytes ?? ""}|${d.read_bytes_per_sec ?? ""}|${d.write_bytes_per_sec ?? ""}`
-    );
-  }
-  return parts.join("||");
+  );
 }
 
-function renderDiskDetailsModal(node) {
-  const refs = ensureDiskModalElements();
+function renderDiskDetailsModal(node, refs) {
   const stats = node?.stats || {};
   const disks = Array.isArray(stats.disk_details) ? stats.disk_details : [];
   const isOffline = resolveNodeStatus(node) === "offline";
-  const displayName = resolveDisplayName(node, stats);
-  const nameText = `${flagEmoji(node?.region)}${displayName}`.trim();
-
-  setText(refs.nodeEl, nameText);
-  setText(refs.titleEl, t("diskDetailsTitle"));
-  setText(refs.countEl, t("diskCount", disks.length));
-  refs.closeBtn.setAttribute("aria-label", t("closeDialog"));
+  renderDetailModalHeader(refs, node, "diskDetailsTitle", t("diskCount", disks.length));
 
   const updatedAt = Number(stats.disk_details_updated_at || 0);
   if (Number.isFinite(updatedAt) && updatedAt > 0) {
@@ -6075,158 +6039,30 @@ function renderDiskDetailsModal(node) {
     refs.metaEl.hidden = true;
   }
 
-  while (refs.bodyEl.children.length > disks.length) {
-    refs.bodyEl.lastElementChild.remove();
-  }
-  while (refs.bodyEl.children.length < disks.length) {
-    refs.bodyEl.appendChild(createDiskItemElement());
-  }
+  reconcileChildPool(refs.bodyEl, disks.length, createDiskItemElement);
   for (let i = 0; i < disks.length; i += 1) {
     patchDiskItemElement(refs.bodyEl.children[i], disks[i], isOffline);
   }
 }
 
-function ensureGPUModalElements() {
-  if (gpuModalElements && gpuModalElements.backdrop?.isConnected) {
-    return gpuModalElements;
-  }
-  let backdrop = document.getElementById("gpu-details-backdrop");
-  if (!backdrop) {
-    const frag = parseMarkup(`
-      <div id="gpu-details-backdrop" class="disk-modal-backdrop" hidden>
-        <div id="gpu-details-dialog" class="disk-modal" role="dialog" aria-modal="true" aria-labelledby="gpu-modal-title" tabindex="-1">
-          <div class="disk-modal-header">
-            <div class="disk-modal-heading">
-              <div class="disk-modal-node" id="gpu-modal-node"></div>
-              <div class="disk-modal-title-row">
-                <h2 class="disk-modal-title" id="gpu-modal-title">${escapeHTML(t("gpuDetailsTitle"))}</h2>
-                <span class="disk-modal-count" id="gpu-modal-count"></span>
-              </div>
-            </div>
-            <button type="button" id="gpu-modal-close" class="disk-modal-close" aria-label="${escapeHTML(t("closeDialog"))}">
-              <span aria-hidden="true">&times;</span>
-            </button>
-          </div>
-          <div class="disk-modal-body" id="gpu-modal-body"></div>
-        </div>
-      </div>
-    `);
-    document.body.appendChild(frag);
-    backdrop = document.getElementById("gpu-details-backdrop");
-  }
-  const dialog = backdrop.querySelector("#gpu-details-dialog");
-  const nodeEl = backdrop.querySelector("#gpu-modal-node");
-  const titleEl = backdrop.querySelector("#gpu-modal-title");
-  const countEl = backdrop.querySelector("#gpu-modal-count");
-  const closeBtn = backdrop.querySelector("#gpu-modal-close");
-  const bodyEl = backdrop.querySelector("#gpu-modal-body");
-
-  if (!backdrop._gpuModalBound) {
-    backdrop._gpuModalBound = true;
-    closeBtn.addEventListener("click", () => {
-      gpuModalController.close();
-    });
-    backdrop.addEventListener("click", (event) => {
-      if (event.target === backdrop) {
-        gpuModalController.close();
-      }
-    });
-  }
-
-  gpuModalElements = {
-    backdrop,
-    dialog,
-    nodeEl,
-    titleEl,
-    countEl,
-    closeBtn,
-    bodyEl,
-  };
-  return gpuModalElements;
-}
-
-function createGPUBarBlock() {
-  const section = document.createElement("div");
-  section.className = "disk-item-capacity";
-
-  const row = document.createElement("div");
-  row.className = "disk-item-capacity-row";
-
-  const labelEl = document.createElement("span");
-  labelEl.className = "disk-metric-label";
-
-  const valueEl = document.createElement("span");
-  valueEl.className = "disk-item-capacity-value";
-
-  row.append(labelEl, valueEl);
-
-  const trackEl = document.createElement("div");
-  trackEl.className = "disk-usage-track";
-
-  const fillEl = document.createElement("div");
-  fillEl.className = "disk-usage-fill";
-
-  trackEl.appendChild(fillEl);
-  section.append(row, trackEl);
-  return { section, labelEl, valueEl, trackEl, fillEl };
-}
-
-function createGPUMetricCell() {
-  const cell = document.createElement("div");
-  cell.className = "disk-metric";
-  const labelEl = document.createElement("span");
-  labelEl.className = "disk-metric-label";
-  const valueEl = document.createElement("span");
-  valueEl.className = "disk-metric-value";
-  cell.append(labelEl, valueEl);
-  return { cell, labelEl, valueEl };
+function createGPUEnginePillElement() {
+  const pill = createModalEl("div", "gpu-engine-pill");
+  const lbl = createModalEl("span", "gpu-engine-label");
+  const val = createModalEl("span", "gpu-engine-value");
+  pill.append(lbl, val);
+  pill._refs = { lbl, val };
+  return pill;
 }
 
 function createGPUItemElement() {
-  const item = document.createElement("section");
-  item.className = "disk-item";
-
-  const head = document.createElement("div");
-  head.className = "disk-item-head";
-
-  const identity = document.createElement("div");
-  identity.className = "disk-item-identity";
-
-  const nameEl = document.createElement("div");
-  nameEl.className = "disk-item-name gpu-item-name";
-
-  identity.append(nameEl);
-
-  const badgesEl = document.createElement("div");
-  badgesEl.className = "disk-item-badges";
-
-  const vendorBadgeEl = document.createElement("span");
-  vendorBadgeEl.className = "disk-badge disk-badge-type";
-
-  const indexBadgeEl = document.createElement("span");
-  indexBadgeEl.className = "disk-badge disk-badge-system";
-
-  badgesEl.append(vendorBadgeEl, indexBadgeEl);
-  head.append(identity, badgesEl);
-
-  const utilBlock = createGPUBarBlock();
-  const enginesGrid = document.createElement("div");
-  enginesGrid.className = "gpu-engines-grid";
-
-  const dedMemBlock = createGPUBarBlock();
-  const sharedMemBlock = createGPUBarBlock();
-
-  const metrics = document.createElement("div");
-  metrics.className = "disk-item-metrics";
-
-  const tempCell = createGPUMetricCell();
-  const powerCell = createGPUMetricCell();
-  const totalMemCell = createGPUMetricCell();
-  const driverVerCell = createGPUMetricCell();
-  const driverDateCell = createGPUMetricCell();
-  const directXCell = createGPUMetricCell();
-
-  metrics.append(
+  const scaffold = createDetailItemScaffold({ nameClass: "gpu-item-name" });
+  const utilBlock = createDetailBarBlock();
+  const enginesGrid = createModalEl("div", "gpu-engines-grid");
+  const dedMemBlock = createDetailBarBlock();
+  const sharedMemBlock = createDetailBarBlock();
+  const [tempCell, powerCell, totalMemCell, driverVerCell, driverDateCell, directXCell] =
+    Array.from({ length: 6 }, () => createDetailMetricCell());
+  scaffold.metricsEl.append(
     tempCell.cell,
     powerCell.cell,
     totalMemCell.cell,
@@ -6234,26 +6070,20 @@ function createGPUItemElement() {
     driverDateCell.cell,
     directXCell.cell
   );
-
-  item.append(
-    head,
+  scaffold.item.append(
+    scaffold.head,
     utilBlock.section,
     enginesGrid,
     dedMemBlock.section,
     sharedMemBlock.section,
-    metrics
+    scaffold.metricsEl
   );
-
-  item._refs = {
-    nameEl,
-    badgesEl,
-    vendorBadgeEl,
-    indexBadgeEl,
+  scaffold.item._refs = {
+    ...scaffold,
     utilBlock,
     enginesGrid,
     dedMemBlock,
     sharedMemBlock,
-    metricsEl: metrics,
     tempCell,
     powerCell,
     totalMemCell,
@@ -6261,238 +6091,138 @@ function createGPUItemElement() {
     driverDateCell,
     directXCell,
   };
-  return item;
+  return scaffold.item;
 }
 
 function patchGPUItemElement(itemEl, gpu, gpuIndex, totalCount, isOffline) {
   const refs = itemEl?._refs;
   if (!refs) return;
 
-  // 1) 显卡型号 + 厂商 / 序号 badge（不展示物理 PCI 位置）
   const fallbackName = `GPU ${Number.isFinite(gpu?.index) ? gpu.index : gpuIndex}`;
   const name = String(gpu?.name || "").trim() || fallbackName;
   const vendor = String(gpu?.vendor || "").trim();
   setText(refs.nameEl, name);
   refs.nameEl.title = name;
+  patchDetailBadges(refs, vendor, totalCount > 1 ? fallbackName : "");
 
-  refs.vendorBadgeEl.hidden = !vendor;
-  setText(refs.vendorBadgeEl, vendor);
-  const showIndexBadge = totalCount > 1;
-  refs.indexBadgeEl.hidden = !showIndexBadge;
-  setText(refs.indexBadgeEl, `GPU ${Number.isFinite(gpu?.index) ? gpu.index : gpuIndex}`);
-  refs.badgesEl.hidden = !vendor && !showIndexBadge;
-
-  // 2) 利用率 + 5px 使用率条
-  setText(refs.utilBlock.labelEl, t("gpuUtilization"));
   const rawUtil = gpu?.utilization_percent;
-  const hasUtil =
-    !isOffline && typeof rawUtil === "number" && Number.isFinite(rawUtil);
-  if (hasUtil) {
-    const pct = clamp(rawUtil);
-    setText(refs.utilBlock.valueEl, `${Math.round(pct)}%`);
-    refs.utilBlock.valueEl.classList.remove("empty-value");
-    refs.utilBlock.trackEl.hidden = false;
-    applyUsageTrack(refs.utilBlock.trackEl, refs.utilBlock.fillEl, pct, false);
-  } else {
-    setText(refs.utilBlock.valueEl, "—");
-    refs.utilBlock.valueEl.classList.add("empty-value");
-    refs.utilBlock.trackEl.hidden = false;
-    applyUsageTrack(refs.utilBlock.trackEl, refs.utilBlock.fillEl, 0, true);
-  }
+  const hasUtil = !isOffline && typeof rawUtil === "number" && Number.isFinite(rawUtil);
+  const utilPct = hasUtil ? clamp(rawUtil) : 0;
+  patchDetailBarBlock(refs.utilBlock, {
+    label: t("gpuUtilization"),
+    value: hasUtil ? `${Math.round(utilPct)}%` : "",
+    pct: utilPct,
+    showTrack: true,
+    isEmpty: !hasUtil,
+    isOffline: !hasUtil,
+  });
 
-  // 3) 引擎细分（3D / Copy / Video Encode / Video Decode，仅在线且有上报时就地更新）
   const engineEntries = [];
   if (!isOffline) {
-    const engineMap = [
+    for (const [key, val] of [
       ["gpuEngine3D", gpu?.engine_3d_percent],
       ["gpuEngineCopy", gpu?.engine_copy_percent],
       ["gpuEngineEncode", gpu?.engine_video_encode_percent],
       ["gpuEngineDecode", gpu?.engine_video_decode_percent],
-    ];
-    for (let i = 0; i < engineMap.length; i += 1) {
-      const [key, val] = engineMap[i];
+    ]) {
       if (typeof val === "number" && Number.isFinite(val)) {
         engineEntries.push([t(key), `${Math.round(clamp(val))}%`]);
       }
     }
   }
   refs.enginesGrid.hidden = engineEntries.length === 0;
-  while (refs.enginesGrid.children.length > engineEntries.length) {
-    refs.enginesGrid.lastElementChild.remove();
-  }
-  while (refs.enginesGrid.children.length < engineEntries.length) {
-    const pill = document.createElement("div");
-    pill.className = "gpu-engine-pill";
-    const lbl = document.createElement("span");
-    lbl.className = "gpu-engine-label";
-    const val = document.createElement("span");
-    val.className = "gpu-engine-value";
-    pill.append(lbl, val);
-    pill._refs = { lbl, val };
-    refs.enginesGrid.appendChild(pill);
-  }
+  reconcileChildPool(refs.enginesGrid, engineEntries.length, createGPUEnginePillElement);
   for (let i = 0; i < engineEntries.length; i += 1) {
     const pill = refs.enginesGrid.children[i];
     setText(pill._refs.lbl, engineEntries[i][0]);
     setText(pill._refs.val, engineEntries[i][1]);
   }
 
-  // 4) 专用 GPU 内存（或在线时的 Apple 统一内存已用量）
   const memTotal = Number(gpu?.memory_total || 0);
   const memUsed = Number(gpu?.memory_used || 0);
   const hasDedTotal = Number.isFinite(memTotal) && memTotal > 0;
   const hasDedUsed = Number.isFinite(memUsed) && memUsed > 0;
   if (hasDedTotal) {
     const pct = clamp((memUsed / memTotal) * 100);
-    setText(refs.dedMemBlock.labelEl, t("gpuDedicatedMem"));
-    setText(
-      refs.dedMemBlock.valueEl,
-      `${formatBytes(hasDedUsed ? memUsed : 0)} / ${formatBytes(memTotal)} (${Math.round(pct)}%)`
-    );
-    refs.dedMemBlock.valueEl.classList.remove("empty-value");
-    refs.dedMemBlock.section.hidden = false;
-    refs.dedMemBlock.trackEl.hidden = false;
-    applyUsageTrack(refs.dedMemBlock.trackEl, refs.dedMemBlock.fillEl, pct, isOffline);
-  } else if (!isOffline && hasDedUsed) {
-    setText(refs.dedMemBlock.labelEl, t("gpuUnifiedMem"));
-    setText(refs.dedMemBlock.valueEl, formatBytes(memUsed));
-    refs.dedMemBlock.valueEl.classList.remove("empty-value");
-    refs.dedMemBlock.section.hidden = false;
-    refs.dedMemBlock.trackEl.hidden = true;
+    patchDetailBarBlock(refs.dedMemBlock, {
+      show: true,
+      label: t("gpuDedicatedMem"),
+      value: `${formatBytes(hasDedUsed ? memUsed : 0)} / ${formatBytes(memTotal)} (${Math.round(pct)}%)`,
+      pct,
+      showTrack: true,
+      isOffline,
+    });
   } else {
-    refs.dedMemBlock.section.hidden = true;
+    patchDetailBarBlock(refs.dedMemBlock, {
+      show: !isOffline && hasDedUsed,
+      label: t("gpuUnifiedMem"),
+      value: formatBytes(memUsed),
+      showTrack: false,
+    });
   }
 
-  // 5) 共享 GPU 内存（Windows WDDM / Linux AMD GTT，有总量时显示）
   const sharedTotal = Number(gpu?.shared_memory_total || 0);
   const sharedUsed = Number(gpu?.shared_memory_used || 0);
   const hasSharedTotal = Number.isFinite(sharedTotal) && sharedTotal > 0;
-  if (hasSharedTotal) {
-    const sUsed = Number.isFinite(sharedUsed) && sharedUsed > 0 ? sharedUsed : 0;
-    const pct = clamp((sUsed / sharedTotal) * 100);
-    setText(refs.sharedMemBlock.labelEl, t("gpuSharedMem"));
-    setText(
-      refs.sharedMemBlock.valueEl,
-      `${formatBytes(sUsed)} / ${formatBytes(sharedTotal)} (${Math.round(pct)}%)`
-    );
-    refs.sharedMemBlock.valueEl.classList.remove("empty-value");
-    refs.sharedMemBlock.section.hidden = false;
-    refs.sharedMemBlock.trackEl.hidden = false;
-    applyUsageTrack(refs.sharedMemBlock.trackEl, refs.sharedMemBlock.fillEl, pct, isOffline);
-  } else {
-    refs.sharedMemBlock.section.hidden = true;
-  }
+  const sUsed = Number.isFinite(sharedUsed) && sharedUsed > 0 ? sharedUsed : 0;
+  const sharedPct = hasSharedTotal ? clamp((sUsed / sharedTotal) * 100) : 0;
+  patchDetailBarBlock(refs.sharedMemBlock, {
+    show: hasSharedTotal,
+    label: t("gpuSharedMem"),
+    value: hasSharedTotal ? `${formatBytes(sUsed)} / ${formatBytes(sharedTotal)} (${Math.round(sharedPct)}%)` : "",
+    pct: sharedPct,
+    showTrack: true,
+    isOffline,
+  });
 
-  // 6) 详情指标网格（温度 / 功耗 / 总 GPU 内存 / 驱动版本 / 驱动日期 / DirectX）
   const tempC = Number(gpu?.temperature_c || 0);
-  const showTemp = !isOffline && Number.isFinite(tempC) && tempC > 0;
-  refs.tempCell.cell.hidden = !showTemp;
-  if (showTemp) {
-    setText(refs.tempCell.labelEl, t("gpuTemperature"));
-    setText(refs.tempCell.valueEl, `${Math.round(tempC)} °C`);
-    refs.tempCell.valueEl.classList.remove("empty-value");
-  }
-
   const powerW = Number(gpu?.power_w || 0);
-  const showPower = !isOffline && Number.isFinite(powerW) && powerW > 0;
-  refs.powerCell.cell.hidden = !showPower;
-  if (showPower) {
-    setText(refs.powerCell.labelEl, t("gpuPower"));
-    setText(refs.powerCell.valueEl, `${Math.round(powerW)} W`);
-    refs.powerCell.valueEl.classList.remove("empty-value");
-  }
-
-  const showTotalMem = hasDedTotal && hasSharedTotal;
-  refs.totalMemCell.cell.hidden = !showTotalMem;
-  if (showTotalMem) {
-    const combinedUsed = (hasDedUsed ? memUsed : 0) + (Number.isFinite(sharedUsed) && sharedUsed > 0 ? sharedUsed : 0);
-    setText(refs.totalMemCell.labelEl, t("gpuTotalMem"));
-    setText(refs.totalMemCell.valueEl, `${formatBytes(combinedUsed)} / ${formatBytes(memTotal + sharedTotal)}`);
-    refs.totalMemCell.valueEl.classList.remove("empty-value");
-  }
-
   const driverVer = String(gpu?.driver_version || "").trim();
-  const showDriverVer = Boolean(driverVer);
-  refs.driverVerCell.cell.hidden = !showDriverVer;
-  if (showDriverVer) {
-    setText(refs.driverVerCell.labelEl, t("gpuDriverVersion"));
-    setText(refs.driverVerCell.valueEl, driverVer);
-    refs.driverVerCell.valueEl.classList.remove("empty-value");
-  }
-
   const driverDate = String(gpu?.driver_date || "").trim();
-  refs.driverDateCell.cell.hidden = !driverDate;
-  if (driverDate) {
-    setText(refs.driverDateCell.labelEl, t("gpuDriverDate"));
-    setText(refs.driverDateCell.valueEl, driverDate);
-    refs.driverDateCell.valueEl.classList.remove("empty-value");
-  }
-
   const directX = String(gpu?.directx_version || "").trim();
-  refs.directXCell.cell.hidden = !directX;
-  if (directX) {
-    setText(refs.directXCell.labelEl, t("gpuDirectX"));
-    setText(refs.directXCell.valueEl, directX);
-    refs.directXCell.valueEl.classList.remove("empty-value");
-  }
-
-  refs.metricsEl.hidden = !(
-    showTemp ||
-    showPower ||
-    showTotalMem ||
-    showDriverVer ||
-    Boolean(driverDate) ||
-    Boolean(directX)
-  );
+  const anyMetric = [
+    patchDetailMetricCell(refs.tempCell, !isOffline && Number.isFinite(tempC) && tempC > 0, t("gpuTemperature"), `${Math.round(tempC)} °C`),
+    patchDetailMetricCell(refs.powerCell, !isOffline && Number.isFinite(powerW) && powerW > 0, t("gpuPower"), `${Math.round(powerW)} W`),
+    patchDetailMetricCell(
+      refs.totalMemCell,
+      hasDedTotal && hasSharedTotal,
+      t("gpuTotalMem"),
+      `${formatBytes((hasDedUsed ? memUsed : 0) + sUsed)} / ${formatBytes(memTotal + sharedTotal)}`
+    ),
+    patchDetailMetricCell(refs.driverVerCell, Boolean(driverVer), t("gpuDriverVersion"), driverVer),
+    patchDetailMetricCell(refs.driverDateCell, Boolean(driverDate), t("gpuDriverDate"), driverDate),
+    patchDetailMetricCell(refs.directXCell, Boolean(directX), t("gpuDirectX"), directX),
+  ].some(Boolean);
+  refs.metricsEl.hidden = !anyMetric;
 }
 
 function buildGPUModalSignature(node) {
-  const stats = node?.stats || {};
-  const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
-  const parts = [
-    publicLocale,
-    node?.region || "",
-    resolveDisplayName(node, stats),
-    resolveNodeStatus(node),
-    gpus.length,
-  ];
-  for (let i = 0; i < gpus.length; i += 1) {
-    const g = gpus[i] || {};
-    parts.push(
+  const gpus = Array.isArray(node?.stats?.gpu) ? node.stats.gpu : [];
+  return buildDetailModalSignature(
+    node,
+    gpus,
+    [],
+    (g, i) =>
       `${g.index ?? i}|${g.name || ""}|${g.vendor || ""}|${g.driver_version || ""}|${g.driver_date || ""}|${g.directx_version || ""}|${g.utilization_percent ?? ""}|${g.engine_3d_percent ?? ""}|${g.engine_copy_percent ?? ""}|${g.engine_video_encode_percent ?? ""}|${g.engine_video_decode_percent ?? ""}|${g.memory_used ?? ""}|${g.memory_total ?? ""}|${g.shared_memory_used ?? ""}|${g.shared_memory_total ?? ""}|${g.temperature_c ?? ""}|${g.power_w ?? ""}`
-    );
-  }
-  return parts.join("||");
+  );
 }
 
-function renderGPUDetailsModal(node) {
-  const refs = ensureGPUModalElements();
-  const stats = node?.stats || {};
-  const gpus = Array.isArray(stats.gpu) ? stats.gpu : [];
+function renderGPUDetailsModal(node, refs) {
+  const gpus = Array.isArray(node?.stats?.gpu) ? node.stats.gpu : [];
   const isOffline = resolveNodeStatus(node) === "offline";
-  const displayName = resolveDisplayName(node, stats);
-  const nameText = `${flagEmoji(node?.region)}${displayName}`.trim();
+  renderDetailModalHeader(refs, node, "gpuDetailsTitle", t("gpuCount", gpus.length));
 
-  setText(refs.nodeEl, nameText);
-  setText(refs.titleEl, t("gpuDetailsTitle"));
-  setText(refs.countEl, t("gpuCount", gpus.length));
-  refs.closeBtn.setAttribute("aria-label", t("closeDialog"));
-
-  while (refs.bodyEl.children.length > gpus.length) {
-    refs.bodyEl.lastElementChild.remove();
-  }
-  while (refs.bodyEl.children.length < gpus.length) {
-    refs.bodyEl.appendChild(createGPUItemElement());
-  }
+  reconcileChildPool(refs.bodyEl, gpus.length, createGPUItemElement);
   for (let i = 0; i < gpus.length; i += 1) {
     patchGPUItemElement(refs.bodyEl.children[i], gpus[i], i, gpus.length, isOffline);
   }
 }
 
 const diskModalController = createDetailModalController({
+  prefix: "disk",
+  titleKey: "diskDetailsTitle",
+  hasMeta: true,
   hasData: hasDiskDetails,
-  getElements: () => diskModalElements,
-  ensureElements: ensureDiskModalElements,
   buildSignature: buildDiskModalSignature,
   render: renderDiskDetailsModal,
   fallbackRowField: "detailDiskRow",
@@ -6500,9 +6230,10 @@ const diskModalController = createDetailModalController({
 });
 
 const gpuModalController = createDetailModalController({
+  prefix: "gpu",
+  titleKey: "gpuDetailsTitle",
+  hasMeta: false,
   hasData: hasGPUDetails,
-  getElements: () => gpuModalElements,
-  ensureElements: ensureGPUModalElements,
   buildSignature: buildGPUModalSignature,
   render: renderGPUDetailsModal,
   fallbackRowField: "detailGPURow",

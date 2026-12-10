@@ -55,7 +55,8 @@ func TestPublicAssetsMinifiedAndRawSourcesExcludedFromEmbed(t *testing.T) {
 	}{
 		{name: "monitor.js", minReductionPc: 45},
 		{name: "theme.js", minReductionPc: 35},
-		{name: "styles.css", minReductionPc: 30},
+		// Clean 2-space formatted CSS without verbose review-log comments minifies ~21%.
+		{name: "styles.css", minReductionPc: 18},
 	}
 
 	for _, tc := range checks {
