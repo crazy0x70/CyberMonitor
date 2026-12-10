@@ -17,13 +17,54 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-func TestParseNetworkSeriesKeyAllowsPipeInName(t *testing.T) {
-	parsed, err := ParseNetworkSeriesKey("tcp|1.1.1.1|443|us | cloudflare | edge")
+func TestNetworkStoreAvailabilityAndPipeSeriesKeyBehavioral(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenNetworkStore(dir)
 	if err != nil {
-		t.Fatalf("expected key with '|' in name to parse, got %v", err)
+		t.Fatalf("OpenNetworkStore failed: %v", err)
 	}
-	if parsed.Type != "tcp" || parsed.Host != "1.1.1.1" || parsed.Port != 443 || parsed.Name != "us | cloudflare | edge" {
-		t.Fatalf("unexpected parsed identity: %+v", parsed)
+	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	lat := 2045.0
+	cases := []struct {
+		name    string
+		test    metrics.NetworkTestResult
+		wantOK  int
+		wantKey string
+	}{
+		{"timeout", metrics.NetworkTestResult{Name: "c1", Type: "icmp", Host: "1.1.1.1", Status: "timeout", PacketLoss: 100, LatencyMs: &lat, CheckedAt: base.Unix()}, 0, "icmp|1.1.1.1|0|c1"},
+		{"error", metrics.NetworkTestResult{Name: "c2", Type: "icmp", Host: "1.1.1.2", Status: "error", PacketLoss: 100, LatencyMs: &lat, CheckedAt: base.Unix()}, 0, "icmp|1.1.1.2|0|c2"},
+		{"loss100", metrics.NetworkTestResult{Name: "c3", Type: "icmp", Host: "1.1.1.3", Status: "ok", PacketLoss: 100, LatencyMs: &lat, CheckedAt: base.Unix()}, 0, "icmp|1.1.1.3|0|c3"},
+		{"ok-nolat", metrics.NetworkTestResult{Name: "c4", Type: "icmp", Host: "1.1.1.4", Status: "ok", CheckedAt: base.Unix()}, 1, "icmp|1.1.1.4|0|c4"},
+		{"online", metrics.NetworkTestResult{Name: "c5", Type: "icmp", Host: "1.1.1.5", Status: "online", CheckedAt: base.Unix()}, 1, "icmp|1.1.1.5|0|c5"},
+		{"empty-lat", metrics.NetworkTestResult{Name: "c6", Type: "icmp", Host: "1.1.1.6", LatencyMs: &lat, CheckedAt: base.Unix()}, 1, "icmp|1.1.1.6|0|c6"},
+		{"empty-nolat", metrics.NetworkTestResult{Name: "c7", Type: "icmp", Host: "1.1.1.7", CheckedAt: base.Unix()}, 0, "icmp|1.1.1.7|0|c7"},
+		{"pipe-name", metrics.NetworkTestResult{Name: "us | cloudflare | edge", Type: "tcp", Host: "1.1.1.1", Port: 443, Status: "ok", LatencyMs: &lat, CheckedAt: base.Unix()}, 1, "tcp|1.1.1.1|443|us | cloudflare | edge"},
+	}
+	tests := make([]metrics.NetworkTestResult, len(cases))
+	for i, tc := range cases {
+		tests[i] = tc.test
+	}
+	if err := store.AppendBatch("node-avail", tests, base); err != nil || store.Close() != nil {
+		t.Fatalf("AppendBatch/Close failed: %v", err)
+	}
+	reopened, err := OpenNetworkStore(dir)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	overview, err := reopened.QueryOverviewStats(context.Background(), "node-avail", base.Add(-time.Minute), base.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("QueryOverviewStats failed: %v", err)
+	}
+	for _, tc := range cases {
+		parsed, err := ParseNetworkSeriesKey(tc.wantKey)
+		if err != nil || parsed.Name != tc.test.Name || parsed.Type != tc.test.Type || parsed.Host != tc.test.Host || parsed.Port != tc.test.Port {
+			t.Fatalf("%s: ParseNetworkSeriesKey(%q) = (%+v, %v)", tc.name, tc.wantKey, parsed, err)
+		}
+		if got := overview[tc.wantKey]; got == nil || got.AvailSamples != 1 || got.AvailOK != tc.wantOK {
+			t.Fatalf("%s: want AvailSamples=1 AvailOK=%d, got %+v", tc.name, tc.wantOK, got)
+		}
 	}
 }
 
@@ -52,28 +93,6 @@ func TestResourceStoreDeleteAndClearConcurrency(t *testing.T) {
 		_ = store.Clear()
 	}()
 	wg.Wait()
-}
-
-func TestAvailabilityForTestStatusAndLoss(t *testing.T) {
-	lat := 2045.0
-	cases := []struct {
-		name string
-		test metrics.NetworkTestResult
-		want float64
-	}{
-		{name: "timeout with bogus latency", test: metrics.NetworkTestResult{Status: "timeout", PacketLoss: 100, LatencyMs: &lat}, want: 0},
-		{name: "error with bogus latency", test: metrics.NetworkTestResult{Status: "error", PacketLoss: 100, LatencyMs: &lat}, want: 0},
-		{name: "100% loss even if status ok", test: metrics.NetworkTestResult{Status: "ok", PacketLoss: 100, LatencyMs: &lat}, want: 0},
-		{name: "ok without latency", test: metrics.NetworkTestResult{Status: "ok", PacketLoss: 0}, want: 1},
-		{name: "online status", test: metrics.NetworkTestResult{Status: "online", PacketLoss: 0}, want: 1},
-		{name: "empty status with latency", test: metrics.NetworkTestResult{Status: "", PacketLoss: 0, LatencyMs: &lat}, want: 1},
-		{name: "empty status without latency", test: metrics.NetworkTestResult{Status: "", PacketLoss: 0}, want: 0},
-	}
-	for _, tc := range cases {
-		if got := availabilityForTest(tc.test); got != tc.want {
-			t.Fatalf("%s: expected availability=%.0f, got %.0f", tc.name, tc.want, got)
-		}
-	}
 }
 
 func TestNetworkStoreOverviewLatencyReservoirCap(t *testing.T) {
@@ -126,41 +145,102 @@ func TestNetworkStoreOverviewLatencyReservoirCap(t *testing.T) {
 	}
 }
 
-func TestResourceStoreClockSkewResyncAndCommittedCap(t *testing.T) {
-	store, err := OpenResourceStore(t.TempDir(), 7)
+func TestResourceStoreSamplesClockSkewAndDownsampleBehavioral(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenResourceStore(dir, 30)
 	if err != nil {
 		t.Fatalf("OpenResourceStore failed: %v", err)
 	}
-	defer store.Close()
-
-	base := time.Now().UTC().Truncate(time.Minute)
-	// Skew clock far into the future, then step back > 2*resourceBucketInterval.
-	store.mu.Lock()
-	store.advanceClockLocked(base.Add(10 * time.Minute))
-	got := store.advanceClockLocked(base)
-	store.mu.Unlock()
-	if !got.Equal(base) {
-		t.Fatalf("expected clock to resync to %v after >2*interval backward step, got %v", base, got)
+	mustObserve := func(id string, stats metrics.NodeStats, at time.Time) {
+		t.Helper()
+		if err := store.Observe(id, stats, at); err != nil {
+			t.Fatalf("Observe(%s) failed: %v", id, err)
+		}
+	}
+	mustFlush := func(at time.Time) {
+		t.Helper()
+		if err := store.FlushExpired(at); err != nil {
+			t.Fatalf("FlushExpired failed: %v", err)
+		}
 	}
 
-	// Minor jitter (<= 2*resourceBucketInterval) stays monotonic.
-	store.mu.Lock()
-	store.advanceClockLocked(base.Add(10 * time.Second))
-	gotMonotonic := store.advanceClockLocked(base)
-	store.mu.Unlock()
-	if !gotMonotonic.Equal(base.Add(10 * time.Second)) {
-		t.Fatalf("expected minor jitter to keep monotonic clock %v, got %v", base.Add(10*time.Second), gotMonotonic)
+	// 1. Backward jump > 2*resourceBucketInterval resyncs clock; minor backward jitter stays monotonic.
+	base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Hour)
+	mustObserve("n-skew-future", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 10}}, base.Add(10*time.Minute))
+	mustObserve("n-resync", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 25}}, base)
+	mustFlush(base.Add(resourceBucketInterval))
+	if h, err := store.QueryPublicRange(context.Background(), "n-resync", base.Add(-time.Minute), base.Add(15*time.Minute)); err != nil || len(h.Times) != 1 || h.Times[0] != base.Unix() {
+		t.Fatalf("expected resync sample at %d, got err=%v hist=%+v", base.Unix(), err, h)
 	}
 
-	// Verify committed map stays capped at resourceAccumulatorLimit.
-	store.mu.Lock()
-	for i := 0; i < resourceAccumulatorLimit+200; i++ {
-		store.markCommittedLocked("ephemeral-"+time.Duration(i).String(), &resourceBucket{start: base.Add(time.Duration(i) * time.Second)})
+	mustObserve("n-jitter-lead", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 11}}, base.Add(70*time.Second))
+	mustObserve("n-jitter", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 33}}, base.Add(50*time.Second))
+	mustFlush(base.Add(2 * time.Minute))
+	if h, err := store.QueryPublicRange(context.Background(), "n-jitter", base, base.Add(5*time.Minute)); err != nil || len(h.Times) != 1 || h.Times[0] != base.Add(60*time.Second).Unix() {
+		t.Fatalf("expected minor jitter monotonic at %d, got err=%v hist=%+v", base.Add(60*time.Second).Unix(), err, h)
 	}
-	committedLen := len(store.committed)
-	store.mu.Unlock()
-	if committedLen > resourceAccumulatorLimit {
-		t.Fatalf("expected committed map capped at <= %d, got %d", resourceAccumulatorLimit, committedLen)
+
+	// 2. Zero-total memory error skips memory while keeping CPU; valid Total>0 with 0% usage persists.
+	tMem0, tMem1 := base.Add(3*time.Minute), base.Add(3*time.Minute+resourceBucketInterval)
+	mustObserve("n-mem", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 25}}, tMem0)
+	mustObserve("n-mem", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 30}, Memory: metrics.MemInfo{Total: 16 << 30}}, tMem1)
+	mustFlush(tMem1.Add(resourceBucketInterval))
+
+	// 3. Downsampling contract: <=8h raw; >=24h floor-aligned averaged buckets capped at maxPointsPerSeries.
+	dsBase := base.Add(10 * time.Minute).Truncate(90 * time.Second)
+	for _, pt := range []struct {
+		off time.Duration
+		cpu float64
+	}{{0, 10}, {30 * time.Second, 30}, {90 * time.Second, 50}} {
+		mustObserve("n-ds", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: pt.cpu}}, dsBase.Add(pt.off))
+	}
+	mustFlush(dsBase.Add(2 * time.Minute))
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	reopened, err := OpenResourceStore(dir, 30)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	memHist, err := reopened.QueryPublicRange(context.Background(), "n-mem", tMem0.Add(-time.Minute), tMem1.Add(time.Minute))
+	if err != nil || len(memHist.Times) != 2 || memHist.CPU[0] == nil || math.Abs(*memHist.CPU[0]-25) > 1e-6 || memHist.Memory[0] != nil || memHist.Memory[1] == nil || math.Abs(*memHist.Memory[1]) > 1e-6 {
+		t.Fatalf("unexpected memory filter history after restart: err=%v hist=%+v", err, memHist)
+	}
+	for _, rawSpan := range []time.Duration{time.Hour, 8 * time.Hour} {
+		if h, err := reopened.QueryPublicRange(context.Background(), "n-ds", dsBase.Add(-rawSpan+5*time.Minute), dsBase.Add(5*time.Minute)); err != nil || len(h.Times) != 3 {
+			t.Fatalf("span=%v: expected 3 raw points, got err=%v len=%d", rawSpan, err, len(h.Times))
+		}
+	}
+	ds24, err := reopened.QueryPublicRange(context.Background(), "n-ds", dsBase.Add(-24*time.Hour+5*time.Minute), dsBase.Add(5*time.Minute))
+	if err != nil || len(ds24.Times) != 2 || ds24.Times[0]%90 != 0 || ds24.Times[1]%90 != 0 || math.Abs(*ds24.CPU[0]-20) > 1e-6 || math.Abs(*ds24.CPU[1]-50) > 1e-6 {
+		t.Fatalf("24h downsample mismatch: err=%v hist=%+v", err, ds24)
+	}
+	for _, span := range []time.Duration{7 * 24 * time.Hour, 30 * 24 * time.Hour} {
+		h, err := reopened.QueryPublicRange(context.Background(), "n-ds", dsBase.Add(-span+5*time.Minute), dsBase.Add(5*time.Minute))
+		if err != nil || len(h.Times) == 0 || len(h.Times) > maxPointsPerSeries {
+			t.Fatalf("span=%v: unexpected downsampled count len=%d err=%v", span, len(h.Times), err)
+		}
+		for _, ts := range h.Times {
+			if ts%int64(resourceBucketInterval/time.Second) != 0 {
+				t.Fatalf("span=%v: timestamp %d not aligned to %v", span, ts, resourceBucketInterval)
+			}
+		}
+	}
+
+	// 4. Unflushed accumulator cardinality cap prevents unbounded memory growth.
+	for i := 0; i < resourceAccumulatorLimit; i++ {
+		if err := reopened.Observe(fmt.Sprintf("cap-%d", i), metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 1}}, dsBase.Add(5*time.Minute)); err != nil {
+			t.Fatalf("Observe cap-%d failed: %v", i, err)
+		}
+	}
+	if err := reopened.Observe("cap-overflow", metrics.NodeStats{CPU: metrics.CPUInfo{UsagePercent: 1}}, dsBase.Add(5*time.Minute)); err != nil {
+		t.Fatalf("Observe overflow failed: %v", err)
+	}
+	if has, err := reopened.HasNodeHistory("cap-overflow"); err != nil || has {
+		t.Fatalf("expected overflow node ignored once accumulator cap reached, got has=%v err=%v", has, err)
 	}
 }
 
@@ -349,68 +429,6 @@ func TestResourceStoreDeleteAndClearAfterClose(t *testing.T) {
 	}
 	if err := store.Clear(); err != errNilResourceStore {
 		t.Fatalf("expected errNilResourceStore from Clear after Close, got %v", err)
-	}
-}
-
-func TestResourceSampleFromStatsSkipsZeroTotalMemoryError(t *testing.T) {
-	// Transient mem.VirtualMemory() failure emits Total=0, UsedPercent=0 -> memory sample must be skipped.
-	failedMem := resourceSampleFromStats(metrics.NodeStats{
-		CPU:    metrics.CPUInfo{UsagePercent: 25},
-		Memory: metrics.MemInfo{Total: 0, Used: 0, UsedPercent: 0},
-	})
-	if !failedMem.valid[0] || failedMem.valid[1] {
-		t.Fatalf("expected failed memory sample skipped while CPU stays valid, got valid=%v", failedMem.valid)
-	}
-
-	// Valid memory with 0% usage (Total > 0) or legacy fixture with UsedPercent > 0 remains valid.
-	validMem := resourceSampleFromStats(metrics.NodeStats{
-		Memory: metrics.MemInfo{Total: 16 * 1024 * 1024 * 1024, UsedPercent: 0},
-	})
-	if !validMem.valid[1] {
-		t.Fatalf("expected memory sample with Total>0 to remain valid")
-	}
-}
-
-func TestResourceDownsampleBucketAlignment(t *testing.T) {
-	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	stepMs := resourceBucketInterval.Milliseconds()
-
-	if got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(time.Hour).UnixMilli()); got != 0 {
-		t.Fatalf("expected 1h resource range to stay raw (0), got %dms", got)
-	}
-	if got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(8*time.Hour).UnixMilli()); got != 0 {
-		t.Fatalf("expected 8h resource range to stay raw (0), got %dms", got)
-	}
-	for _, tc := range []struct {
-		name string
-		span time.Duration
-	}{
-		{"24h", 24 * time.Hour},
-		{"7d", 7 * 24 * time.Hour},
-		{"30d", 30 * 24 * time.Hour},
-	} {
-		got := resourceDownsampleBucketMillis(base.UnixMilli(), base.Add(tc.span).UnixMilli())
-		if got <= 0 || got%stepMs != 0 {
-			t.Fatalf("%s: expected positive multiple of %dms, got %dms", tc.name, stepMs, got)
-		}
-		if buckets := tc.span.Milliseconds() / got; buckets > maxPointsPerSeries {
-			t.Fatalf("%s: bucket count %d exceeds cap %d", tc.name, buckets, maxPointsPerSeries)
-		}
-	}
-
-	// Verify metricSeries.observe aligns samples by floor(tsSeconds / bucketSeconds) * bucketSeconds.
-	series := newMetricSeries(60_000)
-	series.observe(121, 10)
-	series.observe(179, 30)
-	series.observe(180, 50)
-	if len(series.buckets) != 2 {
-		t.Fatalf("expected 2 floor-aligned buckets, got %d", len(series.buckets))
-	}
-	if got := series.valueAt(120); got == nil || math.Abs(*got-20) > 1e-6 {
-		t.Fatalf("expected bucket 120 avg=20, got %v", got)
-	}
-	if got := series.valueAt(180); got == nil || math.Abs(*got-50) > 1e-6 {
-		t.Fatalf("expected bucket 180 avg=50, got %v", got)
 	}
 }
 

@@ -1223,10 +1223,6 @@ func parseWindowsDiskQueryJSON(raw []byte) (windowsDiskQueryPayload, error) {
 	phys, err := unmarshalWindowsPayloadSlice[windowsPhysicalDiskPayload](trimmed)
 	return windowsDiskQueryPayload{PhysicalDisks: phys}, err
 }
-func parseWindowsPhysicalDisksJSON(raw []byte) ([]windowsPhysicalDiskPayload, error) {
-	parsed, err := parseWindowsDiskQueryJSON(raw)
-	return parsed.PhysicalDisks, err
-}
 func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
@@ -1264,10 +1260,6 @@ func parseWindowsLogonLUID(name string) (uint32, uint32, bool) {
 	hi, e1 := strconv.ParseUint(hiStr, 16, 32)
 	lo, e2 := strconv.ParseUint(loStr, 16, 32)
 	return uint32(hi), uint32(lo), e1 == nil && e2 == nil
-}
-func isWindowsLogonLUIDName(name string) bool {
-	_, _, ok := parseWindowsLogonLUID(name)
-	return ok
 }
 func isWindowsDynamicOrShadowDosDevice(dosDevice string) bool {
 	return anyPrefix(trimLower(dosDevice), `\device\harddiskdmvolumes`, winShadowDosPrefix)
@@ -1401,12 +1393,6 @@ func windowsMountedDriveToDevice(m windowsMountedDrivePayload) (DiskDevice, stri
 	}
 	dt, model := classifyWindowsMountedDrive(m)
 	return DiskDevice{Name: name, Model: model, Type: dt, Total: m.Total, Used: m.Total - free, Free: free, UsedPercent: clampPercent(percentOf(m.Total-free, m.Total))}, key, true
-}
-func collectWindowsMountedRemotePartitionsFromDrives(scanned []windowsLogicalDriveInfo) ([]DiskPartition, []DiskDevice) {
-	return collectWindowsMountedRemotePartitionsWithInventory(scanned, nil, false)
-}
-func collectWindowsMountedRemotePartitionsExcluding(scanned []windowsLogicalDriveInfo, excludedKeys map[string]struct{}) ([]DiskPartition, []DiskDevice) {
-	return collectWindowsMountedRemotePartitionsWithInventory(scanned, excludedKeys, len(excludedKeys) > 0)
 }
 func collectWindowsMountedRemotePartitionsWithInventory(scanned []windowsLogicalDriveInfo, excludedKeys map[string]struct{}, _ bool) ([]DiskPartition, []DiskDevice) {
 	if len(scanned) == 0 {

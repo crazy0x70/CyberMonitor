@@ -549,10 +549,6 @@ func syncDirForUpdate(dir string) {
 		}
 	}
 }
-func replaceExecutable(targetPath, nextPath string) error {
-	_, err := replaceExecutableForOS(runtime.GOOS, targetPath, nextPath)
-	return err
-}
 func replaceExecutableForOS(goos, targetPath, nextPath string) (string, error) {
 	dir, backupPath := filepath.Dir(targetPath), targetPath+".backup"
 	if goos == "windows" {
@@ -601,7 +597,6 @@ func replaceExecutableForOS(goos, targetPath, nextPath string) (string, error) {
 	syncDirForUpdate(dir)
 	return backupPath, nil
 }
-func rememberReplacedExecutablePath(p string) { rememberReplacedExecutable(p, "") }
 func rememberReplacedExecutable(p, backup string) {
 	replacedExeMu.Lock()
 	lastReplacedExecutablePath, lastBackupExecutablePath = strings.TrimSpace(p), strings.TrimSpace(backup)

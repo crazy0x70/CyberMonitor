@@ -562,9 +562,6 @@ func callOpenAICompatible(ctx context.Context, config AIProviderConfig, systemPr
 	}
 	return "", errors.New("AI 未返回有效内容")
 }
-func buildAISnapshot(ctx context.Context, store *Store) sfAISnapshot {
-	return buildAISnapshotForQuestion(ctx, store, "")
-}
 func sfSortByPriority[T any](items []T, score func(T) int, id func(T) string) {
 	sort.SliceStable(items, func(i, j int) bool {
 		si, sj := score(items[i]), score(items[j])
@@ -686,9 +683,6 @@ func sfBoundAISnapshot(snap sfAISnapshot, overview sfAIFleetOverview, qLower str
 	})-1)
 	ov.IncludedNodes, ov.OmittedNodes, snap.FleetOverview, snap.Servers = best, max(0, ov.TotalNodes-best), &ov, ranked[:best]
 	return snap
-}
-func buildAIServerSummary(ctx context.Context, node NodeView, offlineStore *history.OfflineStore, store *Store, snapshotTime time.Time) sfAIServerSummary {
-	return sfBuildAIServerSummary(ctx, node, offlineStore, store, snapshotTime, false)
 }
 func sfBuildAIServerSummary(ctx context.Context, node NodeView, offlineStore *history.OfflineStore, store *Store, now time.Time, compact bool) sfAIServerSummary {
 	st := node.Stats

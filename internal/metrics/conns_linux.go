@@ -14,10 +14,6 @@ func readConnectionCounts(hostRoot string) (int, int, bool) {
 	}
 	return readProcNetConnectionCountsWithOK(cmp.Or(root, strings.TrimSpace(os.Getenv("HOST_PROC")), "/proc"))
 }
-func readProcNetConnectionCounts(root string) (int, int) {
-	tcp, udp, _ := readProcNetConnectionCountsWithOK(root)
-	return tcp, udp
-}
 func readProcNetConnectionCountsWithOK(root string) (tcp, udp int, ok bool) {
 	var counts [2]int
 	for i, names := range [2][2]string{{"tcp", "tcp6"}, {"udp", "udp6"}} {

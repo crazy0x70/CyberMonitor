@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,68 +27,99 @@ import (
 	"github.com/docker/docker/errdefs"
 )
 
-func TestLookupChecksumPlainAndBinaryStarPrefix(t *testing.T) {
-	sums := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  cyber-monitor-agent-linux-amd64\n" +
-		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *cyber-monitor-agent-freebsd-amd64\n"
+func TestApplyReleaseAssetChecksumsAndRollbackBehavioral(t *testing.T) {
+	origResolve := resolveExecutablePathFn
+	origTarget, origBackup := rememberedReplacedExecutablePath(), rememberedBackupExecutablePath()
+	defer func() {
+		resolveExecutablePathFn = origResolve
+		rememberReplacedExecutable(origTarget, origBackup)
+	}()
 
-	got, err := lookupChecksum(sums, "cyber-monitor-agent-linux-amd64")
-	if err != nil || got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-		t.Fatalf("plain checksum lookup failed: got=%q err=%v", got, err)
+	const (
+		dlURL = "https://github.com/crazy0x70/CyberMonitor/releases/download/v0.9.8/cyber-monitor-agent-linux-amd64"
+		csURL = "https://github.com/crazy0x70/CyberMonitor/releases/download/v0.9.8/SHA256SUMS"
+	)
+	t.Setenv("CM_DEPLOY_MODE", string(DeployModeBinary))
+
+	payload := []byte("new-agent-binary-v0.9.8")
+	sumBytes := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sumBytes[:])
+
+	newClient := func(sumsBody string) *Client {
+		c := NewClient(DefaultRepo, KindAgent, "0.9.7")
+		c.GOOS, c.GOARCH, c.Mirror = "linux", "amd64", "github"
+		c.HTTPClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body := string(payload)
+				if strings.HasSuffix(req.URL.Path, "/SHA256SUMS") {
+					body = sumsBody
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			}),
+		}
+		return c
 	}
 
-	gotStar, err := lookupChecksum(sums, "cyber-monitor-agent-freebsd-amd64")
-	if err != nil || gotStar != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
-		t.Fatalf("star-prefixed checksum lookup failed: got=%q err=%v", gotStar, err)
+	// Valid checksum line formats (plain, GNU binary '*' prefix, uppercase './' prefix) apply cleanly and support one-shot rollback.
+	for _, tc := range []struct {
+		name string
+		sums string
+	}{
+		{"plain", hexSum + "  cyber-monitor-agent-linux-amd64\n"},
+		{"binary-star", hexSum + " *cyber-monitor-agent-linux-amd64\n"},
+		{"upper-dot-slash", strings.ToUpper(hexSum) + "  ./cyber-monitor-agent-linux-amd64\n"},
+	} {
+		t.Run("apply-and-rollback/"+tc.name, func(t *testing.T) {
+			exe := filepath.Join(t.TempDir(), "cyber-monitor-agent")
+			if err := os.WriteFile(exe, []byte("old-binary"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			resolveExecutablePathFn = func() (string, error) { return exe, nil }
+			if err := newClient(tc.sums).ApplyReleaseAsset(context.Background(), "0.9.8", dlURL, csURL); err != nil {
+				t.Fatalf("ApplyReleaseAsset failed: %v", err)
+			}
+			if got, err := os.ReadFile(exe); err != nil || string(got) != string(payload) {
+				t.Fatalf("expected replaced binary, got %q err=%v", got, err)
+			}
+			if err := RestoreExecutableBackup(); err != nil {
+				t.Fatalf("RestoreExecutableBackup failed: %v", err)
+			}
+			if got, err := os.ReadFile(exe); err != nil || string(got) != "old-binary" {
+				t.Fatalf("expected restored old-binary, got %q err=%v", got, err)
+			}
+			if _, err := os.Stat(exe + ".backup"); !os.IsNotExist(err) {
+				t.Fatalf("expected backup removed after restore, stat err=%v", err)
+			}
+			if err := RestoreExecutableBackup(); err == nil {
+				t.Fatalf("expected second RestoreExecutableBackup to fail once state cleared")
+			}
+		})
 	}
 
-	if _, err := lookupChecksum(sums, "missing-asset"); err == nil {
-		t.Fatalf("expected error for missing asset")
+	// Malformed, missing, conflicting, or mismatched checksums must fail without mutating the running executable.
+	badCases := []struct {
+		name string
+		sums string
+	}{
+		{"missing-asset", hexSum + "  other-asset\n"},
+		{"invalid-hex", "not-a-valid-sha256  cyber-monitor-agent-linux-amd64\n"},
+		{"conflicting-duplicate", hexSum + "  cyber-monitor-agent-linux-amd64\n" + strings.Repeat("b", 64) + "  cyber-monitor-agent-linux-amd64\n"},
+		{"digest-mismatch", strings.Repeat("a", 64) + "  cyber-monitor-agent-linux-amd64\n"},
 	}
-}
-
-func TestRememberReplacedExecutablePath(t *testing.T) {
-	orig := rememberedReplacedExecutablePath()
-	defer rememberReplacedExecutablePath(orig)
-
-	rememberReplacedExecutablePath("  /usr/local/bin/cyber-monitor-agent  ")
-	if got := rememberedReplacedExecutablePath(); got != "/usr/local/bin/cyber-monitor-agent" {
-		t.Fatalf("expected trimmed path, got %q", got)
-	}
-}
-
-func TestRestoreExecutableBackup(t *testing.T) {
-	orig := rememberedReplacedExecutablePath()
-	defer rememberReplacedExecutablePath(orig)
-
-	dir := t.TempDir()
-	target := filepath.Join(dir, "cyber-monitor-agent")
-	next := filepath.Join(dir, "cyber-monitor-agent.next")
-	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
-		t.Fatalf("write target: %v", err)
-	}
-	if err := os.WriteFile(next, []byte("new-binary"), 0o755); err != nil {
-		t.Fatalf("write next: %v", err)
-	}
-	if err := replaceExecutable(target, next); err != nil {
-		t.Fatalf("replaceExecutable: %v", err)
-	}
-	rememberReplacedExecutablePath(target)
-
-	if err := RestoreExecutableBackup(); err != nil {
-		t.Fatalf("RestoreExecutableBackup: %v", err)
-	}
-	data, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("read restored target: %v", err)
-	}
-	if string(data) != "old-binary" {
-		t.Fatalf("expected restored content %q, got %q", "old-binary", string(data))
-	}
-	if _, err := os.Stat(target + ".backup"); !os.IsNotExist(err) {
-		t.Fatalf("expected backup file moved back to target, stat err=%v", err)
-	}
-	if err := RestoreExecutableBackup(); err == nil {
-		t.Fatalf("expected error on second RestoreExecutableBackup after path cleared")
+	for _, tc := range badCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			exe := filepath.Join(t.TempDir(), "cyber-monitor-agent")
+			if err := os.WriteFile(exe, []byte("untouched-binary"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			resolveExecutablePathFn = func() (string, error) { return exe, nil }
+			if err := newClient(tc.sums).ApplyReleaseAsset(context.Background(), "0.9.8", dlURL, csURL); err == nil {
+				t.Fatalf("expected ApplyReleaseAsset to reject %s", tc.name)
+			}
+			if got, err := os.ReadFile(exe); err != nil || string(got) != "untouched-binary" {
+				t.Fatalf("executable mutated on rejected checksum %s: got %q err=%v", tc.name, got, err)
+			}
+		})
 	}
 }
 
@@ -147,41 +180,228 @@ func TestWindowsExecutableRenameAsideRollbackAndStopHook(t *testing.T) {
 	}
 }
 
-func TestBuildDockerUpdateHelperSpecSetsRootRuntimeUser(t *testing.T) {
-	u := &DockerManagedUpdater{
-		containerID:      "abcdef123456",
-		containerName:    "cm-agent",
-		helperImage:      "ghcr.io/crazy0x70/cyber-monitor-agent:v1.0.0",
-		helperEntrypoint: []string{"/app/docker-entrypoint.sh"},
-		socketSource:     "/var/run/docker.sock",
+func TestDockerManagedLaunchAndRecreateHelperBehavioral(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket docker daemon behavioral test")
 	}
-	_, cfg, _ := u.buildDockerUpdateHelperSpec("ghcr.io/crazy0x70/cyber-monitor-agent:v1.0.1", "node-1", time.Unix(1700000000, 0))
-	if cfg.User != "0" {
-		t.Fatalf("expected helper User=0, got %q", cfg.User)
-	}
-	if cfg.Image != "ghcr.io/crazy0x70/cyber-monitor-agent:v1.0.1" {
-		t.Fatalf("expected helper Image to use targetImage so old image is unlocked, got %q", cfg.Image)
-	}
-	if !slices.Contains(cfg.Env, "CM_RUNTIME_USER=root") {
-		t.Fatalf("expected helper Env to contain CM_RUNTIME_USER=root, got %v", cfg.Env)
-	}
-}
+	const (
+		oldID     = "abcdef1234567890abcdef1234567890"
+		newID     = "fedcba0987654321fedcba0987654321"
+		oldImgID  = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		newImgID  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		oldImgRef = "ghcr.io/crazy0x70/cyber-monitor-server:v1.0.0"
+		newImgRef = "ghcr.io/crazy0x70/cyber-monitor-server:v1.1.0"
+		latestRef = "ghcr.io/crazy0x70/cyber-monitor-server:latest"
+	)
 
-func TestLookupChecksumValidationAndPrefixHandling(t *testing.T) {
-	sums := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  ./cyber-monitor-agent-linux-amd64\n" +
-		"not-a-valid-sha256  cyber-monitor-agent-bad\n"
-	got, err := lookupChecksum(sums, "cyber-monitor-agent-linux-amd64")
-	if err != nil || got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-		t.Fatalf("expected normalized lowercase sha256 for ./ prefixed asset, got=%q err=%v", got, err)
+	startFakeDocker := func(t *testing.T, handler http.HandlerFunc) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("/tmp", "cmu-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		sock := filepath.Join(dir, "d.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			t.Fatalf("listen unix: %v", err)
+		}
+		srv := &http.Server{Handler: handler}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close(); _ = ln.Close(); _ = os.RemoveAll(dir) })
+		return sock
 	}
-	if _, err := lookupChecksum(sums, "cyber-monitor-agent-bad"); err == nil {
-		t.Fatalf("expected invalid non-hex checksum rejected")
+
+	writeJSON := func(w http.ResponseWriter, code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
 	}
-	conflict := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  asset-a\n" +
-		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  asset-a\n"
-	if _, err := lookupChecksum(conflict, "asset-a"); err == nil {
-		t.Fatalf("expected conflicting duplicate checksum entries rejected")
+
+	t.Run("LaunchSelfContainerUpdate runs helper as root on target image", func(t *testing.T) {
+		var createdCfg struct {
+			Image string
+			User  string
+			Env   []string
+		}
+		var startedID string
+		var pulled []string
+		sock := startFakeDocker(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.45")
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/images/create"):
+				pulled = append(pulled, r.URL.Query().Get("fromImage"))
+				_, _ = io.WriteString(w, "{\"status\":\"Pull complete\"}\n")
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+				_ = json.NewDecoder(r.Body).Decode(&createdCfg)
+				writeJSON(w, http.StatusCreated, map[string]any{"Id": "helper-id"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/helper-id/start"):
+				startedID = "helper-id"
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		cli, err := newDockerClient(sock)
+		if err != nil {
+			t.Fatalf("newDockerClient: %v", err)
+		}
+		defer cli.Close()
+		u := &DockerManagedUpdater{
+			containerID:      oldID[:12],
+			containerName:    "cm-agent",
+			helperImage:      oldImgRef,
+			helperEntrypoint: []string{"/app/docker-entrypoint.sh"},
+			socketSource:     "/var/run/docker.sock",
+			cli:              cli,
+		}
+		if err := u.LaunchSelfContainerUpdate(context.Background(), newImgRef, "node-1"); err != nil {
+			t.Fatalf("LaunchSelfContainerUpdate failed: %v", err)
+		}
+		if len(pulled) != 1 || createdCfg.User != "0" || createdCfg.Image != newImgRef || !slices.Contains(createdCfg.Env, "CM_RUNTIME_USER=root") || startedID != "helper-id" {
+			t.Fatalf("unexpected helper launch contract: pulled=%v cfg=%+v started=%q", pulled, createdCfg, startedID)
+		}
+	})
+
+	runRecreate := func(t *testing.T, targetRef string, preCached, failStart bool) (ops []string, pulled []string, createdAliases []string, err error) {
+		t.Helper()
+		images := map[string]image.InspectResponse{}
+		if preCached {
+			images[targetRef] = image.InspectResponse{ID: newImgID}
+		}
+		sock := startFakeDocker(t, func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case strings.HasSuffix(p, "/_ping"):
+				w.Header().Set("API-Version", "1.45")
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+oldID+"/json"):
+				writeJSON(w, http.StatusOK, dockertypes.ContainerJSON{
+					ContainerJSONBase: &dockertypes.ContainerJSONBase{
+						ID: oldID, Name: "/cm-server", Image: oldImgID,
+						HostConfig: &container.HostConfig{NetworkMode: "app-net"},
+					},
+					Config: &container.Config{Image: oldImgRef, Hostname: oldID[:12]},
+					NetworkSettings: &dockertypes.NetworkSettings{
+						Networks: map[string]*network.EndpointSettings{
+							"app-net":   {Aliases: []string{"cyber-monitor", oldID[:12]}},
+							"extra-net": {},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && strings.HasSuffix(p, "/containers/"+newID+"/json"):
+				writeJSON(w, http.StatusOK, dockertypes.ContainerJSON{
+					ContainerJSONBase: &dockertypes.ContainerJSONBase{
+						ID: newID, Name: "/cm-server", Image: newImgID,
+						State: &dockertypes.ContainerState{Running: true, Health: &dockertypes.Health{Status: container.Healthy}},
+					},
+					Config: &container.Config{Image: targetRef},
+				})
+			case r.Method == http.MethodGet && strings.Contains(p, "/images/") && strings.HasSuffix(p, "/json"):
+				ref, _ := url.PathUnescape(strings.TrimSuffix(strings.Split(p, "/images/")[1], "/json"))
+				if resp, ok := images[ref]; ok {
+					writeJSON(w, http.StatusOK, resp)
+				} else {
+					writeJSON(w, http.StatusNotFound, map[string]string{"message": "no such image"})
+				}
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/images/create"):
+				ref := r.URL.Query().Get("fromImage")
+				if tag := r.URL.Query().Get("tag"); tag != "" {
+					ref += ":" + tag
+				}
+				pulled = append(pulled, ref)
+				images[targetRef] = image.InspectResponse{ID: newImgID}
+				_, _ = io.WriteString(w, "{\"status\":\"Pull complete\"}\n")
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/containers/create"):
+				var body struct {
+					NetworkingConfig *network.NetworkingConfig
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.NetworkingConfig != nil && body.NetworkingConfig.EndpointsConfig["app-net"] != nil {
+					createdAliases = slices.Clone(body.NetworkingConfig.EndpointsConfig["app-net"].Aliases)
+				}
+				ops = append(ops, "create")
+				writeJSON(w, http.StatusCreated, map[string]any{"Id": newID})
+			case r.Method == http.MethodPost && strings.Contains(p, "/networks/") && strings.HasSuffix(p, "/connect"):
+				netName := strings.TrimSuffix(strings.Split(p, "/networks/")[1], "/connect")
+				ops = append(ops, "connect:"+netName)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && strings.Contains(p, "/networks/") && strings.HasSuffix(p, "/disconnect"):
+				netName := strings.TrimSuffix(strings.Split(p, "/networks/")[1], "/disconnect")
+				ops = append(ops, "disconnect:"+netName)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/stop"):
+				ops = append(ops, "stop:"+strings.TrimSuffix(strings.Split(p, "/containers/")[1], "/stop"))
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/rename"):
+				id := strings.TrimSuffix(strings.Split(p, "/containers/")[1], "/rename")
+				ops = append(ops, "rename:"+id+"->"+r.URL.Query().Get("name"))
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/start"):
+				id := strings.TrimSuffix(strings.Split(p, "/containers/")[1], "/start")
+				ops = append(ops, "start:"+id)
+				if failStart && id == newID {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "boom"})
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodDelete && strings.Contains(p, "/containers/"):
+				id := strings.Split(p, "/containers/")[1]
+				ops = append(ops, "remove:"+id)
+				if failStart && id == newID {
+					writeJSON(w, http.StatusNotFound, map[string]string{"message": "no such container"})
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		})
+		t.Setenv("CM_DOCKER_HELPER_SOCKET_TARGET", sock)
+		t.Setenv("CM_DOCKER_HELPER_TARGET_CONTAINER", oldID)
+		t.Setenv("CM_DOCKER_HELPER_TARGET_IMAGE", targetRef)
+		t.Setenv("CM_DOCKER_HELPER_NODE_ID", "node-1")
+		err = RunDockerRecreateHelper(context.Background())
+		return ops, pulled, createdAliases, err
 	}
+
+	t.Run("recreate skips pull for cached immutable tag and strips stale short ID alias", func(t *testing.T) {
+		_, pulled, aliases, err := runRecreate(t, newImgRef, true, false)
+		if err != nil {
+			t.Fatalf("RunDockerRecreateHelper failed: %v", err)
+		}
+		if len(pulled) != 0 {
+			t.Fatalf("expected cached immutable tag to skip pull, got pulls=%v", pulled)
+		}
+		if !slices.Equal(aliases, []string{"cyber-monitor"}) {
+			t.Fatalf("expected stale short ID stripped from aliases, got %v", aliases)
+		}
+	})
+
+	t.Run("recreate pulls missing immutable tag and always pulls mutable latest tag", func(t *testing.T) {
+		if _, pulled, _, err := runRecreate(t, newImgRef, false, false); err != nil || len(pulled) != 1 {
+			t.Fatalf("expected missing immutable tag to pull once, got pulls=%v err=%v", pulled, err)
+		}
+		if _, pulled, _, err := runRecreate(t, latestRef, true, false); err != nil || len(pulled) != 1 {
+			t.Fatalf("expected mutable :latest tag to always pull, got pulls=%v err=%v", pulled, err)
+		}
+	})
+
+	t.Run("recreate failure ignores NotFound during rollback and renames old container before start", func(t *testing.T) {
+		ops, _, _, err := runRecreate(t, newImgRef, true, true)
+		if err == nil || !strings.Contains(err.Error(), "启动新容器失败") {
+			t.Fatalf("expected start failure error without rollback error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "回滚失败") {
+			t.Fatalf("expected NotFound during created-container removal ignored, got %v", err)
+		}
+		wantTail := []string{"disconnect:extra-net", "remove:" + newID, "rename:" + oldID + "->cm-server", "start:" + oldID}
+		if len(ops) < len(wantTail) || !slices.Equal(ops[len(ops)-len(wantTail):], wantTail) {
+			t.Fatalf("unexpected rollback sequence: got ops=%v, want tail=%v", ops, wantTail)
+		}
+	})
 }
 
 func TestUpdaterClientNilHTTPClientFallbackEnforcesRedirectAllowlist(t *testing.T) {
@@ -220,88 +440,22 @@ func TestUpdaterClientNilHTTPClientFallbackEnforcesRedirectAllowlist(t *testing.
 	}
 }
 
-type fakeRollbackClient struct {
-	ops       []string
-	removeErr error
-}
-
-func (f *fakeRollbackClient) ContainerRemove(_ context.Context, id string, _ container.RemoveOptions) error {
-	f.ops = append(f.ops, "remove:"+id)
-	return f.removeErr
-}
-
-func (f *fakeRollbackClient) ContainerRename(_ context.Context, id, name string) error {
-	f.ops = append(f.ops, "rename:"+id+"->"+name)
-	return nil
-}
-
-func (f *fakeRollbackClient) ContainerStart(_ context.Context, id string, _ container.StartOptions) error {
-	f.ops = append(f.ops, "start:"+id)
-	return nil
-}
-
-func (f *fakeRollbackClient) NetworkDisconnect(_ context.Context, netName, id string, _ bool) error {
-	f.ops = append(f.ops, "disconnect:"+netName+":"+id)
-	return nil
-}
-
-func TestRollbackCreatedContainerIgnoresNotFoundAndRenamesBeforeStart(t *testing.T) {
-	cli := &fakeRollbackClient{removeErr: errdefs.NotFound(errors.New("no such container"))}
-	err := rollbackCreatedContainer(context.Background(), cli, "new-id", "old-id", "cm-server", true, true, []string{"extra-net"})
-	if err != nil {
-		t.Fatalf("expected NotFound on created container removal ignored, got %v", err)
-	}
-	want := []string{"disconnect:extra-net:new-id", "remove:new-id", "rename:old-id->cm-server", "start:old-id"}
-	if !slices.Equal(cli.ops, want) {
-		t.Fatalf("unexpected rollback op order: got %v, want %v", cli.ops, want)
-	}
-}
-
-func TestBuildReplacementNetworkingStripsStaleShortIDAlias(t *testing.T) {
-	inspect := dockertypes.ContainerJSON{
-		ContainerJSONBase: &dockertypes.ContainerJSONBase{
-			ID:         "abcdef1234567890abcdef1234567890",
-			HostConfig: &container.HostConfig{NetworkMode: "app-net"},
-		},
-		NetworkSettings: &dockertypes.NetworkSettings{
-			Networks: map[string]*network.EndpointSettings{
-				"app-net": {
-					Aliases: []string{"cyber-monitor", "abcdef123456"},
-				},
-			},
-		},
-	}
-	netCfg, _ := buildReplacementNetworking(inspect)
-	if netCfg == nil || netCfg.EndpointsConfig["app-net"] == nil {
-		t.Fatalf("expected app-net endpoint config")
-	}
-	gotAliases := netCfg.EndpointsConfig["app-net"].Aliases
-	if !slices.Equal(gotAliases, []string{"cyber-monitor"}) {
-		t.Fatalf("expected stale short container ID stripped from aliases, got %v", gotAliases)
-	}
-}
-
 func TestResolveRuntimeVersionAndCommitPrecedence(t *testing.T) {
-	if got := ResolveRuntimeVersion("v1.2.3", "v1.0.0"); got != "v1.2.3" {
-		t.Fatalf("expected compiled-in version to beat stale CM_VERSION, got %q", got)
-	}
-	if got := ResolveRuntimeVersion("dev", "v1.0.0"); got != "v1.0.0" {
-		t.Fatalf("expected dev build to fall back to CM_VERSION, got %q", got)
-	}
-	if got := ResolveRuntimeVersion("dev", ""); got != "dev" {
-		t.Fatalf("expected dev default when CM_VERSION empty, got %q", got)
-	}
-	if got := ResolveRuntimeVersion("", "v1.0.0"); got != "v1.0.0" {
-		t.Fatalf("expected empty compiled version to fall back to CM_VERSION, got %q", got)
-	}
-	if got := ResolveRuntimeCommit("abc1234", "old9999"); got != "abc1234" {
-		t.Fatalf("expected compiled-in commit to beat stale CM_COMMIT, got %q", got)
-	}
-	if got := ResolveRuntimeCommit("none", "def5678"); got != "def5678" {
-		t.Fatalf("expected none commit to fall back to CM_COMMIT, got %q", got)
-	}
-	if got := ResolveRuntimeCommit("none", ""); got != "none" {
-		t.Fatalf("expected none default when CM_COMMIT empty, got %q", got)
+	for _, tc := range []struct {
+		fn        func(string, string) string
+		a, b, exp string
+	}{
+		{ResolveRuntimeVersion, "v1.2.3", "v1.0.0", "v1.2.3"},
+		{ResolveRuntimeVersion, "dev", "v1.0.0", "v1.0.0"},
+		{ResolveRuntimeVersion, "dev", "", "dev"},
+		{ResolveRuntimeVersion, "", "v1.0.0", "v1.0.0"},
+		{ResolveRuntimeCommit, "abc1234", "old9999", "abc1234"},
+		{ResolveRuntimeCommit, "none", "def5678", "def5678"},
+		{ResolveRuntimeCommit, "none", "", "none"},
+	} {
+		if got := tc.fn(tc.a, tc.b); got != tc.exp {
+			t.Fatalf("resolve(%q, %q) = %q, want %q", tc.a, tc.b, got, tc.exp)
+		}
 	}
 }
 
@@ -544,71 +698,6 @@ func TestCleanupOldImageAfterReplacement(t *testing.T) {
 			t.Fatalf("expected fallthrough to prune dangling oldImageID after oldImageRef NotFound, got %+v", cliRefRaceNotFound.removeCalls)
 		}
 	})
-}
-
-type fakeTargetImageClient struct {
-	images    map[string]image.InspectResponse
-	pullCalls []string
-	onPull    func(ref string)
-}
-
-func (f *fakeTargetImageClient) ImageInspect(_ context.Context, imageID string, _ ...client.ImageInspectOption) (image.InspectResponse, error) {
-	if resp, ok := f.images[imageID]; ok {
-		return resp, nil
-	}
-	return image.InspectResponse{}, errdefs.NotFound(errors.New("not found"))
-}
-
-func (f *fakeTargetImageClient) ImagePull(_ context.Context, refStr string, _ image.PullOptions) (io.ReadCloser, error) {
-	f.pullCalls = append(f.pullCalls, refStr)
-	if f.onPull != nil {
-		f.onPull(refStr)
-	}
-	return io.NopCloser(strings.NewReader(`{"status":"Pull complete"}` + "\n")), nil
-}
-
-func TestEnsureDockerTargetImageReadyPullPolicy(t *testing.T) {
-	const (
-		imgV1     = "ghcr.io/crazy0x70/cyber-monitor-server:v1.1.0"
-		imgLatest = "ghcr.io/crazy0x70/cyber-monitor-server:latest"
-		idV1      = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-		idLatest  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
-	)
-
-	// Cached immutable version tag skips pull.
-	cli := &fakeTargetImageClient{
-		images: map[string]image.InspectResponse{
-			imgV1: {ID: idV1},
-		},
-	}
-	gotID, err := ensureDockerTargetImageReady(context.Background(), cli, imgV1)
-	if err != nil || gotID != idV1 || len(cli.pullCalls) != 0 {
-		t.Fatalf("expected cached version tag without pull, got id=%q pulls=%v err=%v", gotID, cli.pullCalls, err)
-	}
-
-	// Missing version tag pulls first.
-	cliMissing := &fakeTargetImageClient{images: map[string]image.InspectResponse{}}
-	cliMissing.onPull = func(ref string) {
-		cliMissing.images[ref] = image.InspectResponse{ID: idV1}
-	}
-	gotID, err = ensureDockerTargetImageReady(context.Background(), cliMissing, imgV1)
-	if err != nil || gotID != idV1 || len(cliMissing.pullCalls) != 1 {
-		t.Fatalf("expected missing version tag to pull once, got id=%q pulls=%v err=%v", gotID, cliMissing.pullCalls, err)
-	}
-
-	// Mutable :latest tag always pulls.
-	cliLatest := &fakeTargetImageClient{
-		images: map[string]image.InspectResponse{
-			imgLatest: {ID: idV1},
-		},
-	}
-	cliLatest.onPull = func(ref string) {
-		cliLatest.images[ref] = image.InspectResponse{ID: idLatest}
-	}
-	gotID, err = ensureDockerTargetImageReady(context.Background(), cliLatest, imgLatest)
-	if err != nil || gotID != idLatest || len(cliLatest.pullCalls) != 1 {
-		t.Fatalf("expected mutable :latest tag to pull, got id=%q pulls=%v err=%v", gotID, cliLatest.pullCalls, err)
-	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

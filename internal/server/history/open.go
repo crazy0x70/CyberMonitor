@@ -495,9 +495,6 @@ func (m *Manager) ObserveResource(nodeID string, stats metrics.NodeStats, now ti
 func (m *Manager) FlushResourceHistory(now time.Time) error {
 	return callIf(m.ResourceStore(), func(s *ResourceStore) error { return s.FlushExpired(now) })
 }
-func (m *Manager) SetResourceRetentionDays(days int) error {
-	return callIf(m.ResourceStore(), func(s *ResourceStore) error { return s.SetRetentionDays(days) })
-}
 func (m *Manager) AppendOfflineEvent(nodeID string, recoveredAt time.Time, duration time.Duration) error {
 	return callIf(m.OfflineStore(), func(s *OfflineStore) error { return s.AppendEvent(nodeID, recoveredAt, duration) })
 }

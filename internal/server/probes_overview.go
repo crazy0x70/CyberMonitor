@@ -59,10 +59,6 @@ func sfCanonicalProbeKey(testType, host string, port int) sfProbeCatalogKey {
 	kind := strings.ToLower(strings.TrimSpace(testType))
 	return sfProbeCatalogKey{kind, strings.ToLower(strings.TrimSpace(host)), scIf(kind == "icmp", 0, port)}
 }
-func aggregateProbeTargetOverviewStats(nodeStats map[string]map[string]*history.NetworkOverviewStats) []ProbeTargetOverview {
-	targets, _ := sfAggregateProbeOverview(nodeStats, nil, false)
-	return targets
-}
 func handleAdminProbesOverview(store *Store, sem chan struct{}) http.HandlerFunc {
 	type cachedEntry struct {
 		payload   []byte

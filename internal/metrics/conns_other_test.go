@@ -17,8 +17,10 @@ Active LOCAL (UNIX) domain sockets
 Address          Type   Recv-Q Send-Q            Inode             Conn             Refs          Nextref Addr
 a1b2c3d4         stream      0      0                0        a1b2c3d5                0                0 /var/run/syslog
 `
-	tcp, udp := parseNetstatConnectionCounts(sample)
-	if tcp != 3 || udp != 3 {
+	if tcp, udp := parseNetstatConnectionCounts(sample); tcp != 3 || udp != 3 {
 		t.Fatalf("expected tcp=3 udp=3, got tcp=%d udp=%d", tcp, udp)
+	}
+	if tcp, udp := parseNetstatConnectionCounts("\n   \nmalformed\ntcp\n"); tcp != 0 || udp != 0 {
+		t.Fatalf("expected malformed netstat ignored safely, got tcp=%d udp=%d", tcp, udp)
 	}
 }

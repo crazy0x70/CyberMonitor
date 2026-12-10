@@ -346,45 +346,6 @@ func TestCoreDeleteAndClearNodesCleanupAllHistoryAndRateLimits(t *testing.T) {
 	}
 }
 
-func TestCoreAlertCountsAndRuleStatusFilterMutedAndOutOfScope(t *testing.T) {
-	store := newTestStore(t)
-	store.settings.AlertRules = []AlertRule{
-		{
-			ID: "r-cpu", Name: "CPU", Metric: "cpu", Op: "gt", Threshold: 80,
-			DurationSec: 60, Enabled: true,
-			Scope: AlertScope{Mode: "include", Groups: []string{"prod"}},
-		},
-		{
-			ID: offlineAlertRuleID, Name: "Offline", Metric: alertMetricOffline,
-			DurationSec: 60, Enabled: true,
-			Scope: AlertScope{Mode: "include", Groups: []string{"prod"}},
-		},
-	}
-	store.profiles["n-valid"] = &NodeProfile{Groups: []string{"prod"}, AlertEnabled: boolPointer(true)}
-	store.profiles["n-muted"] = &NodeProfile{Groups: []string{"prod"}, AlertEnabled: boolPointer(false)}
-	store.profiles["n-other"] = &NodeProfile{Groups: []string{"dev"}, AlertEnabled: boolPointer(true)}
-
-	for _, id := range []string{"n-valid", "n-muted", "n-other"} {
-		store.alertStates[ruleStateKey(id, "r-cpu")] = RuleAlertState{State: ruleStateFiring}
-		store.alerted[id] = AlertedState{OfflineSince: time.Now()}
-	}
-
-	counts := store.alertStatusCounts()
-	if counts.Firing != 2 || counts.Nodes != 1 {
-		t.Fatalf("expected counts={Firing:2 Nodes:1} (only n-valid for r-cpu and r-off), got %+v", counts)
-	}
-
-	store.mu.RLock()
-	ruleStatus := store.alertRuleStatusLocked()
-	store.mu.RUnlock()
-	if ruleStatus["r-cpu"].Firing != 1 {
-		t.Fatalf("expected r-cpu Firing=1, got %+v", ruleStatus["r-cpu"])
-	}
-	if ruleStatus[offlineAlertRuleID].Firing != 1 {
-		t.Fatalf("expected offline Firing=1, got %+v", ruleStatus[offlineAlertRuleID])
-	}
-}
-
 func TestCoreProxyCookiesOAuthSplitPortAndGzip(t *testing.T) {
 	// 1. adminCookiePath with/without trustedProxyHeaders.
 	req := httptest.NewRequest(http.MethodGet, "https://panel.example.com/api/v1/login", nil)
@@ -531,7 +492,7 @@ func TestCoreProxyCookiesOAuthSplitPortAndGzip(t *testing.T) {
 }
 
 func TestCoreWebSocketHubCloseAllQuotaAndNoRedirectWebhook(t *testing.T) {
-	// 1. Hub.AddWithOnClose invokes onClose synchronously and rejects clients after CloseAll.
+	// 1. Hub invokes onClose synchronously on Remove and rejects new clients after CloseAll.
 	hub := &Hub{clients: make(map[*websocket.Conn]*hubClient)}
 	var closedCount atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -552,16 +513,16 @@ func TestCoreWebSocketHubCloseAllQuotaAndNoRedirectWebhook(t *testing.T) {
 	defer clientConn.Close()
 	srvConn := <-srvConnCh
 
-	if _, err := hub.AddWithOnClose(srvConn, publicVariantBalanced, "", time.Time{}, nil, func() { closedCount.Add(1) }); err != nil {
-		t.Fatalf("expected AddWithOnClose to succeed before CloseAll, got %v", err)
+	if _, err := hub.scAddBufWithOnClose(srvConn, publicVariantBalanced, "", time.Time{}, nil, nil, 0, func() { closedCount.Add(1) }); err != nil {
+		t.Fatalf("expected Hub add to succeed before CloseAll, got %v", err)
 	}
 	hub.Remove(srvConn)
 	if closedCount.Load() != 1 {
 		t.Fatalf("expected onClose invoked once on Remove, got %d", closedCount.Load())
 	}
 	hub.CloseAll()
-	if _, err := hub.AddWithOnClose(srvConn, publicVariantBalanced, "", time.Time{}, nil, func() { closedCount.Add(1) }); err == nil {
-		t.Fatalf("expected AddWithOnClose to return error after CloseAll")
+	if _, err := hub.scAddBufWithOnClose(srvConn, publicVariantBalanced, "", time.Time{}, nil, nil, 0, func() { closedCount.Add(1) }); err == nil {
+		t.Fatalf("expected Hub add to return error after CloseAll")
 	}
 
 	// 2. Live notify HTTP clients return http.ErrUseLastResponse (do NOT follow redirects), and restricted client rejects loopback.

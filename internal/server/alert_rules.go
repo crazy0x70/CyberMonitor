@@ -1216,9 +1216,6 @@ func (s *Store) sfEmitEventRule(key string, state RuleAlertState, now time.Time,
 	s.alertStates[key] = state
 	return true
 }
-func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]RuleAlertEvent, bool) {
-	return s.sfCollectExpiryCachedLocked(nil, rule, sfCompileScope(rule.Scope), slices.Sorted(maps.Keys(s.nodes)), now)
-}
 func (s *Store) sfCollectExpiryCachedLocked(c *sfRuleEvalCache, rule AlertRule, scope sfCompiledScope, nodeIDs []string, now time.Time) ([]RuleAlertEvent, bool) {
 	var events []RuleAlertEvent
 	changed, leadDays := false, scIf(len(rule.LeadDays) > 0, rule.LeadDays, defaultExpiryLeadDays)

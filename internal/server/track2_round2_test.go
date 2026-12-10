@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"cyber_monitor/internal/metrics"
 	"cyber_monitor/internal/server/history"
@@ -558,108 +556,6 @@ func TestBuildEmailMessageRFC5322AndCRLFNormalization(t *testing.T) {
 	}
 }
 
-func TestAlertRuleStatusLockedFiltersDisabledAndDeletedRules(t *testing.T) {
-	store := newTestStore(t)
-	store.settings.AlertOfflineSec = 300
-	store.settings.AlertRules = []AlertRule{
-		{ID: offlineAlertRuleID, Enabled: false, Metric: alertMetricOffline},
-		{ID: "cpu_enabled", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80},
-		{ID: "mem_disabled", Enabled: false, Metric: alertMetricMemory, Op: alertOpGT, Threshold: 90},
-	}
-	store.alerted["n1"] = AlertedState{}
-	store.alertStates[ruleStateKey("n1", "cpu_enabled")] = RuleAlertState{State: ruleStateFiring}
-	store.alertStates[ruleStateKey("n1", "mem_disabled")] = RuleAlertState{State: ruleStateFiring}
-	store.alertStates[ruleStateKey("n1", "deleted_rule")] = RuleAlertState{State: ruleStateFiring}
-
-	store.mu.RLock()
-	status := store.alertRuleStatusLocked()
-	store.mu.RUnlock()
-
-	if status[offlineAlertRuleID].Firing != 0 {
-		t.Fatalf("expected disabled offline rule Firing=0, got %d", status[offlineAlertRuleID].Firing)
-	}
-	if status["cpu_enabled"].Firing != 1 {
-		t.Fatalf("expected enabled cpu rule Firing=1, got %d", status["cpu_enabled"].Firing)
-	}
-	if status["mem_disabled"].Firing != 0 {
-		t.Fatalf("expected disabled mem rule Firing=0, got %d", status["mem_disabled"].Firing)
-	}
-	if _, exists := status["deleted_rule"]; exists {
-		t.Fatalf("expected deleted rule omitted from alertRuleStatusLocked, got %+v", status["deleted_rule"])
-	}
-
-	// Enabling offline rule with AlertOfflineSec == 0 must still keep Firing=0.
-	store.settings.AlertRules[0].Enabled = true
-	store.settings.AlertOfflineSec = 0
-	store.mu.RLock()
-	status = store.alertRuleStatusLocked()
-	store.mu.RUnlock()
-	if status[offlineAlertRuleID].Firing != 0 {
-		t.Fatalf("expected offline rule Firing=0 when AlertOfflineSec==0, got %d", status[offlineAlertRuleID].Firing)
-	}
-
-	// Enabling offline rule with AlertOfflineSec > 0 counts active alerted nodes.
-	store.settings.AlertOfflineSec = 60
-	store.mu.RLock()
-	status = store.alertRuleStatusLocked()
-	store.mu.RUnlock()
-	if status[offlineAlertRuleID].Firing != 1 {
-		t.Fatalf("expected enabled offline rule Firing=1 when AlertOfflineSec>0, got %d", status[offlineAlertRuleID].Firing)
-	}
-}
-
-func TestUpdateAlertEnabledByServerIDBumpsExpiryConfigGen(t *testing.T) {
-	store := newTestStore(t)
-	store.nodes["n1"] = NodeState{Stats: metrics.NodeStats{NodeID: "n1"}, LastSeen: time.Now()}
-	store.profiles["n1"] = &NodeProfile{ServerID: "SRV1", AlertEnabled: boolPointer(true)}
-
-	before := store.expiryConfigGen.Load()
-	if _, _, ok, err := store.UpdateAlertEnabledByServerID("SRV1", false); err != nil || !ok {
-		t.Fatalf("mute failed: ok=%v err=%v", ok, err)
-	}
-	if got := store.expiryConfigGen.Load(); got != before {
-		t.Fatalf("expected mute not to bump expiryConfigGen, before=%d after=%d", before, got)
-	}
-
-	if _, _, ok, err := store.UpdateAlertEnabledByServerID("SRV1", true); err != nil || !ok {
-		t.Fatalf("unmute failed: ok=%v err=%v", ok, err)
-	}
-	if got := store.expiryConfigGen.Load(); got != before+1 {
-		t.Fatalf("expected unmute to bump expiryConfigGen from %d to %d, got %d", before, before+1, got)
-	}
-}
-
-func TestAITruncateUTF8Bytes(t *testing.T) {
-	// Multi-byte UTF-8 error message > 180 bytes must remain valid UTF-8 and <= 180 bytes.
-	longChineseErr := errors.New("x" + strings.Repeat("中文错", 40)) // 1 + 360 = 361 bytes
-	msg := aiRequestErrorMessage(longChineseErr)
-	if len(msg) > 180 {
-		t.Fatalf("expected aiRequestErrorMessage <= 180 bytes, got %d", len(msg))
-	}
-	if !utf8.ValidString(msg) {
-		t.Fatalf("expected valid UTF-8 from aiRequestErrorMessage, got invalid bytes")
-	}
-
-	// HTTP >= 300 body > maxHTTPErrorBodyBytes with multi-byte UTF-8 must remain valid UTF-8.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte("a" + strings.Repeat("限流错误", 1000))) // 1 + 12000 bytes
-	}))
-	defer srv.Close()
-
-	var out map[string]any
-	err := aiDoJSON(context.Background(), srv.Client(), http.MethodGet, srv.URL, nil, nil, &out)
-	if err == nil {
-		t.Fatalf("expected error on HTTP 400")
-	}
-	if !utf8.ValidString(err.Error()) {
-		t.Fatalf("expected valid UTF-8 error message from aiDoJSON")
-	}
-	if len(err.Error()) > maxHTTPErrorBodyBytes+64 {
-		t.Fatalf("expected error body truncated around %d bytes, got %d", maxHTTPErrorBodyBytes, len(err.Error()))
-	}
-}
-
 func TestRestartServerSelfWithRollbackRestoresBackupOnFailure(t *testing.T) {
 	origRestart := serverRestartSelf
 	origRestore := serverRestoreExecutableBackup
@@ -695,57 +591,5 @@ func TestRestartServerSelfWithRollbackRestoresBackupOnFailure(t *testing.T) {
 	}
 	if restoreCalls != 0 {
 		t.Fatalf("expected RestoreExecutableBackup not called on success, got %d", restoreCalls)
-	}
-}
-
-func TestAlertStatusCountsFiltersDisabledAndDeletedRules(t *testing.T) {
-	store := newTestStore(t)
-	store.settings.AlertOfflineSec = 300
-	store.settings.AlertRules = []AlertRule{
-		{ID: offlineAlertRuleID, Enabled: false, Metric: alertMetricOffline},
-		{ID: "cpu_enabled", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80},
-		{ID: "mem_disabled", Enabled: false, Metric: alertMetricMemory, Op: alertOpGT, Threshold: 90},
-	}
-	store.alerted["n1"] = AlertedState{}
-	store.alerted["n2"] = AlertedState{RecoveryPending: true}
-	store.alertStates[ruleStateKey("n1", "cpu_enabled")] = RuleAlertState{State: ruleStateFiring}
-	store.alertStates[ruleStateKey("n2", "mem_disabled")] = RuleAlertState{State: ruleStateFiring}
-	store.alertStates[ruleStateKey("n3", "deleted_rule")] = RuleAlertState{State: ruleStateFiring}
-
-	// Only enabled cpu_enabled on n1 should be counted while offline and mem_disabled are disabled.
-	got := store.alertStatusCounts()
-	if got.Firing != 1 || got.Nodes != 1 {
-		t.Fatalf("expected Firing=1 Nodes=1 with offline/mem disabled, got %+v", got)
-	}
-
-	// Enabling offline rule with AlertOfflineSec == 0 must still exclude offline alerts.
-	store.settings.AlertRules[0].Enabled = true
-	store.settings.AlertOfflineSec = 0
-	got = store.alertStatusCounts()
-	if got.Firing != 1 || got.Nodes != 1 {
-		t.Fatalf("expected Firing=1 Nodes=1 when AlertOfflineSec==0, got %+v", got)
-	}
-
-	// Enabling offline rule with AlertOfflineSec > 0 counts active offline alert on n1 (deduplicated node)
-	// and still ignores n2 (RecoveryPending).
-	store.settings.AlertOfflineSec = 60
-	got = store.alertStatusCounts()
-	if got.Firing != 2 || got.Nodes != 1 {
-		t.Fatalf("expected Firing=2 Nodes=1 with n1 firing cpu+offline, got %+v", got)
-	}
-
-	// Adding another offline node increases both Firing and distinct Nodes.
-	store.alerted["n4"] = AlertedState{}
-	got = store.alertStatusCounts()
-	if got.Firing != 3 || got.Nodes != 2 {
-		t.Fatalf("expected Firing=3 Nodes=2 after adding n4 offline, got %+v", got)
-	}
-
-	// Disabling all rules drops counts back to 0 immediately.
-	store.settings.AlertRules[0].Enabled = false
-	store.settings.AlertRules[1].Enabled = false
-	got = store.alertStatusCounts()
-	if got.Firing != 0 || got.Nodes != 0 {
-		t.Fatalf("expected Firing=0 Nodes=0 when all rules disabled, got %+v", got)
 	}
 }

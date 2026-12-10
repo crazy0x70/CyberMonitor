@@ -2434,9 +2434,6 @@ func (c *hubClient) enqueueNonBlocking(p []byte) bool { return c.scEnqueue(p, ni
 func (h *Hub) Add(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte) (*hubClient, error) {
 	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, 0, nil)
 }
-func (h *Hub) AddWithOnClose(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte, onClose func()) (*hubClient, error) {
-	return h.scAddBufWithOnClose(conn, variant, salt, exp, initial, nil, 0, onClose)
-}
 func (h *Hub) scAddBufWithOnClose(conn *websocket.Conn, variant, salt string, exp time.Time, initial []byte, buf *scSharedBuf, initSeq uint64, onClose func()) (*hubClient, error) {
 	if buf != nil {
 		buf.retain()

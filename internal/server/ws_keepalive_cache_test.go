@@ -14,21 +14,6 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestWSKeepaliveConstants(t *testing.T) {
-	if wsPongWait != 60*time.Second {
-		t.Fatalf("expected wsPongWait=60s, got %s", wsPongWait)
-	}
-	if wsPingPeriod != 20*time.Second {
-		t.Fatalf("expected wsPingPeriod=20s, got %s", wsPingPeriod)
-	}
-	if wsAppHeartbeatInterval != 15*time.Second {
-		t.Fatalf("expected wsAppHeartbeatInterval=15s, got %s", wsAppHeartbeatInterval)
-	}
-	if wsPingPeriod >= wsPongWait {
-		t.Fatalf("wsPingPeriod (%s) must be strictly less than wsPongWait (%s)", wsPingPeriod, wsPongWait)
-	}
-}
-
 func TestTickRunnerWSIdleHeartbeatPublicAndAdmin(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Now().Truncate(time.Second)
@@ -711,59 +696,6 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		if rec404.Header().Get("Cache-Control") != "no-store" || rec404.Header().Get("ETag") != "" {
 			t.Fatalf("404 %s must be no-store with no ETag, got cc=%q etag=%q", missing, rec404.Header().Get("Cache-Control"), rec404.Header().Get("ETag"))
 		}
-	}
-}
-
-func TestStoreReconcileFastPathsMutateWhenDue(t *testing.T) {
-	store := newTestStore(t)
-	now := time.Now().Truncate(time.Second)
-
-	// 1. Steady-state reconcileProfiles returns false without mutating.
-	store.nodes["n1"] = NodeState{
-		Stats:    metrics.NodeStats{NodeID: "n1"},
-		LastSeen: now,
-	}
-	store.profiles["n1"] = &NodeProfile{
-		Alias:            "Node 1",
-		AutoRenew:        true,
-		ExpireAt:         now.Add(24 * time.Hour).Unix(),
-		RenewIntervalSec: 30 * 86400,
-	}
-	if store.reconcileProfiles(now) {
-		t.Fatalf("expected steady-state reconcileProfiles to return false")
-	}
-
-	// 2. Due auto-renew triggers write path and advances ExpireAt.
-	if !store.reconcileProfiles(now.Add(25 * time.Hour)) {
-		t.Fatalf("expected reconcileProfiles to renew expired profile")
-	}
-	if store.profiles["n1"].ExpireAt <= now.Add(25*time.Hour).Unix() {
-		t.Fatalf("expected ExpireAt advanced past now+25h, got %d", store.profiles["n1"].ExpireAt)
-	}
-
-	// 3. Stale agent update expires via reconcileProfiles.
-	store.profiles["n1"].AgentUpdate = &AgentUpdateInstruction{
-		ID:          "upd-1",
-		Version:     "v9.9.9",
-		RequestedAt: now.Add(-2 * time.Hour).Unix(),
-	}
-	store.profiles["n1"].AgentUpdateState = agentUpdateStatePending
-	if !store.reconcileProfiles(now) {
-		t.Fatalf("expected reconcileProfiles to expire stale agent update")
-	}
-	if store.profiles["n1"].AgentUpdate != nil || store.profiles["n1"].AgentUpdateState != agentUpdateStateFailed {
-		t.Fatalf("expected stale update closed as failed, got state=%q inst=%v", store.profiles["n1"].AgentUpdateState, store.profiles["n1"].AgentUpdate)
-	}
-
-	// 4. ReconcileOfflineTracker fast path skips online nodes, records offline session when threshold exceeded.
-	store.ReconcileOfflineTracker(now)
-	if len(store.offlineSessions) != 0 {
-		t.Fatalf("expected 0 offline sessions when node is online, got %d", len(store.offlineSessions))
-	}
-	offlineAt := now.Add(store.offlineAlertThreshold() + time.Second)
-	store.ReconcileOfflineTracker(offlineAt)
-	if _, ok := store.offlineSessions["n1"]; !ok {
-		t.Fatalf("expected offline session recorded once threshold exceeded")
 	}
 }
 

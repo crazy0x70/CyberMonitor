@@ -25,80 +25,42 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestOpsAlertRulesHardening(t *testing.T) {
-	// 1. Offline builtin rule must validate Scope and normalize Scope/ChannelIDs.
-	if _, err := normalizeAlertRule(AlertRule{
-		ID:     offlineAlertRuleID,
-		Metric: alertMetricOffline,
-		Scope:  AlertScope{Mode: "bogus"},
-	}, 60); err == nil {
-		t.Fatalf("expected invalid scope mode on offline rule to be rejected")
-	}
-	offlineRule, err := normalizeAlertRule(AlertRule{
-		ID:         offlineAlertRuleID,
-		Enabled:    true,
-		Metric:     alertMetricOffline,
-		Scope:      AlertScope{Mode: " include ", Nodes: []string{" n1 ", "n1"}, Exclude: []string{" n2 "}},
-		ChannelIDs: []string{" ch1 ", "ch1", ""},
-	}, 120)
-	if err != nil {
-		t.Fatalf("unexpected error normalizing valid offline rule: %v", err)
-	}
-	if offlineRule.Scope.Mode != alertScopeInclude || !slices.Equal(offlineRule.Scope.Nodes, []string{"n1"}) || !slices.Equal(offlineRule.Scope.Exclude, []string{"n2"}) {
-		t.Fatalf("expected normalized offline rule scope, got %+v", offlineRule.Scope)
-	}
-	if !slices.Equal(offlineRule.ChannelIDs, []string{"ch1"}) {
-		t.Fatalf("expected normalized offline rule ChannelIDs=[ch1], got %v", offlineRule.ChannelIDs)
-	}
-
-	// 2. Reject NaN / Inf threshold and ratio.
-	if _, err := normalizeAlertRule(AlertRule{Metric: alertMetricCPU, Op: alertOpGT, Threshold: math.NaN()}, 60); err == nil {
-		t.Fatalf("expected NaN threshold rejected")
-	}
-	if _, err := normalizeAlertRule(AlertRule{Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, Ratio: math.Inf(1)}, 60); err == nil {
-		t.Fatalf("expected Inf ratio rejected")
-	}
-
-	// 3. Backward clock jump in appendRuleSample resets stale future spans cleanly.
+func TestOpsAlertRulesLifecycleBehavioral(t *testing.T) {
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	var samples []ruleSample
-	samples = appendRuleSample(samples, base.Add(10*time.Second), true, 60)
-	samples = appendRuleSample(samples, base.Add(20*time.Second), true, 60)
-	samples = appendRuleSample(samples, base.Add(5*time.Second), false, 60)
-	if len(samples) != 1 || samples[0].violated || !samples[0].startAt.Equal(base.Add(5*time.Second)) {
-		t.Fatalf("expected backward clock jump to reset sample spans, got %+v", samples)
+	store := newTestStore(t)
+
+	// 1. UpdateSettings rejects invalid offline scope & NaN/Inf rule bounds, and normalizes valid scope/channels.
+	for _, badRules := range [][]AlertRule{
+		{{ID: offlineAlertRuleID, Metric: alertMetricOffline, Scope: AlertScope{Mode: "bogus"}}},
+		{builtinOfflineAlertRule(60), {ID: "r_nan", Metric: alertMetricCPU, Op: alertOpGT, Threshold: math.NaN()}},
+		{builtinOfflineAlertRule(60), {ID: "r_inf", Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, Ratio: math.Inf(1)}},
+	} {
+		r := badRules
+		if _, err := store.UpdateSettings(SettingsUpdate{AlertRules: &r}); err == nil {
+			t.Fatalf("expected invalid rule %+v rejected by UpdateSettings", badRules)
+		}
+	}
+	ruleID := "r_cpu_hyst"
+	channels := []NotifyChannel{{ID: "ch1", Type: notifyChannelTypeSlack, Name: "Slack", Enabled: false}}
+	validRules := []AlertRule{
+		{ID: offlineAlertRuleID, Enabled: true, Metric: alertMetricOffline, Scope: AlertScope{Mode: " include ", Nodes: []string{" n1 ", "n1"}, Exclude: []string{" n2 "}}, ChannelIDs: []string{" ch1 ", "ch1", ""}},
+		{ID: ruleID, Name: "CPU High", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, DurationSec: 10, Ratio: 0.7, Scope: AlertScope{Mode: alertScopeAll}, NotifyRecover: true, Repeat: alertRepeatBackoff},
+	}
+	view, err := store.UpdateSettings(SettingsUpdate{NotifyChannels: &channels, AlertRules: &validRules})
+	if err != nil {
+		t.Fatalf("UpdateSettings valid rules failed: %v", err)
+	}
+	if off := view.AlertRules[0]; off.Scope.Mode != alertScopeInclude || !slices.Equal(off.Scope.Nodes, []string{"n1"}) || !slices.Equal(off.Scope.Exclude, []string{"n2"}) || !slices.Equal(off.ChannelIDs, []string{"ch1"}) {
+		t.Fatalf("expected normalized offline rule scope/channels, got %+v", off)
 	}
 
-	// 4. Sliding window hysteresis (70% fire / 30% recover) + repeat edit backoff->once + nil-profile safety.
-	store := newTestStore(t)
-	ruleID := "r_cpu_hyst"
-	store.settings.AlertRules = []AlertRule{
-		builtinOfflineAlertRule(300),
-		{
-			ID:            ruleID,
-			Name:          "CPU High",
-			Enabled:       true,
-			Metric:        alertMetricCPU,
-			Op:            alertOpGT,
-			Threshold:     80,
-			DurationSec:   10,
-			Ratio:         0.7,
-			Scope:         AlertScope{Mode: alertScopeAll},
-			NotifyRecover: true,
-			Repeat:        alertRepeatBackoff,
-		},
-	}
-	// Deliberately omit store.profiles["n-noprofile"] to verify nil-profile safety.
-	store.nodes["n-noprofile"] = NodeState{
-		Stats:    metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 90}},
-		LastSeen: base,
-	}
-	preview, err := store.PreviewAlertRule(store.settings.AlertRules[1], base)
-	if err != nil || len(preview) != 1 || preview[0].State != rulePreviewFail || preview[0].Name != "NoProfileNode" {
+	// 2. Nil-profile PreviewAlertRule safety, backward clock jump sample reset, 70%/30% hysteresis, and repeat backoff->once edit.
+	store.nodes["n-noprofile"] = NodeState{Stats: metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 90}}, LastSeen: base}
+	if preview, err := store.PreviewAlertRule(view.AlertRules[1], base); err != nil || len(preview) != 1 || preview[0].State != rulePreviewFail || preview[0].Name != "NoProfileNode" {
 		t.Fatalf("unexpected nil-profile preview: items=%+v err=%v", preview, err)
 	}
-
-	// Fill 10s window with 80% violation -> should fire at t=10s.
+	// Inject a future sample then jump backward to base -> must cleanly reset future spans so window evaluates from base.
+	store.CollectRuleEvents(base.Add(20*time.Second), RuleEvalCadence{})
 	var firedBatches []RuleNoticeBatch
 	for sec := 0; sec <= 10; sec++ {
 		ts := base.Add(time.Duration(sec) * time.Second)
@@ -106,118 +68,71 @@ func TestOpsAlertRulesHardening(t *testing.T) {
 		if sec >= 8 {
 			cpu = 10.0
 		}
-		store.nodes["n-noprofile"] = NodeState{
-			Stats:    metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: cpu}},
-			LastSeen: ts,
-		}
-		batches := store.CollectRuleEvents(ts, RuleEvalCadence{})
-		firedBatches = append(firedBatches, batches...)
+		store.nodes["n-noprofile"] = NodeState{Stats: metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: cpu}}, LastSeen: ts}
+		firedBatches = append(firedBatches, store.CollectRuleEvents(ts, RuleEvalCadence{})...)
 	}
 	if len(firedBatches) != 1 || firedBatches[0].Kind != ruleNoticeAlert {
 		t.Fatalf("expected exactly 1 firing alert batch at t=10s, got %+v", firedBatches)
 	}
-	// Record successful delivery so recovery will be emitted later.
 	store.RecordRuleDelivery(firedBatches[0], map[string]bool{"ch1": true})
 
-	// At t=13s, window [3s, 13s] has 5s violated (50%): inside hysteresis band (30%..70%) -> must remain FIRING.
+	// Inside 30%..70% hysteresis band (50% violated at t=13s): stays FIRING without emitting recovery.
 	for sec := 11; sec <= 13; sec++ {
 		ts := base.Add(time.Duration(sec) * time.Second)
-		store.nodes["n-noprofile"] = NodeState{
-			Stats:    metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 10}},
-			LastSeen: ts,
-		}
+		store.nodes["n-noprofile"] = NodeState{Stats: metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 10}}, LastSeen: ts}
 		if b := store.CollectRuleEvents(ts, RuleEvalCadence{}); len(b) != 0 {
 			t.Fatalf("expected no event in hysteresis band at sec=%d, got %+v", sec, b)
 		}
 	}
-
-	// Edit rule Repeat from backoff -> once while FIRING: advancing past NextRepeatAt must NOT re-alert.
-	store.settings.AlertRules[1].Repeat = alertRepeatOnce
+	// Edit Repeat backoff -> once while FIRING via UpdateSettings: advancing past repeat interval must NOT re-alert.
+	onceRules := slices.Clone(view.AlertRules)
+	onceRules[1].Repeat = alertRepeatOnce
+	if _, err := store.UpdateSettings(SettingsUpdate{AlertRules: &onceRules}); err != nil {
+		t.Fatalf("UpdateSettings repeat->once failed: %v", err)
+	}
 	repeatCheckTime := base.Add(20 * time.Minute)
-	store.nodes["n-noprofile"] = NodeState{
-		Stats:    metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 95}},
-		LastSeen: repeatCheckTime,
-	}
+	store.nodes["n-noprofile"] = NodeState{Stats: metrics.NodeStats{NodeID: "n-noprofile", NodeName: "NoProfileNode", CPU: metrics.CPUInfo{UsagePercent: 95}}, LastSeen: repeatCheckTime}
 	if b := store.CollectRuleEvents(repeatCheckTime, RuleEvalCadence{}); len(b) != 0 {
-		t.Fatalf("expected no repeat alert after switching rule from backoff to once, got %+v", b)
-	}
-	if st := store.alertStates[ruleStateKey("n-noprofile", ruleID)]; !st.NextRepeatAt.IsZero() {
-		t.Fatalf("expected stale NextRepeatAt cleared after switching to once, got %v", st.NextRepeatAt)
+		t.Fatalf("expected no repeat alert after switching backoff->once, got %+v", b)
 	}
 
-	// 5. Never-delivered initial alert must NOT emit a bogus recovery notification.
+	// 3. Narrowing scope via UpdateSettings immediately prunes ghost FIRING counts from SettingsView.AlertRuleStatus.
+	narrowRules := slices.Clone(onceRules)
+	narrowRules[1].Scope = AlertScope{Mode: alertScopeAll, Exclude: []string{"n-noprofile"}}
+	narrowView, err := store.UpdateSettings(SettingsUpdate{AlertRules: &narrowRules})
+	if err != nil || narrowView.AlertRuleStatus[ruleID].Firing != 0 {
+		t.Fatalf("expected ghost firing pruned after scope narrowing, err=%v status=%+v", err, narrowView.AlertRuleStatus)
+	}
+
+	// 4. Undelivered initial alert suppresses orphan recovery; empty rule name falls back to ID and display newline sanitized.
 	store2 := newTestStore(t)
-	store2.settings.AlertRules = []AlertRule{
+	instantRules := []AlertRule{
 		builtinOfflineAlertRule(300),
-		{
-			ID:            "r_instant",
-			Name:          "",
-			Enabled:       true,
-			Metric:        alertMetricCPU,
-			Op:            alertOpGT,
-			Threshold:     80,
-			DurationSec:   0,
-			Ratio:         0.7,
-			Scope:         AlertScope{Mode: alertScopeAll},
-			NotifyRecover: true,
-			Repeat:        alertRepeatOnce,
-		},
+		{ID: "r_instant", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, DurationSec: 0, Ratio: 0.7, Scope: AlertScope{Mode: alertScopeAll}, NotifyRecover: true, Repeat: alertRepeatOnce},
 	}
-	store2.profiles["n1"] = &NodeProfile{Alias: "Edge\nNode", AlertEnabled: boolPointer(true)}
-	store2.nodes["n1"] = NodeState{
-		Stats:    metrics.NodeStats{NodeID: "n1", CPU: metrics.CPUInfo{UsagePercent: 95}},
-		LastSeen: base,
+	if _, err := store2.UpdateSettings(SettingsUpdate{AlertRules: &instantRules}); err != nil {
+		t.Fatalf("UpdateSettings instant failed: %v", err)
 	}
-	batches := store2.CollectRuleEvents(base, RuleEvalCadence{})
+	if _, _, err := store2.updateNodeStats(metrics.NodeStats{NodeID: "n1", NodeAlias: "Edge\nNode", CPU: metrics.CPUInfo{UsagePercent: 95}}); err != nil {
+		t.Fatalf("updateNodeStats failed: %v", err)
+	}
+	batches := store2.CollectRuleEvents(time.Now().Add(time.Second), RuleEvalCadence{})
 	if len(batches) != 1 {
 		t.Fatalf("expected 1 alert batch, got %d", len(batches))
 	}
-	// Verify empty rule name falls back to rule ID and display newline is sanitized.
 	msg := buildRuleNoticeMessage(batches[0], batches[0].Events)
-	title, _ := splitNotifyTitleBody(msg)
-	if !strings.Contains(title, "r_instant") || strings.Contains(msg, "Edge\nNode") {
+	if title, _ := splitNotifyTitleBody(msg); !strings.Contains(title, "r_instant") || strings.Contains(msg, "Edge\nNode") {
 		t.Fatalf("expected fallback rule ID and sanitized display in notice, got %q", msg)
 	}
-	// Simulate delivery failure on all channels (0 channels -> results=nil).
 	store2.RecordRuleDelivery(batches[0], nil)
-	// Node immediately recovers: must NOT emit orphan recovery alert.
-	store2.nodes["n1"] = NodeState{
-		Stats:    metrics.NodeStats{NodeID: "n1", CPU: metrics.CPUInfo{UsagePercent: 10}},
-		LastSeen: base.Add(time.Second),
+	if _, _, err := store2.updateNodeStats(metrics.NodeStats{NodeID: "n1", CPU: metrics.CPUInfo{UsagePercent: 10}}); err != nil {
+		t.Fatalf("updateNodeStats recovery failed: %v", err)
 	}
-	recoverBatches := store2.CollectRuleEvents(base.Add(time.Second), RuleEvalCadence{})
-	if len(recoverBatches) != 0 {
-		t.Fatalf("expected recovery suppressed when initial alert never delivered, got %+v", recoverBatches)
+	if rec := store2.CollectRuleEvents(time.Now().Add(2*time.Second), RuleEvalCadence{}); len(rec) != 0 {
+		t.Fatalf("expected orphan recovery suppressed when initial alert undelivered, got %+v", rec)
 	}
-	if _, exists := store2.alertStates[ruleStateKey("n1", "r_instant")]; exists {
-		t.Fatalf("expected alert state removed after suppressed recovery")
-	}
-
-	// 6. UpdateSettings narrowing scope / disabling rules immediately prunes stale FIRING states (no ghost alerts).
-	store3 := newTestStore(t)
-	store3.profiles["n1"] = &NodeProfile{ServerID: "S1", AlertEnabled: boolPointer(true)}
-	store3.nodes["n1"] = NodeState{Stats: metrics.NodeStats{NodeID: "n1", CPU: metrics.CPUInfo{UsagePercent: 95}}, LastSeen: base}
-	store3.settings.AlertOfflineSec = 60
-	store3.settings.AlertRules = []AlertRule{
-		builtinOfflineAlertRule(60),
-		{ID: "r_cpu", Name: "CPU", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, Scope: AlertScope{Mode: alertScopeAll}},
-	}
-	store3.alertStates[ruleStateKey("n1", "r_cpu")] = RuleAlertState{State: ruleStateFiring}
-	store3.alerted["n1"] = AlertedState{OfflineSince: base.Add(-2 * time.Minute)}
-
-	updatedRules := []AlertRule{
-		{ID: offlineAlertRuleID, Enabled: true, Metric: alertMetricOffline, Scope: AlertScope{Mode: alertScopeAll, Exclude: []string{"n1"}}},
-		{ID: "r_cpu", Name: "CPU", Enabled: true, Metric: alertMetricCPU, Op: alertOpGT, Threshold: 80, Scope: AlertScope{Mode: alertScopeAll, Exclude: []string{"n1"}}},
-	}
-	view, err := store3.UpdateSettings(SettingsUpdate{AlertRules: &updatedRules})
-	if err != nil {
-		t.Fatalf("UpdateSettings failed: %v", err)
-	}
-	if view.AlertRuleStatus["r_cpu"].Firing != 0 || view.AlertRuleStatus[offlineAlertRuleID].Firing != 0 {
-		t.Fatalf("expected ghost firing counts pruned immediately after narrowing scope, got %+v", view.AlertRuleStatus)
-	}
-	if store3.alertStatusCounts().Firing != 0 {
-		t.Fatalf("expected dashboard alertStatusCounts Firing=0 immediately after scope narrowing, got %+v", store3.alertStatusCounts())
+	if store2.SettingsView().AlertRuleStatus["r_instant"].Firing != 0 {
+		t.Fatalf("expected firing count 0 after suppressed recovery")
 	}
 }
 

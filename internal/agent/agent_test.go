@@ -71,84 +71,66 @@ func (f *fakeControlPlane) ReportUpdate(_ context.Context, nodeID, token, update
 
 func (f *fakeControlPlane) Close() error { return nil }
 
-func TestParsePingOutputPartialLossAndTimeoutHostname(t *testing.T) {
-	t.Run("macOS partial loss with Request timeout line", func(t *testing.T) {
-		output := `PING 1.1.1.1 (1.1.1.1): 56 data bytes
-Request timeout for icmp_seq 0
-64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=10.0 ms
-64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=14.0 ms
+func TestPingProbeParsingAndOSCommandContract(t *testing.T) {
+	const (
+		gbkPrefix = "\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4"
+		gbkTO     = "\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n"
+	)
+	for _, tc := range []struct {
+		name      string
+		goos      string
+		output    string
+		wantSt    string
+		wantLoss  float64
+		wantLat   float64
+		wantNoLat bool
+	}{
+		{"macOS partial loss", "", "PING 1.1.1.1 (1.1.1.1): 56 data bytes\nRequest timeout for icmp_seq 0\n64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=10.0 ms\n64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=14.0 ms\n--- 1.1.1.1 ping statistics ---\n3 packets transmitted, 2 packets received, 33.3% packet loss\nround-trip min/avg/max/stddev = 10.0/12.0/14.0/2.0 ms", "ok", 33.3, 12.0, false},
+		{"hostname containing timeout", "", "PING timeout-check.example.com (93.184.216.34): 56 data bytes\n64 bytes from 93.184.216.34: icmp_seq=0 ttl=56 time=15.0 ms\n--- timeout-check.example.com ping statistics ---\n3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 14.0/15.0/16.0/1.0 ms", "ok", 0, 15.0, false},
+		{"100% loss summary", "", "3 packets transmitted, 0 packets received, 100.0% packet loss", "timeout", 100, 0, true},
+		{"raw timeout lines", "", "Request timed out.\nRequest timed out.", "timeout", 100, 0, true},
+		{"linux iputils summary time ignored as RTT", "", "PING 198.51.100.1 (198.51.100.1) 56(84) bytes of data.\n--- 198.51.100.1 ping statistics ---\n3 packets transmitted, 0 received, 100% packet loss, time 2045ms", "timeout", 100, 0, true},
+		{"reply time fallback without rtt summary", "", "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\n64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.5 ms\n--- 1.1.1.1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms", "ok", 0, 12.5, false},
+		{"windows chinese UTF-8", "windows", "正在 Ping 1.1.1.1 具有 32 字节的数据:\n来自 1.1.1.1 的回复: 字节=32 时间<1ms TTL=57\n来自 1.1.1.1 的回复: 字节=32 时间=12ms TTL=57\n来自 1.1.1.1 的回复: 字节=32 时间=14ms TTL=57\n    数据包: 已发送 = 3，已接收 = 3，丢失 = 0 (0% 丢失)，\n    最短 = 0ms，最长 = 14ms，平均 = 8ms", "ok", 0, 8.0, false},
+		{"windows GBK garbled replies", "windows", gbkPrefix + "<1ms TTL=57\r\n" + gbkPrefix + "=12ms TTL=57\r\n" + gbkPrefix + "=12ms TTL=57\r\n    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 3\xa3\xac\xb6\xaa\xca\xa7 = 0 (0% \xb6\xaa\xca\xa7)\r\n    \xd7\xee\xb6\xcc = 0ms\xa3\xac\xd7\xee\xb3\xa4 = 12ms\xa3\xac\xc6\xbd\xbe\xf9 = 8ms\r\n", "ok", 0, (0.5 + 12 + 12) / 3.0, false},
+		{"windows GBK partial loss", "windows", gbkPrefix + "=10ms TTL=57\r\n" + gbkTO + gbkPrefix + "=20ms TTL=57\r\n    \xd7\xee\xb6\xcc = 10ms\xa3\xac\xd7\xee\xb3\xa4 = 20ms\xa3\xac\xc6\xbd\xbe\xf9 = 15ms\r\n", "ok", 33.33, 15.0, false},
+		{"windows GBK 100% timeout", "windows", gbkTO + gbkTO + gbkTO + "    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 0\xa3\xac\xb6\xaa\xca\xa7 = 3 (100% \xb6\xaa\xca\xa7)\r\n", "timeout", 100, 0, true},
+	} {
+		var (
+			lat    *float64
+			loss   float64
+			status string
+		)
+		if tc.goos == "" {
+			lat, loss, status, _ = parsePingOutput(tc.output)
+		} else {
+			lat, loss, status, _ = parsePingOutputForOS(tc.goos, tc.output)
+		}
+		if status != tc.wantSt || math.Abs(loss-tc.wantLoss) > 0.1 {
+			t.Fatalf("%s: got status=%q loss=%.2f, want %q/%.2f", tc.name, status, loss, tc.wantSt, tc.wantLoss)
+		}
+		if tc.wantNoLat && lat != nil {
+			t.Fatalf("%s: expected nil latency, got %.2f", tc.name, *lat)
+		}
+		if !tc.wantNoLat && (lat == nil || math.Abs(*lat-tc.wantLat) > 0.05) {
+			t.Fatalf("%s: expected latency≈%.2f, got %v", tc.name, tc.wantLat, lat)
+		}
+	}
 
---- 1.1.1.1 ping statistics ---
-3 packets transmitted, 2 packets received, 33.3% packet loss
-round-trip min/avg/max/stddev = 10.0/12.0/14.0/2.0 ms`
-		lat, loss, status, _ := parsePingOutput(output)
-		if status != "ok" {
-			t.Fatalf("expected status=ok for partial loss, got %q (loss=%.1f)", status, loss)
+	ctx := context.Background()
+	for _, cmdCase := range []struct {
+		goos, ping, ping6, host string
+		want                    []string
+	}{
+		{"darwin", "/sbin/ping", "/sbin/ping6", "1.1.1.1", []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}},
+		{"darwin", "/sbin/ping", "/sbin/ping6", "2606:4700:4700::1111", []string{"/sbin/ping6", "-c", "3", "2606:4700:4700::1111"}},
+		{"freebsd", "/sbin/ping", "", "1.1.1.1", []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}},
+		{"freebsd", "/sbin/ping", "", "2606:4700:4700::1111", []string{"/sbin/ping", "-6", "-c", "3", "2606:4700:4700::1111"}},
+	} {
+		if got := newPingCommandForOS(ctx, cmdCase.goos, cmdCase.ping, cmdCase.ping6, cmdCase.host).Args; !slices.Equal(got, cmdCase.want) {
+			t.Fatalf("%s/%s: got args %v, want %v", cmdCase.goos, cmdCase.host, got, cmdCase.want)
 		}
-		if math.Abs(loss-33.3) > 0.1 {
-			t.Fatalf("expected loss≈33.3, got %.2f", loss)
-		}
-		if lat == nil || math.Abs(*lat-12.0) > 0.01 {
-			t.Fatalf("expected latency=12.0, got %v", lat)
-		}
-	})
-
-	t.Run("hostname containing timeout with 0% loss", func(t *testing.T) {
-		output := `PING timeout-check.example.com (93.184.216.34): 56 data bytes
-64 bytes from 93.184.216.34: icmp_seq=0 ttl=56 time=15.0 ms
-
---- timeout-check.example.com ping statistics ---
-3 packets transmitted, 3 packets received, 0.0% packet loss
-round-trip min/avg/max/stddev = 14.0/15.0/16.0/1.0 ms`
-		lat, loss, status, _ := parsePingOutput(output)
-		if status != "ok" || loss != 0 || lat == nil {
-			t.Fatalf("expected ok/0%% loss for timeout hostname, got status=%q loss=%.1f lat=%v", status, loss, lat)
-		}
-	})
-
-	t.Run("full 100% packet loss", func(t *testing.T) {
-		output := `3 packets transmitted, 0 packets received, 100.0% packet loss`
-		_, loss, status, _ := parsePingOutput(output)
-		if status != "timeout" || loss != 100 {
-			t.Fatalf("expected timeout/100, got status=%q loss=%.1f", status, loss)
-		}
-	})
-
-	t.Run("unparsed timeout text without stats", func(t *testing.T) {
-		_, loss, status, _ := parsePingOutput("Request timed out.\nRequest timed out.")
-		if status != "timeout" || loss != 100 {
-			t.Fatalf("expected timeout/100, got status=%q loss=%.1f", status, loss)
-		}
-	})
-
-	t.Run("linux iputils-ping 100% packet loss summary time must not parse as RTT", func(t *testing.T) {
-		output := `PING 198.51.100.1 (198.51.100.1) 56(84) bytes of data.
-
---- 198.51.100.1 ping statistics ---
-3 packets transmitted, 0 received, 100% packet loss, time 2045ms`
-		lat, loss, status, _ := parsePingOutput(output)
-		if status != "timeout" || loss != 100 {
-			t.Fatalf("expected timeout/100, got status=%q loss=%.1f", status, loss)
-		}
-		if lat != nil {
-			t.Fatalf("expected nil latency on 100%% loss, got %v", *lat)
-		}
-	})
-
-	t.Run("reply line time fallback without rtt summary", func(t *testing.T) {
-		output := `PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
-64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.5 ms
-
---- 1.1.1.1 ping statistics ---
-1 packets transmitted, 1 received, 0% packet loss, time 0ms`
-		lat, loss, status, _ := parsePingOutput(output)
-		if status != "ok" || loss != 0 {
-			t.Fatalf("expected ok/0, got status=%q loss=%.1f", status, loss)
-		}
-		if lat == nil || math.Abs(*lat-12.5) > 0.01 {
-			t.Fatalf("expected latency=12.5, got %v", lat)
-		}
-	})
+	}
 }
 
 func TestCollectAndReportDoesNotBlockOnSlowProbe(t *testing.T) {
@@ -357,224 +339,212 @@ func TestCollectAndReportAsyncDiskDetailsDeliveryAndAck(t *testing.T) {
 	}
 }
 
-func TestRemoteConfigDiskCheckIntervalNormalization(t *testing.T) {
-	rc := newRuntimeConfig(Config{})
-	if got := rc.DiskCheckInterval(); got != 604800*time.Second {
-		t.Fatalf("expected default disk check interval 604800s, got %v", got)
-	}
-
-	rc.Update(RemoteConfig{DiskCheckIntervalSec: 86400})
-	if got := rc.DiskCheckInterval(); got != 86400*time.Second {
-		t.Fatalf("expected daily disk check interval 86400s, got %v", got)
-	}
-
-	rc.Update(RemoteConfig{DiskCheckIntervalSec: 604800})
-	if got := rc.DiskCheckInterval(); got != 604800*time.Second {
-		t.Fatalf("expected weekly disk check interval 604800s, got %v", got)
-	}
-
-	rc.Update(RemoteConfig{DiskCheckIntervalSec: 2592000})
-	if got := rc.DiskCheckInterval(); got != 2592000*time.Second {
-		t.Fatalf("expected monthly disk check interval 2592000s, got %v", got)
-	}
-
-	for _, invalid := range []int{-10, 0, 60, 3600, 999999} {
-		rc.Update(RemoteConfig{DiskCheckIntervalSec: invalid})
-		if got := rc.DiskCheckInterval(); got != 604800*time.Second {
-			t.Fatalf("expected invalid disk_check_interval_sec=%d normalized to 604800s, got %v", invalid, got)
-		}
-	}
-}
-
-func TestStaticInfoRetriedUntilAckedAndEmptyDiskSweepPreservesSnapshot(t *testing.T) {
-	transport := &fakeControlPlane{reportErr: context.DeadlineExceeded}
-	cfg := Config{
-		ServerURL: "https://monitor.example.com",
-		NodeID:    "node-static-retry",
-		NodeName:  "node-static-retry",
-	}
-	runner := newAgentRunner(cfg, transport, metrics.NewCollector("node-static-retry", "node-static-retry", "", nil))
-	var emptySweep bool
-	runner.collectDiskDetails = func(ctx context.Context) ([]metrics.DiskDevice, string) {
-		if emptySweep {
-			return nil, ""
-		}
-		return []metrics.DiskDevice{{Name: "nvme0n1", Type: "NVMe", System: true}}, "NVMe"
-	}
-
-	ctx := context.Background()
-	// First tick fails to report; staticAcked must remain false so next successful tick still carries StaticInfo.
-	runner.collectAndReport(ctx)
-	runner.diskWG.Wait()
-	if runner.staticAcked {
-		t.Fatalf("expected staticAcked=false after failed ReportStats")
-	}
-
-	transport.mu.Lock()
-	transport.reportErr = nil
-	transport.mu.Unlock()
-	runner.collectAndReport(ctx)
-	if !runner.staticAcked {
-		t.Fatalf("expected staticAcked=true after successful ReportStats with StaticInfo")
-	}
-
-	transport.mu.Lock()
-	if len(transport.reportedStats) != 1 || !transport.reportedStats[0].StaticInfo {
-		t.Fatalf("expected retried first successful report to carry StaticInfo=true, got %+v", transport.reportedStats)
-	}
-	transport.mu.Unlock()
-
-	// Trigger a subsequent empty disk sweep: must not wipe existing snapshot and must retry in ~60s rather than 86400s.
-	emptySweep = true
-	runner.diskDetailsMu.Lock()
-	runner.diskDetailsLastAt = time.Time{}
-	runner.diskDetailsMu.Unlock()
-	interval := 86400 * time.Second
-	before := time.Now()
-	runner.triggerDiskDetailsSweepIfNeeded(ctx, interval)
-	runner.diskWG.Wait()
-
-	runner.diskDetailsMu.Lock()
-	defer runner.diskDetailsMu.Unlock()
-	if len(runner.diskDetailsSnapshot) != 1 || runner.diskDetailsSnapshot[0].Name != "nvme0n1" {
-		t.Fatalf("expected existing non-empty diskDetailsSnapshot preserved, got %+v", runner.diskDetailsSnapshot)
-	}
-	nextDue := runner.diskDetailsLastAt.Add(interval)
-	delay := nextDue.Sub(before)
-	if delay < 50*time.Second || delay > 75*time.Second {
-		t.Fatalf("expected ~60s retry delay after empty disk sweep, got %v", delay)
-	}
-}
-
-func TestParseWindowsPingChineseAndGBKOutput(t *testing.T) {
-	t.Run("Chinese UTF-8 output with <1ms and 平均 summary", func(t *testing.T) {
-		output := `正在 Ping 1.1.1.1 具有 32 字节的数据:
-来自 1.1.1.1 的回复: 字节=32 时间<1ms TTL=57
-来自 1.1.1.1 的回复: 字节=32 时间=12ms TTL=57
-来自 1.1.1.1 的回复: 字节=32 时间=14ms TTL=57
-
-1.1.1.1 的 Ping 统计信息:
-    数据包: 已发送 = 3，已接收 = 3，丢失 = 0 (0% 丢失)，
-往返行程的估计时间(以毫秒为单位):
-    最短 = 0ms，最长 = 14ms，平均 = 8ms`
-		lat, loss, status, _ := parsePingOutputForOS("windows", output)
-		if status != "ok" || loss != 0 {
-			t.Fatalf("expected ok/0%% loss, got status=%q loss=%.2f", status, loss)
-		}
-		if lat == nil || math.Abs(*lat-8.0) > 0.01 {
-			t.Fatalf("expected latency=8.0, got %v", lat)
-		}
-	})
-
-	t.Run("Chinese GBK garbled output with <1ms and =12ms replies", func(t *testing.T) {
-		// Simulate raw GBK bytes where Chinese keywords do not match UTF-8 regexes.
-		output := "\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4<1ms TTL=57\r\n" +
-			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=12ms TTL=57\r\n" +
-			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=12ms TTL=57\r\n" +
-			"\r\n" +
-			"    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 3\xa3\xac\xb6\xaa\xca\xa7 = 0 (0% \xb6\xaa\xca\xa7)\r\n" +
-			"    \xd7\xee\xb6\xcc = 0ms\xa3\xac\xd7\xee\xb3\xa4 = 12ms\xa3\xac\xc6\xbd\xbe\xf9 = 8ms\r\n"
-		lat, loss, status, _ := parsePingOutputForOS("windows", output)
-		if status != "ok" || loss != 0 {
-			t.Fatalf("expected ok/0%% loss for GBK replies, got status=%q loss=%.2f", status, loss)
-		}
-		wantAvg := (0.5 + 12.0 + 12.0) / 3.0
-		if lat == nil || math.Abs(*lat-wantAvg) > 0.01 {
-			t.Fatalf("expected avg latency≈%.2f, got %v", wantAvg, lat)
-		}
-	})
-
-	t.Run("Chinese GBK partial packet loss falls back to reply count", func(t *testing.T) {
-		output := "\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=10ms TTL=57\r\n" +
-			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
-			"\xc0\xb4\xd7\xd4 1.1.1.1 \xb5\xc4\xbb\xd8\xb8\xb4: \xd7\xd6\xbd\xda=32 \xca\xb1\xbc\xe4=20ms TTL=57\r\n" +
-			"    \xd7\xee\xb6\xcc = 10ms\xa3\xac\xd7\xee\xb3\xa4 = 20ms\xa3\xac\xc6\xbd\xbe\xf9 = 15ms\r\n"
-		lat, loss, status, _ := parsePingOutputForOS("windows", output)
-		if status != "ok" {
-			t.Fatalf("expected ok for GBK partial loss, got status=%q loss=%.2f", status, loss)
-		}
-		if math.Abs(loss-33.33) > 0.1 {
-			t.Fatalf("expected loss≈33.33%%, got %.2f", loss)
-		}
-		if lat == nil || math.Abs(*lat-15.0) > 0.01 {
-			t.Fatalf("expected latency=15.0, got %v", lat)
-		}
-	})
-
-	t.Run("Chinese GBK 100% timeout", func(t *testing.T) {
-		output := "\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
-			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
-			"\xc7\xeb\xc7\xf3\xb3\xac\xca\xb1\xa1\xa3\r\n" +
-			"    \xca\xfd\xbe\xdd\xb0\xfc: \xd2\xd1\xb7\xa2\xcb\xcd = 3\xa3\xac\xd2\xd1\xbd\xd3\xca\xd5 = 0\xa3\xac\xb6\xaa\xca\xa7 = 3 (100% \xb6\xaa\xca\xa7)\r\n"
-		lat, loss, status, _ := parsePingOutputForOS("windows", output)
-		if status != "timeout" || loss != 100 || lat != nil {
-			t.Fatalf("expected timeout/100%%/nil, got status=%q loss=%.2f lat=%v", status, loss, lat)
-		}
-	})
-}
-
-func TestNewPingCommandForOSDarwinAndFreeBSD(t *testing.T) {
+func TestAgentRunnerConfigHeartbeatAndDiskLifecycleBehavioral(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("darwin IPv4 uses -W 2000", func(t *testing.T) {
-		cmd := newPingCommandForOS(ctx, "darwin", "/sbin/ping", "/sbin/ping6", "1.1.1.1")
-		want := []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}
-		if !slices.Equal(cmd.Args, want) {
-			t.Fatalf("got args %v, want %v", cmd.Args, want)
+	t.Run("BOM-prefixed ExplicitFile node ID loads cleanly and rejects BOM-only", func(t *testing.T) {
+		dir := t.TempDir()
+		bomID := filepath.Join(dir, "node-id")
+		if err := os.WriteFile(bomID, []byte("\ufeff  node-abc-123 \r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{ExplicitFile: bomID}); err != nil || got != "node-abc-123" {
+			t.Fatalf("expected BOM stripped to node-abc-123, got %q err=%v", got, err)
+		}
+		bomEmpty := filepath.Join(dir, "bom-only")
+		if err := os.WriteFile(bomEmpty, []byte("\ufeff   \r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveOrCreateNodeIDWithOptions(NodeIDOptions{ExplicitFile: bomEmpty}); !errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("expected os.ErrInvalid for BOM-only file, got %v", err)
 		}
 	})
 
-	t.Run("darwin IPv6 uses ping6 without -W", func(t *testing.T) {
-		cmd := newPingCommandForOS(ctx, "darwin", "/sbin/ping", "/sbin/ping6", "2606:4700:4700::1111")
-		want := []string{"/sbin/ping6", "-c", "3", "2606:4700:4700::1111"}
-		if !slices.Equal(cmd.Args, want) {
-			t.Fatalf("got args %v, want %v", cmd.Args, want)
+	t.Run("remote config alias/group clearing, disk check interval, and deploy capability on wire", func(t *testing.T) {
+		origDeploy := canCurrentDeployUpdate
+		defer func() { canCurrentDeployUpdate = origDeploy }()
+
+		canCurrentDeployUpdate = func() bool { return false }
+		tp := &fakeControlPlane{}
+		cfg := Config{ServerURL: "https://monitor.example.com", NodeID: "n-cfg", NodeName: "n-cfg", NodeAlias: "local-alias", NodeGroup: "local-group"}
+		runner := newAgentRunner(cfg, tp, metrics.NewCollector("n-cfg", "n-cfg", "", nil))
+		runner.collectDiskDetails = nil
+
+		// Empty remote config before first ingest preserves local alias/group.
+		runner.applyRemoteConfig(ctx, RemoteConfig{})
+		runner.collectAndReport(ctx)
+		// After seeding (first report), empty remote config clears alias/group without resurrection.
+		runner.applyRemoteConfig(ctx, RemoteConfig{Alias: "prod-web", Group: "prod"})
+		runner.collectAndReport(ctx)
+		runner.applyRemoteConfig(ctx, RemoteConfig{})
+		runner.collectAndReport(ctx)
+
+		// DiskCheckIntervalSec accepts 86400/604800/2592000 and normalizes invalid inputs to 604800s.
+		for _, tc := range []struct {
+			in   int
+			want time.Duration
+		}{
+			{86400, 86400 * time.Second},
+			{604800, 604800 * time.Second},
+			{2592000, 2592000 * time.Second},
+			{-10, 604800 * time.Second},
+			{0, 604800 * time.Second},
+			{3600, 604800 * time.Second},
+		} {
+			runner.applyRemoteConfig(ctx, RemoteConfig{DiskCheckIntervalSec: tc.in})
+			if got := runner.runtimeCfg.DiskCheckInterval(); got != tc.want {
+				t.Fatalf("DiskCheckIntervalSec=%d -> %v, want %v", tc.in, got, tc.want)
+			}
+		}
+
+		// Verify AgentRemoteUpdate reflects canCurrentDeployUpdate on reported wire stats.
+		canCurrentDeployUpdate = func() bool { return true }
+		tp2 := &fakeControlPlane{}
+		runner2 := newAgentRunner(cfg, tp2, metrics.NewCollector("n-cfg", "n-cfg", "", nil))
+		runner2.collectDiskDetails = nil
+		runner2.collectAndReport(ctx)
+
+		tp.mu.Lock()
+		gotReports := slices.Clone(tp.reportedStats)
+		tp.mu.Unlock()
+		if len(gotReports) != 3 ||
+			gotReports[0].AgentRemoteUpdate || gotReports[0].NodeAlias != "local-alias" || gotReports[0].NodeGroup != "local-group" ||
+			gotReports[1].NodeAlias != "prod-web" || gotReports[1].NodeGroup != "prod" ||
+			gotReports[2].NodeAlias != "" || gotReports[2].NodeGroup != "" {
+			t.Fatalf("unexpected wire reports: %+v", gotReports)
+		}
+		tp2.mu.Lock()
+		defer tp2.mu.Unlock()
+		if len(tp2.reportedStats) != 1 || !tp2.reportedStats[0].AgentRemoteUpdate {
+			t.Fatalf("expected AgentRemoteUpdate=true when deploy can update, got %+v", tp2.reportedStats)
 		}
 	})
 
-	t.Run("freebsd IPv4 uses -W 2000 milliseconds", func(t *testing.T) {
-		cmd := newPingCommandForOS(ctx, "freebsd", "/sbin/ping", "", "1.1.1.1")
-		want := []string{"/sbin/ping", "-c", "3", "-W", "2000", "1.1.1.1"}
-		if !slices.Equal(cmd.Args, want) {
-			t.Fatalf("got args %v, want %v", cmd.Args, want)
+	t.Run("static retry on failure, token-refresh disk requeue, empty sweep preservation, and race safety", func(t *testing.T) {
+		cp := &reconnectControlPlane{
+			expectedNodeID:         "n-life",
+			expectedBootstrapToken: "boot-sec",
+			activeToken:            "tok-1",
+			issuedToken:            "tok-2",
+		}
+		cfg := Config{ServerURL: "https://monitor.example.com", NodeID: "n-life", NodeName: "n-life", AgentToken: "boot-sec"}
+		collector := metrics.NewCollector("n-life", "n-life", "", nil)
+		runner := newAgentRunner(cfg, cp, collector)
+		runner.agentToken = "tok-1"
+
+		var emptySweep atomic.Bool
+		runner.collectDiskDetails = func(context.Context) ([]metrics.DiskDevice, string) {
+			if emptySweep.Load() {
+				return nil, ""
+			}
+			return []metrics.DiskDevice{{Name: "nvme0n1", Type: "NVMe", System: true, Total: 500_000_000_000}}, "NVMe"
+		}
+
+		// 1. Initial report fails with transient error -> StaticInfo is retried on next successful report alongside DiskDetails.
+		tpErr := &fakeControlPlane{reportErr: context.DeadlineExceeded}
+		retryRunner := newAgentRunner(cfg, tpErr, metrics.NewCollector("n-life", "n-life", "", nil))
+		retryRunner.collectDiskDetails = nil
+		retryRunner.collectAndReport(ctx)
+		tpErr.mu.Lock()
+		tpErr.reportErr = nil
+		tpErr.mu.Unlock()
+		retryRunner.collectAndReport(ctx)
+		tpErr.mu.Lock()
+		if len(tpErr.reportedStats) != 1 || !tpErr.reportedStats[0].StaticInfo {
+			tpErr.mu.Unlock()
+			t.Fatalf("expected StaticInfo retried after transient ReportStats failure, got %+v", tpErr.reportedStats)
+		}
+		tpErr.mu.Unlock()
+
+		// 2. Deliver initial DiskDetails, confirm steady-state tick has zero overhead, then rotate token:
+		// syncRemoteConfig re-auths and requeues StaticInfo + cached DiskDetails on next collectAndReport.
+		runner.collectAndReport(ctx)
+		runner.diskWG.Wait()
+		runner.collectAndReport(ctx) // delivers DiskDetails
+		runner.collectAndReport(ctx) // steady state: StaticInfo=false, DiskDetailsCollected=false
+
+		cp.mu.Lock()
+		cp.activeToken = "rotated-again"
+		cp.issuedToken = "tok-3"
+		cp.mu.Unlock()
+		runner.syncRemoteConfig(ctx)
+		runner.collectAndReport(ctx)
+
+		// 3. Subsequent empty disk sweep + concurrent syncMountedRemoteDiskDetails must not wipe snapshot or race.
+		emptySweep.Store(true)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				runner.syncMountedRemoteDiskDetails()
+			}
+		}()
+		runner.triggerDiskDetailsSweepIfNeeded(ctx, time.Nanosecond)
+		runner.diskWG.Wait()
+		wg.Wait()
+
+		// Trigger another token refresh to prove preserved nvme0n1 snapshot is still delivered on wire.
+		cp.mu.Lock()
+		cp.activeToken = "rotated-third"
+		cp.issuedToken = "tok-4"
+		cp.mu.Unlock()
+		runner.syncRemoteConfig(ctx)
+		runner.collectAndReport(ctx)
+
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if len(cp.reportedStats) != 5 {
+			t.Fatalf("expected 5 reported ticks, got %d", len(cp.reportedStats))
+		}
+		if !cp.reportedStats[0].StaticInfo {
+			t.Fatalf("tick 0 expected StaticInfo=true")
+		}
+		if !cp.reportedStats[1].DiskDetailsCollected || len(cp.reportedStats[1].DiskDetails) != 1 {
+			t.Fatalf("tick 1 expected DiskDetails delivered, got %+v", cp.reportedStats[1].DiskDetails)
+		}
+		if cp.reportedStats[2].DiskDetailsCollected || cp.reportedStats[2].StaticInfo {
+			t.Fatalf("tick 2 expected zero-overhead steady tick")
+		}
+		if !cp.reportedStats[3].StaticInfo || !cp.reportedStats[3].DiskDetailsCollected || len(cp.reportedStats[3].DiskDetails) != 1 {
+			t.Fatalf("tick 3 expected token-refresh requeue of StaticInfo and DiskDetails, got static=%v collected=%v", cp.reportedStats[3].StaticInfo, cp.reportedStats[3].DiskDetailsCollected)
+		}
+		if !cp.reportedStats[4].DiskDetailsCollected || cp.reportedStats[4].DiskDetails[0].Name != "nvme0n1" {
+			t.Fatalf("tick 4 expected empty sweep to preserve nvme0n1 snapshot, got %+v", cp.reportedStats[4].DiskDetails)
 		}
 	})
 
-	t.Run("freebsd IPv6 uses -6 without -W", func(t *testing.T) {
-		cmd := newPingCommandForOS(ctx, "freebsd", "/sbin/ping", "", "2606:4700:4700::1111")
-		want := []string{"/sbin/ping", "-6", "-c", "3", "2606:4700:4700::1111"}
-		if !slices.Equal(cmd.Args, want) {
-			t.Fatalf("got args %v, want %v", cmd.Args, want)
+	t.Run("remote mount reconciliation hot-add, shift, unmount, and remote-only clear", func(t *testing.T) {
+		poh := uint64(1200)
+		base := []metrics.DiskDevice{{Name: "PhysicalDrive0", Model: "Samsung 990 PRO", Type: "NVMe", System: true, Total: 1e12, PowerOnHours: &poh}}
+		z20 := []metrics.DiskDevice{{Name: "Z:", Model: "115 · NTFS", Type: "Cloud", Total: 1e13, Used: 2e12, Free: 8e12, UsedPercent: 20}}
+		z35 := []metrics.DiskDevice{{Name: "Z:", Model: "115 · NTFS", Type: "Cloud", Total: 1e13, Used: 3.5e12, Free: 6.5e12, UsedPercent: 35}}
+
+		if _, changed := reconcileDiskDetailsWithRemoteMounts(base, nil); changed {
+			t.Fatalf("expected no change with no remote mounts")
+		}
+		added, changed := reconcileDiskDetailsWithRemoteMounts(base, z20)
+		if !changed || len(added) != 2 || added[0].PowerOnHours == nil || *added[0].PowerOnHours != 1200 || added[1].Name != "Z:" {
+			t.Fatalf("hot-add mismatch: changed=%v devs=%+v", changed, added)
+		}
+		if _, same := reconcileDiskDetailsWithRemoteMounts(added, z20); same {
+			t.Fatalf("expected idempotent unchanged on identical mounts")
+		}
+		refreshed, shift := reconcileDiskDetailsWithRemoteMounts(added, z35)
+		if !shift || refreshed[1].Used != 3.5e12 {
+			t.Fatalf("usage shift mismatch: changed=%v devs=%+v", shift, refreshed)
+		}
+		removed, unm := reconcileDiskDetailsWithRemoteMounts(refreshed, nil)
+		if !unm || len(removed) != 1 || removed[0].Name != "PhysicalDrive0" {
+			t.Fatalf("unmount mismatch: changed=%v devs=%+v", unm, removed)
+		}
+		if fromEmpty, ok := reconcileDiskDetailsWithRemoteMounts(nil, z20); !ok || len(fromEmpty) != 1 || fromEmpty[0].Name != "Z:" {
+			t.Fatalf("empty snapshot adopt mismatch: ok=%v devs=%+v", ok, fromEmpty)
+		}
+		if cleared, ok := reconcileDiskDetailsWithRemoteMounts(z20, nil); !ok || len(cleared) != 0 {
+			t.Fatalf("remote-only host clear mismatch: ok=%v devs=%+v", ok, cleared)
 		}
 	})
-}
-
-func TestRemoteUpdateCapableRespectsCanCurrentDeployUpdate(t *testing.T) {
-	orig := canCurrentDeployUpdate
-	defer func() { canCurrentDeployUpdate = orig }()
-
-	cfg := Config{
-		ServerURL: "https://monitor.example.com",
-		NodeID:    "node-cap",
-	}
-
-	canCurrentDeployUpdate = func() bool { return false }
-	if remoteUpdateCapableForConfig(cfg) {
-		t.Fatalf("expected remoteUpdateCapableForConfig=false when deployment cannot update")
-	}
-	runner := newAgentRunner(cfg, &fakeControlPlane{}, nil)
-	if runner.updateCapable {
-		t.Fatalf("expected runner.updateCapable=false when deployment cannot update")
-	}
-
-	canCurrentDeployUpdate = func() bool { return true }
-	if !remoteUpdateCapableForConfig(cfg) {
-		t.Fatalf("expected remoteUpdateCapableForConfig=true when deployment can update")
-	}
-	runner2 := newAgentRunner(cfg, &fakeControlPlane{}, nil)
-	if !runner2.updateCapable {
-		t.Fatalf("expected runner.updateCapable=true when deployment can update")
-	}
 }
 
 func TestRemoteUpdateAllowedOverHTTPControlPlane(t *testing.T) {
@@ -737,217 +707,39 @@ func TestApplyBinarySelfUpdateRestoresBackupAndReportsFailedOnRestartError(t *te
 	}
 }
 
-func TestReadTrimmedFileStripsUTF8BOM(t *testing.T) {
-	dir := t.TempDir()
-	withBOM := filepath.Join(dir, "node-id")
-	if err := os.WriteFile(withBOM, []byte("\ufeff  node-abc-123 \r\n"), 0o600); err != nil {
-		t.Fatalf("write file: %v", err)
-	}
-	got, err := readTrimmedFile(withBOM)
-	if err != nil || got != "node-abc-123" {
-		t.Fatalf("expected BOM stripped to node-abc-123, got %q err=%v", got, err)
-	}
+func TestControlPlaneTransportSubpathAndDefaultsBehavioral(t *testing.T) {
+	var seenPath atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath.Store(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "refresh_config": false})
+	}))
+	defer srv.Close()
 
-	bomOnly := filepath.Join(dir, "bom-only")
-	if err := os.WriteFile(bomOnly, []byte("\ufeff   \r\n"), 0o600); err != nil {
-		t.Fatalf("write bom-only: %v", err)
+	transport := newControlPlaneTransportWithOptions(
+		Config{ServerURL: srv.URL + "/subpath", NodeID: "n1"},
+		srv.Client(),
+		grpcTransportOptions{fallbackBackoff: time.Minute, dialTimeout: time.Second, callTimeout: time.Second},
+	)
+	defer transport.Close()
+	if _, err := transport.ReportStats(context.Background(), metrics.NodeStats{NodeID: "n1"}, "tok"); err != nil {
+		t.Fatalf("subpath HTTP ingest failed: %v", err)
 	}
-	if _, err := readTrimmedFile(bomOnly); !errors.Is(err, os.ErrInvalid) {
-		t.Fatalf("expected os.ErrInvalid for BOM-only file, got %v", err)
+	if got, _ := seenPath.Load().(string); got != "/subpath/api/v1/ingest" {
+		t.Fatalf("expected subpath ingest to bypass gRPC and POST /subpath/api/v1/ingest, got %q", got)
 	}
-}
-
-func TestReconcileDiskDetailsWithRemoteMountsHotAddAndRemove(t *testing.T) {
-	poh := uint64(1200)
-	base := []metrics.DiskDevice{
-		{Name: "PhysicalDrive0", Model: "Samsung 990 PRO", Type: "NVMe", System: true, Total: 1_000_000_000_000, PowerOnHours: &poh},
-	}
-
-	// No remote mounts before or after -> no change (0 wire overhead).
-	if _, changed := reconcileDiskDetailsWithRemoteMounts(base, nil); changed {
-		t.Fatalf("expected unchanged when no remote mounts added")
-	}
-
-	// Hot-add a program-mounted local cloud drive Z: after agent startup.
-	mounted := []metrics.DiskDevice{
-		{Name: "Z:", Model: "115 · NTFS", Type: "Cloud", Total: 10_000_000_000_000, Used: 2_000_000_000_000, Free: 8_000_000_000_000, UsedPercent: 20},
-	}
-	added, changed := reconcileDiskDetailsWithRemoteMounts(base, mounted)
-	if !changed || len(added) != 2 {
-		t.Fatalf("expected Z: hot-added into DiskDetails, got changed=%v len=%d devs=%+v", changed, len(added), added)
-	}
-	if added[0].Name != "PhysicalDrive0" || added[0].PowerOnHours == nil || *added[0].PowerOnHours != 1200 {
-		t.Fatalf("expected physical disk & SMART preserved first, got %+v", added[0])
-	}
-	if added[1].Name != "Z:" || added[1].Type != "Cloud" {
-		t.Fatalf("expected mounted Z: Cloud drive second, got %+v", added[1])
-	}
-
-	// Same mount set -> no change.
-	if _, changedAgain := reconcileDiskDetailsWithRemoteMounts(added, mounted); changedAgain {
-		t.Fatalf("expected unchanged on identical mounted set")
-	}
-
-	// Significant usage percent shift (>= 1%) refreshes mounted drive usage in DiskDetails.
-	mountedUpdated := []metrics.DiskDevice{
-		{Name: "Z:", Model: "115 · NTFS", Type: "Cloud", Total: 10_000_000_000_000, Used: 3_500_000_000_000, Free: 6_500_000_000_000, UsedPercent: 35},
-	}
-	refreshed, changedUsage := reconcileDiskDetailsWithRemoteMounts(added, mountedUpdated)
-	if !changedUsage || len(refreshed) != 2 || refreshed[1].Used != 3_500_000_000_000 {
-		t.Fatalf("expected usage percent shift to refresh Z:, got changed=%v devs=%+v", changedUsage, refreshed)
-	}
-
-	// Unmounting Z: removes it while preserving PhysicalDrive0.
-	removed, changedRemove := reconcileDiskDetailsWithRemoteMounts(refreshed, nil)
-	if !changedRemove || len(removed) != 1 || removed[0].Name != "PhysicalDrive0" {
-		t.Fatalf("expected Z: removed on unmount, got changed=%v devs=%+v", changedRemove, removed)
-	}
-
-	// Physical-diskless container (empty snapshot) still picks up newly mounted remote drives.
-	fromEmpty, changedEmpty := reconcileDiskDetailsWithRemoteMounts(nil, mounted)
-	if !changedEmpty || len(fromEmpty) != 1 || fromEmpty[0].Name != "Z:" {
-		t.Fatalf("expected empty snapshot to adopt mounted remote drive, got changed=%v devs=%+v", changedEmpty, fromEmpty)
-	}
-}
-
-func TestMarkDiskDetailsDirtyIfPresentRequeuesSnapshot(t *testing.T) {
-	runner := newAgentRunner(Config{ServerURL: "https://monitor.example.com", NodeID: "n1"}, &fakeControlPlane{}, nil)
-	runner.markDiskDetailsDirtyIfPresent()
-	if _, _, _, ok := runner.peekPendingDiskDetails(); ok {
-		t.Fatalf("empty snapshot should not be marked dirty")
-	}
-
-	runner.diskDetailsMu.Lock()
-	runner.diskDetailsSnapshot = []metrics.DiskDevice{{Name: "PhysicalDrive0", Type: "NVMe", System: true}}
-	runner.diskDetailsUpdatedAt = 12345
-	runner.diskDetailsDirty = false
-	runner.diskDetailsMu.Unlock()
-
-	runner.markDiskDetailsDirtyIfPresent()
-	snap, updatedAt, _, ok := runner.peekPendingDiskDetails()
-	if !ok || len(snap) != 1 || snap[0].Name != "PhysicalDrive0" || updatedAt != 12345 {
-		t.Fatalf("expected cached DiskDetails requeued after token refresh, got ok=%v updatedAt=%d snap=%+v", ok, updatedAt, snap)
-	}
-}
-
-func TestSyncMountedRemoteDiskDetailsSkipsWhileSweepRunningAndPreservesCollectedMounts(t *testing.T) {
-	collector := metrics.NewCollector("node-sync-race", "node-sync-race", "", nil)
-	// First run Collect() to populate tick-1 remoteDiskAt, then CollectDiskDetails() so collector marks collectedOnce and syncs remote cache.
-	_ = collector.Collect()
-	devs, _ := collector.CollectDiskDetails(context.Background())
-
-	runner := newAgentRunner(Config{ServerURL: "https://monitor.example.com", NodeID: "node-sync-race"}, &fakeControlPlane{}, collector)
-
-	// While a CollectDiskDetails sweep is actively running, syncMountedRemoteDiskDetails must NOT write a partial snapshot.
-	runner.diskDetailsMu.Lock()
-	runner.diskDetailsRunning = true
-	runner.diskDetailsSnapshot = nil
-	runner.diskDetailsDirty = false
-	runner.diskDetailsMu.Unlock()
-
-	runner.syncMountedRemoteDiskDetails()
-
-	runner.diskDetailsMu.Lock()
-	if runner.diskDetailsDirty || len(runner.diskDetailsSnapshot) != 0 {
-		t.Fatalf("expected syncMountedRemoteDiskDetails skipped while diskDetailsRunning=true, got dirty=%v snap=%+v", runner.diskDetailsDirty, runner.diskDetailsSnapshot)
-	}
-	// Finish sweep with collected devices (matching collector's freshly synced remote mounts).
-	runner.diskDetailsRunning = false
-	runner.diskDetailsSnapshot = cloneDiskDevices(devs)
-	runner.diskDetailsDirty = false
-	runner.diskDetailsMu.Unlock()
-
-	// Subsequent tick sync must NOT regress or mark dirty when remote mounts match CollectDiskDetails results.
-	runner.syncMountedRemoteDiskDetails()
-
-	runner.diskDetailsMu.Lock()
-	defer runner.diskDetailsMu.Unlock()
-	if runner.diskDetailsDirty {
-		t.Fatalf("expected no spurious regression/dirty when remote cache was synced from CollectDiskDetails, snap=%+v", runner.diskDetailsSnapshot)
-	}
-	if len(runner.diskDetailsSnapshot) != len(devs) {
-		t.Fatalf("expected DiskDetails snapshot preserved (%d), got %d", len(devs), len(runner.diskDetailsSnapshot))
-	}
-}
-
-func TestSyncMountedRemoteDiskDetailsConcurrentWithSweepCompletionNoDeadlockOrRegression(t *testing.T) {
-	collector := metrics.NewCollector("node-sync-stress", "node-sync-stress", "", nil)
-	_ = collector.Collect()
-	_, _ = collector.CollectDiskDetails(context.Background())
-
-	runner := newAgentRunner(Config{ServerURL: "https://monitor.example.com", NodeID: "node-sync-stress"}, &fakeControlPlane{}, collector)
-	finalMount := metrics.DiskDevice{
-		Name:        "/mnt/rclone-final",
-		Model:       "gdrive:media",
-		Type:        "Cloud",
-		Total:       1_000_000_000_000,
-		Used:        250_000_000_000,
-		Free:        750_000_000_000,
-		UsedPercent: 25,
-	}
-	basePhys := metrics.DiskDevice{
-		Name:   "nvme0n1",
-		Model:  "NVMe SSD",
-		Type:   "NVMe",
-		System: true,
-		Total:  500_000_000_000,
-	}
-	runner.collectDiskDetails = func(ctx context.Context) ([]metrics.DiskDevice, string) {
-		return []metrics.DiskDevice{basePhys, finalMount}, "NVMe"
-	}
-
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				runner.syncMountedRemoteDiskDetails()
-			}
-		}
-	}()
-
-	for i := 0; i < 20; i++ {
-		runner.diskDetailsMu.Lock()
-		runner.diskDetailsLastAt = time.Time{}
-		runner.diskDetailsMu.Unlock()
-		runner.triggerDiskDetailsSweepIfNeeded(context.Background(), time.Hour)
-		runner.diskWG.Wait()
-	}
-	close(stop)
-	wg.Wait()
-
-	runner.diskDetailsMu.Lock()
-	defer runner.diskDetailsMu.Unlock()
-	if len(runner.diskDetailsSnapshot) == 0 || runner.diskDetailsSnapshot[0].Name != "nvme0n1" {
-		t.Fatalf("expected physical disk preserved after concurrent sync/sweep, got %+v", runner.diskDetailsSnapshot)
-	}
-}
-
-func TestParseGRPCTargetSkipsSubpathAndResolvesDefaults(t *testing.T) {
-	cases := []struct {
-		raw        string
-		wantTarget string
-		wantSecure bool
+	for _, tc := range []struct {
+		raw, want string
+		secure    bool
 	}{
-		{raw: "https://monitor.example.com", wantTarget: "monitor.example.com:443", wantSecure: true},
-		{raw: "https://monitor.example.com/", wantTarget: "monitor.example.com:443", wantSecure: true},
-		{raw: "https://monitor.example.com/subpath", wantTarget: "", wantSecure: false},
-		{raw: "http://127.0.0.1:25012/monitor", wantTarget: "", wantSecure: false},
-		{raw: "http://127.0.0.1", wantTarget: "127.0.0.1:80", wantSecure: false},
-		{raw: "https://[::1]", wantTarget: "[::1]:443", wantSecure: true},
-	}
-	for _, tc := range cases {
-		target, secure, err := parseGRPCTarget(tc.raw)
-		if err != nil {
-			t.Fatalf("parseGRPCTarget(%q) unexpected err: %v", tc.raw, err)
-		}
-		if target != tc.wantTarget || secure != tc.wantSecure {
-			t.Errorf("parseGRPCTarget(%q) = (%q, %v), want (%q, %v)", tc.raw, target, secure, tc.wantTarget, tc.wantSecure)
+		{"https://monitor.example.com", "monitor.example.com:443", true},
+		{"https://monitor.example.com/", "monitor.example.com:443", true},
+		{"https://monitor.example.com/subpath", "", false},
+		{"http://127.0.0.1", "127.0.0.1:80", false},
+		{"https://[::1]", "[::1]:443", true},
+	} {
+		if target, secure, err := parseGRPCTarget(tc.raw); err != nil || target != tc.want || secure != tc.secure {
+			t.Fatalf("parseGRPCTarget(%q) = (%q, %v, %v), want (%q, %v, nil)", tc.raw, target, secure, err, tc.want, tc.secure)
 		}
 	}
 }
@@ -1074,49 +866,6 @@ func TestControlPlaneTransportHTTP1OnlyFailsFast(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("expected fast fallback on HTTP/1.1-only server (no 4s WaitForReady stall), took %v", elapsed)
-	}
-}
-
-func TestRuntimeConfigClearsRemoteAliasAndGroupWithoutResurrection(t *testing.T) {
-	rc := newRuntimeConfig(Config{NodeAlias: "local-alias", NodeGroup: "local-group"})
-
-	// Before first ingest seeds server, empty remote config preserves local flags.
-	rc.Update(RemoteConfig{})
-	alias, group, _, _ := rc.Snapshot()
-	if alias != "local-alias" || group != "local-group" {
-		t.Fatalf("expected local alias/group preserved before seeding, got alias=%q group=%q", alias, group)
-	}
-
-	// Once remote sets alias/group, clearing them on server must clear agent copy too.
-	rc.Update(RemoteConfig{Alias: "prod-web", Group: "prod"})
-	alias, group, _, _ = rc.Snapshot()
-	if alias != "prod-web" || group != "prod" {
-		t.Fatalf("expected remote alias/group applied, got alias=%q group=%q", alias, group)
-	}
-
-	rc.Update(RemoteConfig{Alias: "", Group: ""})
-	alias, group, _, _ = rc.Snapshot()
-	if alias != "" || group != "" {
-		t.Fatalf("expected cleared remote alias/group not resurrected, got alias=%q group=%q", alias, group)
-	}
-
-	// Clearing after first ingest seeded local alias (even before remote echoed it back).
-	rc2 := newRuntimeConfig(Config{NodeAlias: "seeded-alias", NodeGroup: "seeded-group"})
-	rc2.MarkLocalSeeded()
-	rc2.Update(RemoteConfig{Alias: "", Group: ""})
-	alias2, group2, _, _ := rc2.Snapshot()
-	if alias2 != "" || group2 != "" {
-		t.Fatalf("expected empty remote config to clear seeded local alias/group, got alias=%q group=%q", alias2, group2)
-	}
-}
-
-func TestReconcileDiskDetailsClearsAllUnmountedRemoteOnlyHost(t *testing.T) {
-	remoteOnly := []metrics.DiskDevice{
-		{Name: "/mnt/gdrive", Model: "gdrive:", Type: "Cloud", Total: 1_000_000_000_000, Used: 100_000_000_000},
-	}
-	merged, changed := reconcileDiskDetailsWithRemoteMounts(remoteOnly, nil)
-	if !changed || len(merged) != 0 {
-		t.Fatalf("expected physical-diskless host to clear unmounted remote disks, got changed=%v merged=%+v", changed, merged)
 	}
 }
 

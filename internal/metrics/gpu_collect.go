@@ -260,9 +260,6 @@ func (c *Collector) collectWindowsGPUs(now time.Time, nvidiaPath string, include
 	}
 	return mergeWindowsAndNVIDIAGPUs(c.winGPUAdapters, c.winGPUDynamic, nvGPUs, includeStatic), nil
 }
-func collectLinuxSysfsGPUs(hostRoot string, includeStatic bool) ([]GPUInfo, error) {
-	return collectLinuxSysfsGPUsWithOptions(hostRoot, includeStatic, true)
-}
 func collectLinuxSysfsGPUsWithOptions(hostRoot string, includeStatic, includeNVIDIA bool) ([]GPUInfo, error) {
 	drmDir := hostSysPath(hostRoot, "class", "drm")
 	var cards []string

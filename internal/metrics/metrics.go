@@ -728,14 +728,6 @@ func (c *Collector) accumulateNetCounters(netCounters []gnet.IOCountersStat, rea
 	c.monotonicSent, c.monotonicRecv, c.prevPerNet = saturatingAddUint64(c.monotonicSent, txDelta), saturatingAddUint64(c.monotonicRecv, rxDelta), curPerNet
 	return c.monotonicSent, c.monotonicRecv, txDelta, rxDelta
 }
-func sumNetCounters(stats []gnet.IOCountersStat, filter map[string]struct{}) (total gnet.IOCountersStat) {
-	for _, s := range stats {
-		if shouldCollectInterface(s.Name, filter) {
-			total.BytesSent, total.BytesRecv = total.BytesSent+s.BytesSent, total.BytesRecv+s.BytesRecv
-		}
-	}
-	return total
-}
 func isIndexedInterfaceName(lower, prefix string) bool {
 	rest, ok := strings.CutPrefix(lower, prefix)
 	return ok && len(rest) > 0 && leadingDigits(rest) == len(rest)
@@ -804,9 +796,6 @@ func (c *Collector) resolveNetFilterAt(now time.Time, netCounters []gnet.IOCount
 	}
 	c.netFilterCache.val, c.netFilterCache.at = buildDefaultInterfaceFilterWithExclude(netCounters, readMaster, c.isAggregatingMaster, readLower, c.shouldExcludeLinuxInterface), now
 	return c.netFilterCache.val
-}
-func buildDefaultInterfaceFilter(stats []gnet.IOCountersStat, readMaster func(string) string, isAggMaster func(string) bool, readLower func(string) string) map[string]struct{} {
-	return buildDefaultInterfaceFilterWithExclude(stats, readMaster, isAggMaster, readLower, nil)
 }
 func buildDefaultInterfaceFilterWithExclude(stats []gnet.IOCountersStat, readMaster func(string) string, isAggMaster func(string) bool, readLower func(string) string, shouldExclude func(string, map[string]struct{}) bool) map[string]struct{} {
 	if len(stats) == 0 {
@@ -1357,7 +1346,6 @@ func parseMountFile(path string, isMountInfo bool) ([]hostMount, error) {
 	})
 	return mounts, err
 }
-func parseMountInfoFile(path string) ([]hostMount, error) { return parseMountFile(path, true) }
 func decodeMountField(value string) string {
 	if !strings.ContainsRune(value, '\\') {
 		return value
