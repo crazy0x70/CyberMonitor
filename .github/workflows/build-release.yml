@@ -118,7 +118,7 @@ jobs:
 
       - name: Package synced admin assets
         run: |
-          tar -czf admin-web-sync.tar.gz -C internal/server/web dist/admin
+          tar -czf admin-web-sync.tar.gz -C internal/server/web dist/admin dist/public
 
       - name: Save synced admin assets cache
         uses: actions/cache/save@v6
@@ -242,6 +242,9 @@ jobs:
           mkdir -p internal/server/web
           tar -xzf admin-web-sync.tar.gz -C internal/server/web
           test -f internal/server/web/dist/admin/index.html
+          test -s internal/server/web/dist/public/assets/monitor.js
+          test -s internal/server/web/dist/public/assets/theme.js
+          test -s internal/server/web/dist/public/assets/styles.css
 
       - name: Build server binaries
         env:
@@ -445,8 +448,8 @@ jobs:
       - name: Prepare release files and checksums
         run: |
           find release -type f -name "cyber-monitor-*" ! -name "*.exe" -exec chmod +x {} \;
-          tar -czf release/web-dist.tar.gz -C internal/server/web public dist/admin
-          (cd internal/server/web && zip -qr ../../../release/web-dist.zip public dist/admin)
+          tar -czf release/web-dist.tar.gz -C internal/server/web public dist/public dist/admin
+          (cd internal/server/web && zip -qr ../../../release/web-dist.zip public dist/public dist/admin)
           (cd release && sha256sum * > SHA256SUMS)
           ls -lh release/
 

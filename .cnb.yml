@@ -15,6 +15,9 @@
             npm --prefix internal/server/web/admin ci --no-audit --no-fund
             npm --prefix internal/server/web/admin run build:admin
             test -f internal/server/web/dist/admin/index.html
+            test -s internal/server/web/dist/public/assets/monitor.js
+            test -s internal/server/web/dist/public/assets/theme.js
+            test -s internal/server/web/dist/public/assets/styles.css
 
         - name: build-binaries
           image: golang:latest
@@ -33,6 +36,9 @@
             LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildTime=${BUILD_TIME}"
 
             test -f internal/server/web/dist/admin/index.html
+            test -s internal/server/web/dist/public/assets/monitor.js
+            test -s internal/server/web/dist/public/assets/theme.js
+            test -s internal/server/web/dist/public/assets/styles.css
             rm -rf release docker-release
             mkdir -p release docker-release
 
@@ -98,7 +104,7 @@
             cp release/cyber-monitor-server-linux-amd64 release/cyber-monitor-agent-linux-amd64 docker-release/
             chmod +x docker-release/cyber-monitor-*
 
-            tar -czf release/web-dist.tar.gz -C internal/server/web public dist/admin
+            tar -czf release/web-dist.tar.gz -C internal/server/web public dist/public dist/admin
 
             tmpdir="$(mktemp -d)"
             cat > "${tmpdir}/packzip.go" <<'GOEOF'
@@ -162,7 +168,7 @@
             	}
             }
             GOEOF
-            go run "${tmpdir}/packzip.go" release/web-dist.zip internal/server/web public dist/admin
+            go run "${tmpdir}/packzip.go" release/web-dist.zip internal/server/web public dist/public dist/admin
             rm -rf "${tmpdir}"
 
             (cd release && sha256sum * > SHA256SUMS)
@@ -285,6 +291,9 @@
             npm --prefix internal/server/web/admin ci --no-audit --no-fund
             npm --prefix internal/server/web/admin run build:admin
             test -f internal/server/web/dist/admin/index.html
+            test -s internal/server/web/dist/public/assets/monitor.js
+            test -s internal/server/web/dist/public/assets/theme.js
+            test -s internal/server/web/dist/public/assets/styles.css
 
         - name: build-arm64-binaries
           image: golang:latest

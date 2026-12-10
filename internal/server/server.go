@@ -99,7 +99,7 @@ const (
 	agentUpdateQueueQueued                                     = agentUpdateQueueStatus("queued")
 )
 
-//go:embed web/public/* web/public/assets/* web/dist/admin/* web/dist/admin/assets/*
+//go:embed web/public/index.html web/public/assets/*.woff2 web/public/assets/*.txt web/public/assets/*.svg web/dist/public/assets/* web/dist/admin/* web/dist/admin/assets/*
 var webFS embed.FS
 var (
 	loginGlobalAttemptLimit, reportLogger = 30, log.New(io.Discard, "", log.LstdFlags)
@@ -142,6 +142,10 @@ var (
 	}
 	scReservedGroups, scOK = map[string]struct{}{"全部": {}, "ALL": {}, "C&R": {}}, map[string]string{"status": "ok"}
 	scHashedAdminAsset     = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
+	scSharedFontAssets     = []string{"inter-latin.woff2", "geist-mono-latin.woff2"}
+	scSharedLicenseAssets  = []string{"inter-OFL.txt", "geist-OFL.txt"}
+	scBuiltPublicAssets    = []string{"monitor.js", "theme.js", "styles.css"}
+	scGzipAssetCache       sync.Map
 	scPublicIndexHTML      = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/public/index.html")) })
 	scAdminIndexHTML       = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/dist/admin/index.html")) })
 	scJSONContentType      = []string{"application/json; charset=utf-8"}
@@ -1089,15 +1093,51 @@ func wrapDataPathError(act, p string, err error) error {
 }
 func normalizeDiskCheckIntervalSec(s int) int { return scIf(s == 86400 || s == 2592000, s, 604800) }
 func verifyEmbeddedWebAssets() error {
-	for _, it := range [][2]string{{"web/public/index.html", "web/public/assets"}, {"web/dist/admin/index.html", "web/dist/admin/assets"}} {
-		data, err := webFS.ReadFile(it[0])
+	for _, it := range []struct {
+		page string
+		dirs []string
+	}{
+		{"web/public/index.html", []string{"web/dist/public/assets", "web/public/assets"}},
+		{"web/dist/admin/index.html", []string{"web/dist/admin/assets"}},
+	} {
+		data, err := webFS.ReadFile(it.page)
 		if err != nil {
-			return fmt.Errorf("读取内嵌页面 %s 失败: %w", it[0], err)
+			return fmt.Errorf("读取内嵌页面 %s 失败: %w", it.page, err)
 		}
 		for _, ref := range webAssetRefPattern.FindAllStringSubmatch(string(data), -1) {
-			if _, err := webFS.Open(path.Join(it[1], ref[1])); err != nil {
-				return fmt.Errorf("内嵌前端资源缺失: %s 引用的 assets/%s 不存在，dist 构建不完整（重新执行 npm run build:admin 后再编译）", it[0], ref[1])
+			found := false
+			for _, dir := range it.dirs {
+				if _, err := webFS.Open(path.Join(dir, ref[1])); err == nil {
+					found = true
+					break
+				}
 			}
+			if !found {
+				return fmt.Errorf("内嵌前端资源缺失: %s 引用的 assets/%s 不存在，dist 构建不完整（重新执行 npm run build:admin 后再编译）", it.page, ref[1])
+			}
+		}
+	}
+	for _, name := range scBuiltPublicAssets {
+		data, err := webFS.ReadFile(path.Join("web/dist/public/assets", name))
+		if err != nil || len(data) == 0 {
+			return fmt.Errorf("内嵌公开页压缩资源缺失: web/dist/public/assets/%s 不存在或为空（重新执行 npm run build:admin 后再编译）", name)
+		}
+	}
+	for _, name := range append(slices.Clone(scSharedFontAssets), scSharedLicenseAssets...) {
+		if _, err := webFS.Open(path.Join("web/public/assets", name)); err != nil {
+			return fmt.Errorf("内嵌共享静态资源缺失: web/public/assets/%s 不存在", name)
+		}
+	}
+	if entries, err := webFS.ReadDir("web/dist/admin/assets"); err == nil {
+		for _, e := range entries {
+			if ext := strings.ToLower(path.Ext(e.Name())); !e.IsDir() && (ext == ".woff2" || ext == ".woff") {
+				return fmt.Errorf("检测到重复内嵌字体资源: web/dist/admin/assets/%s", e.Name())
+			}
+		}
+	}
+	for _, lic := range scSharedLicenseAssets {
+		if _, err := webFS.Open(path.Join("web/dist/admin", lic)); err == nil {
+			return fmt.Errorf("检测到重复内嵌字体协议文件: web/dist/admin/%s", lic)
 		}
 	}
 	return nil
@@ -6366,18 +6406,37 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	}
 	publicMux.HandleFunc("/ws", wsHandler(scIf(splitMode, 0, 2)))
 	scWhen(splitMode, func() { adminMux.HandleFunc("/ws", wsHandler(1)) })
-	assetsRoot, err1 := fs.Sub(webRoot, "public/assets")
-	adminDistRoot, err2 := fs.Sub(webRoot, "dist/admin")
-	if err = cmp.Or(err1, err2); err != nil {
+	publicStaticRoot, err1 := fs.Sub(webRoot, "public/assets")
+	publicDistRoot, err2 := fs.Sub(webRoot, "dist/public/assets")
+	adminDistRoot, err3 := fs.Sub(webRoot, "dist/admin")
+	if err = cmp.Or(err1, err2, err3); err != nil {
 		return publicMux, adminMux, err
 	}
-	assetsHandler := http.StripPrefix("/assets/", scWithEmbeddedAssetCache(assetsRoot, func(rel string) string {
+	publicCC := func(rel string) string {
 		ext := strings.ToLower(path.Ext(rel))
-		return scIf(ext == ".woff2" || ext == ".woff", "public, max-age=604800", "no-cache")
-	}, http.FileServer(http.FS(assetsRoot))))
-	adminDistFS := scWithEmbeddedAssetCache(adminDistRoot, func(rel string) string {
-		return scIf(scHashedAdminAsset.MatchString(rel), "private, max-age=31536000, immutable", "no-cache")
-	}, http.FileServer(http.FS(adminDistRoot)))
+		return scIf(ext == ".woff2" || ext == ".woff", "public, max-age=31536000, immutable", "public, max-age=0, must-revalidate")
+	}
+	publicAssets := map[string]*scEmbeddedAsset{}
+	scLoadEmbeddedAssets(publicStaticRoot, publicCC, publicAssets)
+	scLoadEmbeddedAssets(publicDistRoot, publicCC, publicAssets)
+	adminCC := func(rel string) string {
+		ext := strings.ToLower(path.Ext(rel))
+		return scIf(scHashedAdminAsset.MatchString(rel) || ext == ".woff2" || ext == ".woff", "public, max-age=31536000, immutable", "public, max-age=0, must-revalidate")
+	}
+	adminAssets := map[string]*scEmbeddedAsset{}
+	scLoadEmbeddedAssets(adminDistRoot, adminCC, adminAssets)
+	for _, font := range scSharedFontAssets {
+		if entry, ok := publicAssets[font]; ok {
+			adminAssets["assets/"+font] = entry
+		}
+	}
+	for _, lic := range scSharedLicenseAssets {
+		if entry, ok := publicAssets[lic]; ok {
+			adminAssets[lic] = entry
+		}
+	}
+	assetsHandler := http.StripPrefix("/assets/", scServeEmbeddedAssets(publicAssets, publicStaticRoot, nil))
+	adminDistFS := scServeEmbeddedAssets(adminAssets, adminDistRoot, http.FileServer(http.FS(adminDistRoot)))
 	regBoth("/assets/", assetsHandler.ServeHTTP)
 	scWhen(!splitMode, func() {
 		publicMux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
@@ -6453,42 +6512,151 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	})
 	return publicMux, adminMux, nil
 }
-func scWithEmbeddedAssetCache(root fs.FS, ccFor func(string) string, next http.Handler) http.Handler {
-	assets := map[string][2]string{}
-	if root != nil {
-		_ = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, err error) error {
-			if cleaned := strings.TrimPrefix(path.Clean("/"+rel), "/"); err == nil && !d.IsDir() && cleaned != "" && !strings.EqualFold(path.Ext(cleaned), ".html") {
-				if data, err := fs.ReadFile(root, rel); err == nil {
-					sum := sha256.Sum256(data)
-					assets[cleaned] = [2]string{fmt.Sprintf(`W/"%x"`, sum[:8]), ccFor(cleaned)}
+type scEmbeddedAsset struct {
+	data, gzipData           []byte
+	contentType, etag, cache string
+}
+
+func scEmbeddedAssetContentType(rel string) string {
+	ext := strings.ToLower(path.Ext(rel))
+	switch ext {
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".ico":
+		return "image/x-icon"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	default:
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			return ct
+		}
+		return "application/octet-stream"
+	}
+}
+
+func scIsCompressibleAssetType(ct string) bool {
+	base, _, _ := strings.Cut(ct, ";")
+	return slices.Contains([]string{"text/css", "text/javascript", "application/javascript", "application/json", "image/svg+xml", "text/plain"}, scLow(base))
+}
+
+func scPrecompressedGzip(sum [32]byte, data []byte) []byte {
+	if v, ok := scGzipAssetCache.Load(sum); ok {
+		return v.([]byte)
+	}
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err == nil {
+		_, err = gz.Write(data)
+		if closeErr := gz.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	var out []byte
+	if err == nil && buf.Len() > 0 && buf.Len() < len(data) {
+		out = buf.Bytes()
+	}
+	actual, _ := scGzipAssetCache.LoadOrStore(sum, out)
+	return actual.([]byte)
+}
+
+func scEnsureVary(h http.Header, token string) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(scTrim(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
+}
+
+func scLoadEmbeddedAssets(root fs.FS, ccFor func(string) string, dst map[string]*scEmbeddedAsset) {
+	if root == nil {
+		return
+	}
+	_ = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, err error) error {
+		if cleaned := strings.TrimPrefix(path.Clean("/"+rel), "/"); err == nil && !d.IsDir() && cleaned != "" && !strings.EqualFold(path.Ext(cleaned), ".html") {
+			if data, err := fs.ReadFile(root, rel); err == nil {
+				sum := sha256.Sum256(data)
+				ct := scEmbeddedAssetContentType(cleaned)
+				var gz []byte
+				if len(data) >= 1024 && scIsCompressibleAssetType(ct) {
+					gz = scPrecompressedGzip(sum, data)
+				}
+				dst[cleaned] = &scEmbeddedAsset{
+					data:        data,
+					gzipData:    gz,
+					contentType: ct,
+					etag:        fmt.Sprintf(`W/"%x"`, sum[:8]),
+					cache:       ccFor(cleaned),
 				}
 			}
-			return nil
-		})
-	}
+		}
+		return nil
+	})
+}
+
+func scServeEmbeddedAssets(assets map[string]*scEmbeddedAsset, fallbackRoot fs.FS, fallback http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rel := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
-		meta, ok := assets[rel]
+		entry, ok := assets[rel]
 		if !ok {
 			w.Header().Set("Cache-Control", "no-store")
-			if rel != "" && root != nil && errors.Is(scSecond(fs.Stat(root, rel)), fs.ErrNotExist) {
+			if fallback == nil || (rel != "" && fallbackRoot != nil && errors.Is(scSecond(fs.Stat(fallbackRoot, rel)), fs.ErrNotExist)) {
 				http.NotFound(w, r)
 				return
 			}
-			next.ServeHTTP(w, r)
+			fallback.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", meta[1])
-		w.Header().Set("ETag", meta[0])
-		if hdr, target := scTrim(r.Header.Get("If-None-Match")), strings.TrimPrefix(scTrim(meta[0]), "W/"); (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.Header.Get("Range") == "" && hdr != "" && target != "" &&
-			slices.ContainsFunc(strings.Split(hdr, ","), func(p string) bool {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		hdr := w.Header()
+		hdr.Set("Cache-Control", entry.cache)
+		hdr.Set("ETag", entry.etag)
+		if len(entry.gzipData) > 0 {
+			scEnsureVary(hdr, "Accept-Encoding")
+		}
+		if inm, target := scTrim(r.Header.Get("If-None-Match")), strings.TrimPrefix(scTrim(entry.etag), "W/"); r.Header.Get("Range") == "" && inm != "" && target != "" &&
+			slices.ContainsFunc(strings.Split(inm, ","), func(p string) bool {
 				c := scTrim(p)
 				return c == "*" || (c != "" && strings.TrimPrefix(c, "W/") == target)
 			}) {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		next.ServeHTTP(w, r)
+		hdr.Set("Content-Type", entry.contentType)
+		if r.Header.Get("Range") != "" {
+			http.ServeContent(w, r, path.Base(rel), time.Time{}, bytes.NewReader(entry.data))
+			return
+		}
+		body := entry.data
+		if len(entry.gzipData) > 0 && acceptsGzip(r) {
+			hdr.Set("Content-Encoding", "gzip")
+			body = entry.gzipData
+		}
+		hdr.Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(body)
+		}
 	})
 }
 func scIf[T any](cond bool, a, b T) T {

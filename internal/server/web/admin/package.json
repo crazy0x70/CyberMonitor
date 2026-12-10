@@ -9,7 +9,7 @@
     "build": "vite build",
     "build:admin": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf ../dist/admin",
+    "clean": "rm -rf ../dist/admin ../dist/public",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

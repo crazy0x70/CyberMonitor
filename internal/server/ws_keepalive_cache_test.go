@@ -599,7 +599,7 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		}
 	}
 
-	// 2. Public unhashed JS/CSS: no-cache + weak ETag -> 304 Not Modified on If-None-Match (even with gzip).
+	// 2. Public unhashed JS/CSS: public, max-age=0, must-revalidate + weak ETag -> 304 Not Modified on If-None-Match (even with gzip).
 	for _, assetPath := range []string{"/assets/monitor.js", "/assets/styles.css", "/assets/theme.js"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, assetPath, nil)
@@ -608,8 +608,8 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s expected 200, got %d", assetPath, rec.Code)
 		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
-			t.Fatalf("GET %s expected Cache-Control=no-cache, got %q", assetPath, cc)
+		if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=0, must-revalidate" {
+			t.Fatalf("GET %s expected Cache-Control='public, max-age=0, must-revalidate', got %q", assetPath, cc)
 		}
 		etag := rec.Header().Get("ETag")
 		if !strings.HasPrefix(etag, `W/"`) {
@@ -641,14 +641,17 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		}
 	}
 
-	// 3. Public woff2 font: public, max-age=604800 + ETag -> 304.
+	// 3. Public woff2 font: public, max-age=31536000, immutable + ETag -> 304.
 	recFont := httptest.NewRecorder()
 	handler.ServeHTTP(recFont, httptest.NewRequest(http.MethodGet, "/assets/inter-latin.woff2", nil))
 	if recFont.Code != http.StatusOK {
 		t.Fatalf("GET font expected 200, got %d", recFont.Code)
 	}
-	if cc := recFont.Header().Get("Cache-Control"); cc != "public, max-age=604800" {
-		t.Fatalf("GET font expected Cache-Control='public, max-age=604800', got %q", cc)
+	if cc := recFont.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET font expected Cache-Control='public, max-age=31536000, immutable', got %q", cc)
+	}
+	if ct := recFont.Header().Get("Content-Type"); ct != "font/woff2" {
+		t.Fatalf("GET font expected Content-Type='font/woff2', got %q", ct)
 	}
 	if etag := recFont.Header().Get("ETag"); !strings.HasPrefix(etag, `W/"`) {
 		t.Fatalf("GET font expected weak ETag, got %q", etag)
@@ -662,7 +665,7 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		}
 	}
 
-	// 4. Admin content-hashed Vite asset: private, max-age=31536000, immutable + ETag -> 304.
+	// 4. Admin content-hashed Vite asset: public, max-age=31536000, immutable + ETag -> 304.
 	adminAssetURL := "/admin/assets/" + hashedJS
 	recAdminAsset := httptest.NewRecorder()
 	reqAdminAsset := httptest.NewRequest(http.MethodGet, adminAssetURL, nil)
@@ -671,8 +674,8 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 	if recAdminAsset.Code != http.StatusOK {
 		t.Fatalf("GET %s expected 200, got %d", adminAssetURL, recAdminAsset.Code)
 	}
-	if cc := recAdminAsset.Header().Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
-		t.Fatalf("GET %s expected immutable private cache header, got %q", adminAssetURL, cc)
+	if cc := recAdminAsset.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET %s expected immutable cache header, got %q", adminAssetURL, cc)
 	}
 	if etag := recAdminAsset.Header().Get("ETag"); !strings.HasPrefix(etag, `W/"`) {
 		t.Fatalf("GET %s expected weak ETag, got %q", adminAssetURL, etag)
@@ -686,11 +689,11 @@ func TestEmbeddedStaticAssetCachingAndRevalidation(t *testing.T) {
 		}
 	}
 
-	// 5. Admin non-hashed text file stays no-cache + ETag; /admin/index.html stays no-store; 404 stays no-store without ETag.
+	// 5. Admin non-hashed text file stays public revalidated + ETag; /admin/index.html stays no-store; 404 stays no-store without ETag.
 	recLicense := httptest.NewRecorder()
 	handler.ServeHTTP(recLicense, httptest.NewRequest(http.MethodGet, "/admin/geist-OFL.txt", nil))
-	if recLicense.Code != http.StatusOK || recLicense.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("GET /admin/geist-OFL.txt expected 200 no-cache, got %d cc=%q", recLicense.Code, recLicense.Header().Get("Cache-Control"))
+	if recLicense.Code != http.StatusOK || recLicense.Header().Get("Cache-Control") != "public, max-age=0, must-revalidate" {
+		t.Fatalf("GET /admin/geist-OFL.txt expected 200 public revalidated, got %d cc=%q", recLicense.Code, recLicense.Header().Get("Cache-Control"))
 	}
 
 	recAdminIndex := httptest.NewRecorder()

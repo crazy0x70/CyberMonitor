@@ -33,6 +33,12 @@ RUN set -eu; \
         missing=1; \
       fi; \
     done; \
+    for pub in monitor.js theme.js styles.css; do \
+      if [ ! -s "internal/server/web/dist/public/assets/$pub" ]; then \
+        echo "Missing public asset: internal/server/web/dist/public/assets/$pub (dist build incomplete, re-run build:admin)" >&2; \
+        missing=1; \
+      fi; \
+    done; \
     test "$missing" -eq 0
 RUN set -eux; \
   export GOOS=${TARGETOS}; \
