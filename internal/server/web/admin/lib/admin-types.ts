@@ -157,7 +157,7 @@ export interface AlertRule {
 
 // SettingsView.alert_rule_status 的条目：某规则当前处于 FIRING 状态的节点数
 // （运行时聚合，只读，不参与保存）。
-export interface AlertRuleStatusView {
+interface AlertRuleStatusView {
   firing: number;
 }
 
@@ -315,7 +315,7 @@ interface DiskPartition {
   used_percent: number;
 }
 
-export interface DiskDeviceView {
+interface DiskDeviceView {
   name: string;
   model?: string;
   type?: string;
@@ -517,7 +517,7 @@ export interface SystemStatusView {
 
 // F7 探测总览（GET /api/v1/admin/probes/overview?range=1h|24h）：服务端跨节点按探测
 // 目标聚合的窗口统计；无有效延迟 / 丢包样本时对应字段为 null。
-export interface ProbeTargetOverview {
+interface ProbeTargetOverview {
   name?: string;
   type?: string;
   host?: string;

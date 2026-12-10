@@ -3,19 +3,16 @@ import { Label, LayerCard } from "@cloudflare/kumo";
 
 import { cn } from "@/lib/utils";
 
-export const adminGroupedCardClass =
-  "rounded-lg bg-kumo-base shadow-xs ring ring-kumo-line";
-
-export const adminGroupedCardTitleClass =
+const adminGroupedCardTitleClass =
   "text-xs font-medium tracking-wide text-kumo-subtle";
 
 export const adminGroupedCardRowClass =
   "relative min-h-[52px] px-4 py-3 [&:not(:last-child)]:after:absolute [&:not(:last-child)]:after:bottom-0 [&:not(:last-child)]:after:left-4 [&:not(:last-child)]:after:right-0 [&:not(:last-child)]:after:h-px [&:not(:last-child)]:after:bg-kumo-hairline [&:not(:last-child)]:after:content-['']";
 
-export const adminGroupedRowLabelClass =
+const adminGroupedRowLabelClass =
   "text-sm font-medium leading-5 text-kumo-default";
 
-export const adminGroupedRowHintClass =
+const adminGroupedRowHintClass =
   "mt-0.5 text-xs leading-relaxed text-kumo-subtle";
 
 export function AdminGroupedCard({

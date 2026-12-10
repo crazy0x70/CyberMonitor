@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 
 type BaseInputProps = Omit<ComponentProps<typeof Input>, "type">;
 
-export interface SensitiveInputProps extends BaseInputProps {
+interface SensitiveInputProps extends BaseInputProps {
   value?: string;
   onValueChange?: (value: string) => void;
 }

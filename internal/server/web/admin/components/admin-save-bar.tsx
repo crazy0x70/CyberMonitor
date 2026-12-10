@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Button, Dialog, LayerCard } from "@cloudflare/kumo";
+import { Button, LayerCard } from "@cloudflare/kumo";
 
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
 
@@ -43,42 +44,24 @@ export function AdminSaveBar({
         有未保存的修改
       </span>
       <div className="flex shrink-0 items-center gap-2">
-        <Dialog.Root role="alertdialog" open={discardOpen} onOpenChange={setDiscardOpen}>
-          <Dialog.Trigger
-            render={(props) => (
-              <Button {...props} variant="ghost" disabled={saving}>
-                放弃修改
-              </Button>
-            )}
-          />
-          <Dialog className="p-6">
-            <Dialog.Title className="text-base font-semibold text-kumo-default">
-              放弃未保存的修改？
-            </Dialog.Title>
-            <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
-              本页所有未保存的修改将丢失，恢复为当前已保存的配置。
-            </Dialog.Description>
-            <div className="mt-6 flex items-center justify-end gap-2">
-              <Dialog.Close
-                render={(props) => (
-                  <Button variant="secondary" {...props}>
-                    继续编辑
-                  </Button>
-                )}
-              />
-              <Button
-                variant="destructive"
-                onClick={() => {
-                  setDiscardOpen(false);
-                  onDiscard();
-                  toast.success("已放弃修改");
-                }}
-              >
-                放弃修改
-              </Button>
-            </div>
-          </Dialog>
-        </Dialog.Root>
+        <AdminConfirmDialog
+          open={discardOpen}
+          onOpenChange={setDiscardOpen}
+          trigger={(props) => (
+            <Button {...props} variant="ghost" disabled={saving}>
+              放弃修改
+            </Button>
+          )}
+          title="放弃未保存的修改？"
+          description="本页所有未保存的修改将丢失，恢复为当前已保存的配置。"
+          cancelLabel="继续编辑"
+          confirmLabel="放弃修改"
+          onConfirm={() => {
+            setDiscardOpen(false);
+            onDiscard();
+            toast.success("已放弃修改");
+          }}
+        />
         <Button
           variant="primary"
           loading={saving}

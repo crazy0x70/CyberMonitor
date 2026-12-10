@@ -1,6 +1,6 @@
 import type { AdminPage } from "@/lib/admin-format";
 
-export type AdminSectionItem = { id: string; label: string };
+type AdminSectionItem = { id: string; label: string };
 
 // 设置类页面分区的唯一定义（evolution_log.md 第 4 节最终版菜单）：
 // 侧栏二级导航与页面内单分区视图共用这一份，勿在页面里另写一份。

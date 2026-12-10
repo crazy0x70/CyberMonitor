@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
 import { AdminDataTable, type AdminDataTableColumn } from "@/components/admin-data-table";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminKVField } from "@/components/admin-kv-field";
@@ -10,7 +11,6 @@ import {
   Badge,
   Banner,
   Button,
-  Dialog,
   Input,
   Select,
   Tabs,
@@ -44,6 +44,7 @@ import {
   adminHelpTextClass,
   adminPageShellClass,
 } from "@/lib/admin-ui";
+import { isAmbiguousIPv4LiteralHost } from "@/lib/basic-settings-validation";
 import { cn } from "@/lib/utils";
 
 const MAX_TCP_PORT = 65535;
@@ -255,34 +256,7 @@ function toFormState(item?: TestCatalogItem): ProbeFormState {
 }
 
 const STRICT_IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const IPV4_LITERAL_PART_RE = /^(0x[0-9a-f]+|\d+)$/;
 const IPV6_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
-
-function isAmbiguousIPv4LiteralHost(value: string) {
-  const trimmed = value.replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "").toLowerCase();
-  if (!trimmed || trimmed.includes(":")) {
-    return false;
-  }
-  const parts = trimmed.split(".");
-  if (parts.length > 4) {
-    return false;
-  }
-  if (!parts.every((part) => IPV4_LITERAL_PART_RE.test(part))) {
-    return false;
-  }
-  if (parts.length !== 4) {
-    return true;
-  }
-  return parts.some((part) => {
-    if (part.startsWith("0x")) {
-      return true;
-    }
-    if (part.length > 1 && part.startsWith("0")) {
-      return true;
-    }
-    return Number(part) > 255 || String(Number(part)) !== part;
-  });
-}
 
 function isValidIPv6(value: string) {
   if (!/^[0-9a-fA-F:.]+$/.test(value) || !value.includes(":")) {
@@ -911,8 +885,7 @@ export default function ProbeSettings({
         footer={
           <div className="flex flex-wrap items-center justify-between gap-2">
             {editingUid !== null ? (
-              <Dialog.Root
-                role="alertdialog"
+              <AdminConfirmDialog
                 open={pendingDeleteUid !== null}
                 onOpenChange={(open) => {
                   if (!open) {
@@ -923,49 +896,29 @@ export default function ProbeSettings({
                     setPendingDeleteUid(editingUid);
                   }
                 }}
-              >
-                <Dialog.Trigger
-                  render={(props) => (
-                    <Button
-                      {...props}
-                      type="button"
-                      variant="secondary-destructive"
-                      icon={<TrashIcon className="size-4" aria-hidden="true" />}
-                      className="min-w-[92px] justify-center px-4"
-                      disabled={isBusy}
-                    >
-                      删除
-                    </Button>
-                  )}
-                />
-                <Dialog className="p-6">
-                  <Dialog.Title className="text-base font-semibold text-kumo-default">
-                    确认删除探测目标？
-                  </Dialog.Title>
-                  <div className="mt-6 flex items-center justify-end gap-2">
-                    <Dialog.Close
-                      render={(props) => (
-                        <Button variant="secondary" {...props}>
-                          取消
-                        </Button>
-                      )}
-                    />
-                    <Button
-                      variant="destructive"
-                      disabled={isBusy}
-                      onClick={() => {
-                        if (pendingDeleteUid !== null) {
-                          handleDelete(pendingDeleteUid);
-                        }
-                        clearPendingDelete();
-                        closeDrawer();
-                      }}
-                    >
-                      确认删除
-                    </Button>
-                  </div>
-                </Dialog>
-              </Dialog.Root>
+                trigger={(props) => (
+                  <Button
+                    {...props}
+                    type="button"
+                    variant="secondary-destructive"
+                    icon={<TrashIcon className="size-4" aria-hidden="true" />}
+                    className="min-w-[92px] justify-center px-4"
+                    disabled={isBusy}
+                  >
+                    删除
+                  </Button>
+                )}
+                title="确认删除探测目标？"
+                confirmLabel="确认删除"
+                confirmDisabled={isBusy}
+                onConfirm={() => {
+                  if (pendingDeleteUid !== null) {
+                    handleDelete(pendingDeleteUid);
+                  }
+                  clearPendingDelete();
+                  closeDrawer();
+                }}
+              />
             ) : (
               <span />
             )}

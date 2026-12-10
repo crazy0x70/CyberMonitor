@@ -19,7 +19,7 @@ import {
 } from "@/components/admin-section-panel";
 import { useAsyncAction } from "@/lib/admin-hooks";
 import { previewAlertRule } from "@/lib/admin-api";
-import { cn } from "@/lib/utils";
+import { cn, focusFieldElement } from "@/lib/utils";
 import {
   adminDrawerSectionTitleClass,
   adminFieldErrorClass,
@@ -58,7 +58,7 @@ import {
 // 则不显示删除按钮（内置 offline 规则不传）。
 // =====================================================================
 
-export type AlertRuleDrawerProps = {
+type AlertRuleDrawerProps = {
   open: boolean;
   rule: AlertRuleDraft; // 编辑对象（新建时为预设草稿）
   isNew: boolean;
@@ -205,23 +205,6 @@ export function AlertRuleDrawer({
 
   const clearErrorField = (field: string) => {
     setErrors((current) => (current[field] ? { ...current, [field]: "" } : current));
-  };
-
-  // 抽屉（Sheet portal）挂载可能晚于渲染：双 rAF 后再聚焦校验出错的字段，
-  // 仍未挂载时再补一次 120ms 定时重试。
-  const focusFieldElement = (elementId: string, attempt = 0) => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const element = document.getElementById(elementId);
-        if (element instanceof HTMLElement) {
-          element.focus();
-          return;
-        }
-        if (attempt < 1) {
-          window.setTimeout(() => focusFieldElement(elementId, attempt + 1), 120);
-        }
-      });
-    });
   };
 
   // 抽屉内校验失败时的统一呈现：写入错误并聚焦第一个出错字段。

@@ -16,7 +16,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { Badge, Button, Dialog, Input, LayerCard } from "@cloudflare/kumo";
+import { Badge, Button, Input, LayerCard } from "@cloudflare/kumo";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -28,6 +28,7 @@ import {
 } from "@phosphor-icons/react";
 import { AdminPageHeader } from "@/components/admin-page-header";
 import { AdminPanel } from "@/components/admin-panel";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminKVField } from "@/components/admin-kv-field";
@@ -1061,46 +1062,25 @@ export default function GroupManagement({
           description={`分组 · 第 ${editingGroupIndex + 1} 位 / 共 ${draftTree.length} 个`}
           footer={
             <div className="flex items-center justify-between gap-2">
-              <Dialog.Root
-                role="alertdialog"
+              <AdminConfirmDialog
                 open={deleteGroupOpen}
                 onOpenChange={setDeleteGroupOpen}
-              >
-                <Dialog.Trigger
-                  render={(props) => (
-                    <Button
-                      {...props}
-                      variant="secondary-destructive"
-                      shape="square"
-                      icon={TrashIcon}
-                      disabled={isBusy}
-                      type="button"
-                      aria-label="删除分组"
-                    />
-                  )}
-                />
-                <Dialog className="p-6">
-                  <Dialog.Title className="text-base font-semibold text-kumo-default">
-                    确认删除分组？
-                  </Dialog.Title>
-                  <div className="mt-6 flex items-center justify-end gap-2">
-                    <Dialog.Close
-                      render={(props) => (
-                        <Button variant="secondary" {...props}>
-                          取消
-                        </Button>
-                      )}
-                    />
-                    <Button
-                      variant="destructive"
-                      disabled={isBusy}
-                      onClick={() => removeGroup(editingGroupIndex)}
-                    >
-                      确认删除
-                    </Button>
-                  </div>
-                </Dialog>
-              </Dialog.Root>
+                trigger={(props) => (
+                  <Button
+                    {...props}
+                    variant="secondary-destructive"
+                    shape="square"
+                    icon={TrashIcon}
+                    disabled={isBusy}
+                    type="button"
+                    aria-label="删除分组"
+                  />
+                )}
+                title="确认删除分组？"
+                confirmLabel="确认删除"
+                confirmDisabled={isBusy}
+                onConfirm={() => removeGroup(editingGroupIndex)}
+              />
               <Button
                 variant="secondary"
                 className="min-w-[84px] justify-center"

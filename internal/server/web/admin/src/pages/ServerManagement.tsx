@@ -4,7 +4,6 @@ import {
   Banner,
   Button,
   Checkbox,
-  Dialog,
   DropdownMenu,
   Input,
   InputGroup,
@@ -37,6 +36,7 @@ import {
   type AdminDataTableColumn,
   adminStatusBadgeClass,
 } from "@/components/admin-data-table";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
 import { AdminInlineCopyText } from "@/components/admin-inline-copy";
@@ -2043,8 +2043,7 @@ export default function ServerManagement({
                 ? `更新中 ${batchUpdateProgress.done}/${batchUpdateProgress.total}`
                 : "全部更新"}
             </Button>
-            <Dialog.Root
-              role="alertdialog"
+            <AdminConfirmDialog
               open={updateAllDialogOpen}
               onOpenChange={(open) => {
                 if (updatingAllAgents && !open) {
@@ -2052,42 +2051,28 @@ export default function ServerManagement({
                 }
                 setUpdateAllDialogOpen(open);
               }}
-            >
-              <Dialog className="z-[60] p-6">
-                <Dialog.Title className="text-base font-semibold text-kumo-default">
-                  {`确认对 ${agentUpdateDispatch.targets.length} 台节点下发 Agent 更新？`}
-                </Dialog.Title>
-                {agentUpdateDispatch.blockedCount > 0 ? (
-                  <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
+              dialogClassName="z-[60]"
+              title={`确认对 ${agentUpdateDispatch.targets.length} 台节点下发 Agent 更新？`}
+              description={
+                agentUpdateDispatch.blockedCount > 0 ? (
+                  <>
                     <span className="block">
                       {`另有 ${agentUpdateDispatch.blockedCount} 台无法远程更新`}
                     </span>
                     <span className="block">{agentUpdateDispatch.blockedSummary}</span>
-                  </Dialog.Description>
-                ) : null}
-                <div className="mt-6 flex items-center justify-end gap-2">
-                  <Dialog.Close
-                    render={(props) => (
-                      <Button variant="secondary" disabled={updatingAllAgents} {...props}>
-                        取消
-                      </Button>
-                    )}
-                  />
-                  <Button
-                    type="button"
-                    variant="primary"
-                    loading={updatingAllAgents}
-                    disabled={updatingAllAgents}
-                    onClick={() => {
-                      setUpdateAllDialogOpen(false);
-                      void handleTriggerAllAgentUpdates();
-                    }}
-                  >
-                    确认下发
-                  </Button>
-                </div>
-              </Dialog>
-            </Dialog.Root>
+                  </>
+                ) : undefined
+              }
+              cancelDisabled={updatingAllAgents}
+              confirmLabel="确认下发"
+              confirmVariant="primary"
+              confirmLoading={updatingAllAgents}
+              confirmDisabled={updatingAllAgents}
+              onConfirm={() => {
+                setUpdateAllDialogOpen(false);
+                void handleTriggerAllAgentUpdates();
+              }}
+            />
           </>
         }
       />
@@ -2324,8 +2309,7 @@ export default function ServerManagement({
         footer={
           editingNode && form ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Dialog.Root
-                role="alertdialog"
+              <AdminConfirmDialog
                 open={deleteDialogOpen}
                 onOpenChange={(open) => {
                   if (deleting && !open) {
@@ -2333,48 +2317,31 @@ export default function ServerManagement({
                   }
                   setDeleteDialogOpen(open);
                 }}
-              >
-                <Dialog.Trigger
-                  render={(props) => (
-                    <Button
-                      {...props}
-                      type="button"
-                      variant="secondary-destructive"
-                      icon={TrashIcon}
-                      loading={deleting}
-                      className="min-w-[92px] justify-center"
-                      disabled={editorInputDisabled}
-                    >
-                      删除节点
-                    </Button>
-                  )}
-                />
-                <Dialog className="z-[60] p-6">
-                  <Dialog.Title className="text-base font-semibold text-kumo-default">
-                    {editingNode
-                      ? `确认删除节点“${resolveNodeName(editingNode)}”？`
-                      : "确认删除节点？"}
-                  </Dialog.Title>
-                  <div className="mt-6 flex items-center justify-end gap-2">
-                    <Dialog.Close
-                      render={(props) => (
-                        <Button variant="secondary" disabled={deleting} {...props}>
-                          取消
-                        </Button>
-                      )}
-                    />
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      loading={deleting}
-                      disabled={deleting || saving || refreshingAgentUpdate || updatingAgent}
-                      onClick={handleDelete}
-                    >
-                      确认删除
-                    </Button>
-                  </div>
-                </Dialog>
-              </Dialog.Root>
+                trigger={(props) => (
+                  <Button
+                    {...props}
+                    type="button"
+                    variant="secondary-destructive"
+                    icon={TrashIcon}
+                    loading={deleting}
+                    className="min-w-[92px] justify-center"
+                    disabled={editorInputDisabled}
+                  >
+                    删除节点
+                  </Button>
+                )}
+                dialogClassName="z-[60]"
+                title={
+                  editingNode
+                    ? `确认删除节点“${resolveNodeName(editingNode)}”？`
+                    : "确认删除节点？"
+                }
+                cancelDisabled={deleting}
+                confirmLabel="确认删除"
+                confirmLoading={deleting}
+                confirmDisabled={deleting || saving || refreshingAgentUpdate || updatingAgent}
+                onConfirm={handleDelete}
+              />
               <div className="ml-auto flex gap-2">
                 <Button
                   type="button"
@@ -3343,52 +3310,26 @@ export default function ServerManagement({
                                 {ruleConditionText(rule)}
                               </span>
                             </span>
-                            <Dialog.Root role="alertdialog">
-                              <Dialog.Trigger
-                                render={(props) => (
-                                  <Button
-                                    {...props}
-                                    type="button"
-                                    variant="ghost"
-                                    shape="circle"
-                                    size="sm"
-                                    icon={TrashIcon}
-                                    aria-label="删除规则"
-                                    className="shrink-0 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger"
-                                    disabled={editorInputDisabled || !form.alertEnabled}
-                                  />
-                                )}
-                              />
-                              <Dialog className="z-[60] p-6">
-                                <Dialog.Title className="text-base font-semibold text-kumo-default">
-                                  {`删除规则『${rule.name.trim() || (rule.metric === OFFLINE_ALERT_RULE_ID ? "节点离线" : "未命名规则")}』？此规则只作用于本节点，删除后不可恢复。`}
-                                </Dialog.Title>
-                                <div className="mt-6 flex items-center justify-end gap-2">
-                                  <Dialog.Close
-                                    render={(props) => (
-                                      <Button variant="secondary" {...props}>
-                                        取消
-                                      </Button>
-                                    )}
-                                  />
-                                  <Dialog.Close
-                                    render={(props) => (
-                                      <Button
-                                        {...props}
-                                        type="button"
-                                        variant="destructive"
-                                        onClick={(event) => {
-                                          removeNodeRuleDraft(rule);
-                                          props.onClick?.(event);
-                                        }}
-                                      >
-                                        确认删除
-                                      </Button>
-                                    )}
-                                  />
-                                </div>
-                              </Dialog>
-                            </Dialog.Root>
+                            <AdminConfirmDialog
+                              trigger={(props) => (
+                                <Button
+                                  {...props}
+                                  type="button"
+                                  variant="ghost"
+                                  shape="circle"
+                                  size="sm"
+                                  icon={TrashIcon}
+                                  aria-label="删除规则"
+                                  className="shrink-0 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger"
+                                  disabled={editorInputDisabled || !form.alertEnabled}
+                                />
+                              )}
+                              dialogClassName="z-[60]"
+                              title={`删除规则『${rule.name.trim() || (rule.metric === OFFLINE_ALERT_RULE_ID ? "节点离线" : "未命名规则")}』？此规则只作用于本节点，删除后不可恢复。`}
+                              confirmLabel="确认删除"
+                              closeOnConfirm
+                              onConfirm={() => removeNodeRuleDraft(rule)}
+                            />
                             <Switch
                               size="sm"
                               aria-label="启用规则"

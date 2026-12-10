@@ -705,15 +705,15 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
     "CPU, memory and network are recorded every 30 seconds per node for the AI operations assistant to analyse history. Changes take effect after saving; shortening retention deletes older data.",
   ],
   [
-    "站点 Icon 需为 http/https 或以 / 开头的相对路径。",
-    "Site icon must be an http/https URL or a relative path starting with /.",
+    "站点 Icon 需为 http/https 或相对路径。",
+    "Site icon must be an http/https URL or a relative path.",
   ],
   ["站点 Icon 不能使用协议相对 URL。", "Site icon cannot use a protocol-relative URL."],
   ["站点 Icon 不能包含路径穿越。", "Site icon cannot contain path traversal."],
   ["站点 Icon 地址格式无效。", "Invalid site icon URL."],
   [
-    "首页背景图需为 http/https 或以 / 开头的相对路径。",
-    "Home background must be an http/https URL or a relative path starting with /.",
+    "首页背景图需为 http/https 或相对路径。",
+    "Home background must be an http/https URL or a relative path.",
   ],
   ["首页背景图不能使用协议相对 URL。", "Home background cannot use a protocol-relative URL."],
   ["首页背景图不能包含路径穿越。", "Home background cannot contain path traversal."],
@@ -823,8 +823,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["云盘", "Cloud"],
   ["管理员账号不能为空。", "Admin username cannot be empty."],
   ["失败次数上限需为大于或等于 0 的整数。", "Failure limit must be an integer greater than or equal to 0."],
-  ["统计窗口需为 1 - 1440 分钟之间的整数。", "Window must be an integer between 1 and 1440 minutes."],
-  ["锁定时长需为 1 - 1440 分钟之间的整数。", "Lock duration must be an integer between 1 and 1440 minutes."],
+  ["统计窗口需为 1 - 43200 分钟之间的整数。", "Window must be an integer between 1 and 43200 minutes."],
+  ["锁定时长需为 1 - 43200 分钟之间的整数。", "Lock duration must be an integer between 1 and 43200 minutes."],
   // 后端 API 错误与状态文案（Turnstile / OAuth / 限流 / 端点 / 更新 / AI / 告警规则 / 通知渠道 / SSRF）
   ["请先完成人机验证", "Complete human verification first"],
   ["Turnstile 校验失败，请稍后重试", "Turnstile verification failed. Try again later."],
@@ -952,8 +952,15 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["复制失败，请手动选择后复制", "Copy failed. Please select and copy manually."],
   ["tls（465）", "tls (465)"],
   ["后台路径不能为空。", "Admin path cannot be empty."],
-  ["后台路径不能包含空格、?、# 或 ..。", "Admin path cannot contain spaces, ?, #, or ..."],
+  [
+    "后台路径不能包含空格、:、\\、?、#、// 或路径穿越。",
+    "Admin path cannot contain spaces, :, \\, ?, #, //, or path traversal.",
+  ],
   ["后台路径不能为根路径 /。", "Admin path cannot be the root path /."],
+  [
+    "后台路径不能与 /api、/assets、/ws 或 /dashboard 冲突。",
+    "Admin path cannot conflict with /api, /assets, /ws, or /dashboard.",
+  ],
   ["启用 GitHub OAuth 时必须填写 Client ID。", "Client ID is required when GitHub OAuth is enabled."],
   ["启用 GitHub OAuth 时必须填写 Client Secret。", "Client Secret is required when GitHub OAuth is enabled."],
   [
@@ -961,8 +968,8 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
     "Specify at least one allowed username, email, or email domain for GitHub OAuth.",
   ],
   [
-    "启用自定义 OIDC 时 Issuer URL 需为有效的 http:// 或 https:// 地址。",
-    "Issuer URL must be a valid http:// or https:// URL when custom OIDC is enabled.",
+    "启用自定义 OIDC 时 Issuer URL 需为有效的公网 https:// 地址（不含查询参数、锚点或认证信息）。",
+    "Issuer URL must be a valid public https:// URL without query parameters, fragments, or credentials when custom OIDC is enabled.",
   ],
   ["启用自定义 OIDC 时必须填写 Client ID。", "Client ID is required when custom OIDC is enabled."],
   ["启用自定义 OIDC 时必须填写 Client Secret。", "Client Secret is required when custom OIDC is enabled."],

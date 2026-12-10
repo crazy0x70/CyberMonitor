@@ -3,7 +3,7 @@ import { LayerCard } from "@cloudflare/kumo";
 
 import { cn } from "@/lib/utils";
 
-export type AdminMetricItem = {
+type AdminMetricItem = {
   label: ReactNode;
   value: ReactNode;
 

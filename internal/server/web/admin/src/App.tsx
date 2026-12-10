@@ -3,7 +3,6 @@ import {
   Badge,
   Banner,
   Button,
-  Dialog,
   DropdownMenu,
   KumoLocaleProvider,
   LayerCard,
@@ -36,6 +35,7 @@ import {
   AdminSkeletonSettings,
 } from "@/components/admin-skeleton";
 import { MorphIcon } from "@/components/morph-icon";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminToaster } from "@/components/admin-toaster";
 import { adminToastManager, toast } from "@/lib/kumo-toast";
 import { cn } from "@/lib/utils";
@@ -2152,8 +2152,7 @@ export default function App() {
                 </div>
               </Sidebar.Provider>
 
-              <Dialog.Root
-                role="alertdialog"
+              <AdminConfirmDialog
                 open={unsavedDialogOpen}
                 onOpenChange={(open) => {
                   setUnsavedDialogOpen(open);
@@ -2161,45 +2160,28 @@ export default function App() {
                     setPendingPageNavigation(null);
                   }
                 }}
-              >
-                <Dialog className="p-6">
-                  <Dialog.Title className="text-base font-semibold text-kumo-default">
-                    {t("离开当前页面前先处理未保存内容？")}
-                  </Dialog.Title>
-                  <div className="mt-6 flex items-center justify-end gap-2">
-                    <Dialog.Close
-                      render={(props) => (
-                        <Button variant="secondary" {...props}>
-                          {t("继续编辑")}
-                        </Button>
-                      )}
-                    />
-                    <Button
-                      variant="destructive"
-                      onClick={() => {
-                        if (pendingPageNavigation?.historyDelta) {
-                          const delta = pendingPageNavigation.historyDelta;
-                          bypassPopStateGuardRef.current = true;
-                          setHasUnsavedPageChanges(false);
-                          setPendingPageNavigation(null);
-                          setUnsavedDialogOpen(false);
-                          window.history.go(delta);
-                        } else if (pendingPageNavigation) {
-                          proceedToPage(
-                            pendingPageNavigation.page,
-                            pendingPageNavigation.section,
-                            pendingPageNavigation.replace ?? false,
-                          );
-                        } else {
-                          setUnsavedDialogOpen(false);
-                        }
-                      }}
-                    >
-                      {t("放弃未保存修改")}
-                    </Button>
-                  </div>
-                </Dialog>
-              </Dialog.Root>
+                title={t("离开当前页面前先处理未保存内容？")}
+                cancelLabel={t("继续编辑")}
+                confirmLabel={t("放弃未保存修改")}
+                onConfirm={() => {
+                  if (pendingPageNavigation?.historyDelta) {
+                    const delta = pendingPageNavigation.historyDelta;
+                    bypassPopStateGuardRef.current = true;
+                    setHasUnsavedPageChanges(false);
+                    setPendingPageNavigation(null);
+                    setUnsavedDialogOpen(false);
+                    window.history.go(delta);
+                  } else if (pendingPageNavigation) {
+                    proceedToPage(
+                      pendingPageNavigation.page,
+                      pendingPageNavigation.section,
+                      pendingPageNavigation.replace ?? false,
+                    );
+                  } else {
+                    setUnsavedDialogOpen(false);
+                  }
+                }}
+              />
             </>
           )}
         </AdminToaster>

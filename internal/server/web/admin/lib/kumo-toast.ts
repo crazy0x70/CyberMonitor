@@ -3,7 +3,7 @@ import { Toast } from "@cloudflare/kumo/primitives/toast";
 
 export type AdminToastVariant = "success" | "error" | "warning" | "info" | "default";
 
-export type AdminToastOptions = {
+type AdminToastOptions = {
   description?: ReactNode;
   id?: string;
   timeout?: number;

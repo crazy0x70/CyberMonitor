@@ -49,12 +49,12 @@ export interface ChannelFieldSpec {
   switch?: boolean;
 }
 
-export interface ChannelGroupSpec {
+interface ChannelGroupSpec {
   title: string;
   fields: ChannelFieldSpec[];
 }
 
-export interface ChannelTypeSpec {
+interface ChannelTypeSpec {
   groups: ChannelGroupSpec[];
   // 新建渠道时的 Config 默认值（与后端各 Notifier 的缺省一致）。
   defaults?: Record<string, string>;
@@ -335,28 +335,20 @@ export function missingRequiredChannelFields(
 
 // 视图 / 草稿渠道的最小形态：导入提示只需判断已保存渠道是否缺必填（视图里
 // Secrets 恒为空，靠 secrets_set 判断敏感字段是否已配置）。
-export interface ChannelCompletenessView {
+interface ChannelCompletenessView {
   type?: string;
   enabled?: boolean;
   config?: Record<string, string> | null;
   secrets_set?: Record<string, boolean> | null;
 }
 
-export function channelViewMissingRequiredFields(channel: ChannelCompletenessView): ChannelFieldSpec[] {
-  return missingRequiredChannelFields(
-    channel.type || "",
-    channel.config,
-    null,
-    channel.secrets_set,
-  );
-}
-
 // 所有必填项不全的渠道数（含导入后被服务端自动停用的渠道）。
-export function countChannelsMissingRequired(
+function countChannelsMissingRequired(
   settings: { notify_channels?: ChannelCompletenessView[] | null } | null | undefined,
 ): number {
   return (settings?.notify_channels ?? []).filter(
-    (channel) => channelViewMissingRequiredFields(channel).length > 0,
+    (channel) =>
+      missingRequiredChannelFields(channel.type || "", channel.config, null, channel.secrets_set).length > 0,
   ).length;
 }
 

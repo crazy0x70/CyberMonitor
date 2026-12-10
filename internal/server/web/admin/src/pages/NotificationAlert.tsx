@@ -3,7 +3,6 @@ import {
   Badge,
   Banner,
   Button,
-  Dialog,
   DropdownMenu,
   Input,
   LayerCard,
@@ -30,6 +29,7 @@ import {
   adminGroupedCardRowClass,
 } from "@/components/admin-section-panel";
 import { AdminDataTable, adminStatusBadgeClass } from "@/components/admin-data-table";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminSaveBar } from "@/components/admin-save-bar";
 import { AdminDrawer } from "@/components/admin-drawer";
 import { AdminEmptyState } from "@/components/admin-empty-state";
@@ -52,7 +52,7 @@ import {
 import { testNotifyChannelDraft } from "@/lib/admin-api";
 import { getErrorMessage } from "@/lib/admin-format";
 import { toast } from "@/lib/kumo-toast";
-import { cn } from "@/lib/utils";
+import { cn, focusFieldElement, generatePrefixedID } from "@/lib/utils";
 import {
   adminDrawerSectionTitleClass,
   adminFieldErrorClass,
@@ -169,16 +169,7 @@ function splitConfigList(raw: string | undefined): string[] {
 }
 
 // 新渠道 id："c_" + 10 位随机字母数字，与后端 normalizeNotifyChannels 的生成规则一致。
-function generateChannelID(): string {
-  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  const bytes = new Uint8Array(10);
-  crypto.getRandomValues(bytes);
-  let id = "";
-  for (const byte of bytes) {
-    id += alphabet[byte % alphabet.length];
-  }
-  return `c_${id}`;
-}
+const generateChannelID = () => generatePrefixedID("c_");
 
 function makeChannelDrafts(settings: SettingsView | null): ChannelDraft[] {
   return (settings?.notify_channels ?? []).map((channel) => ({
@@ -610,22 +601,6 @@ export default function NotificationAlert({
 
   // 跨页导航卸载本页时清除侧栏红点。
   useEffect(() => () => onValidationErrorSectionsChange?.([]), [onValidationErrorSectionsChange]);
-
-  const focusFieldElement = (elementId: string, attempt = 0) => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const element = document.getElementById(elementId);
-        if (element instanceof HTMLElement) {
-          element.focus();
-          return;
-        }
-        // 抽屉（Sheet portal）挂载可能晚于双 rAF：再补一次 120ms 定时重试。
-        if (attempt < 1) {
-          window.setTimeout(() => focusFieldElement(elementId, attempt + 1), 120);
-        }
-      });
-    });
-  };
 
   // 保存校验：offlineMinutes + 全部渠道草稿 + 全部规则草稿。渠道字段 key 为
   // `${渠道 id}:${字段 key}`、规则字段 key 为 `rule:${规则 id}:${字段}`，
@@ -1969,78 +1944,57 @@ export default function NotificationAlert({
         );
       })() : null}
 
-      <Dialog.Root
-        role="alertdialog"
+      <AdminConfirmDialog
         open={pendingChannelDelete !== null}
         onOpenChange={(open) => {
           if (!open) {
             setPendingChannelDelete(null);
           }
         }}
+        title="该渠道仍被告警规则引用"
+        description="删除后引用该渠道的规则会同步移除该渠道。"
+        confirmLabel="仍然删除"
+        onConfirm={confirmChannelDelete}
       >
-        <Dialog className="p-6">
-          <Dialog.Title className="text-base font-semibold text-kumo-default">
-            该渠道仍被告警规则引用
-          </Dialog.Title>
-          <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
-            删除后引用该渠道的规则会同步移除该渠道。
-          </Dialog.Description>
-          <LayerCard className="mt-4 max-h-48 space-y-2 overflow-y-auto p-3 text-[13px] leading-relaxed text-kumo-default">
-            {pendingChannelFallbackRules.length > 0 ? (
-              <div>
-                <p className="text-kumo-warning">
-                  删除后这些规则将改为发送到全部已启用渠道：
-                </p>
-                <ul className="mt-1 space-y-1">
-                  {pendingChannelFallbackRules.map((rule) => (
-                    <li
-                      key={rule.id}
-                      data-admin-i18n-skip={
-                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
-                      }
-                    >
-                      {ruleDisplayName(rule)}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            {pendingChannelDropRules.length > 0 ? (
-              <div>
-                <p>以下规则将不再发送到该渠道：</p>
-                <ul className="mt-1 space-y-1">
-                  {pendingChannelDropRules.map((rule) => (
-                    <li
-                      key={rule.id}
-                      data-admin-i18n-skip={
-                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
-                      }
-                    >
-                      {ruleDisplayName(rule)}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-          </LayerCard>
-          <div className="mt-6 flex items-center justify-end gap-2">
-            <Dialog.Close
-              render={(props) => (
-                <Button variant="secondary" {...props}>
-                  取消
-                </Button>
-              )}
-            />
-            <Button
-              type="button"
-              variant="destructive"
-              onClick={confirmChannelDelete}
-            >
-              仍然删除
-            </Button>
-          </div>
-        </Dialog>
-      </Dialog.Root>
+        <LayerCard className="mt-4 max-h-48 space-y-2 overflow-y-auto p-3 text-[13px] leading-relaxed text-kumo-default">
+          {pendingChannelFallbackRules.length > 0 ? (
+            <div>
+              <p className="text-kumo-warning">
+                删除后这些规则将改为发送到全部已启用渠道：
+              </p>
+              <ul className="mt-1 space-y-1">
+                {pendingChannelFallbackRules.map((rule) => (
+                  <li
+                    key={rule.id}
+                    data-admin-i18n-skip={
+                      rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                    }
+                  >
+                    {ruleDisplayName(rule)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {pendingChannelDropRules.length > 0 ? (
+            <div>
+              <p>以下规则将不再发送到该渠道：</p>
+              <ul className="mt-1 space-y-1">
+                {pendingChannelDropRules.map((rule) => (
+                  <li
+                    key={rule.id}
+                    data-admin-i18n-skip={
+                      rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                    }
+                  >
+                    {ruleDisplayName(rule)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </LayerCard>
+      </AdminConfirmDialog>
     </div>
   );
 }

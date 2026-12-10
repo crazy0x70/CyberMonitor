@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Banner,
   Button,
-  Dialog,
   Input,
   InputArea,
   Select,
@@ -21,6 +20,7 @@ import {
   AdminGroupedSwitchRow,
   AdminSectionPanel,
 } from "@/components/admin-section-panel";
+import { AdminConfirmDialog } from "@/components/admin-confirm-dialog";
 import { AdminSaveBar } from "@/components/admin-save-bar";
 import { SensitiveInput } from "@/components/sensitive-input";
 import type {
@@ -48,6 +48,13 @@ import {
 } from "@/lib/admin-format";
 import { isLoopbackAgentHost } from "@/lib/agent-install";
 import { cn } from "@/lib/utils";
+import {
+  MAX_LOGIN_DURATION_MINUTES,
+  isValidOIDCIssuerURL,
+  validateAdminPathInput,
+  validateAgentEndpointInput,
+  validatePublicImageURL,
+} from "@/lib/basic-settings-validation";
 import {
   hasImportedSecretsRecovery,
   inspectImportedSecretsRecovery,
@@ -86,101 +93,6 @@ function normalizeAdminPathCompare(raw: string): string {
   }
   const prefixed = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   return prefixed.replace(/\/+$/, "") || "/";
-}
-
-function hasPathTraversal(rawPath: string): boolean {
-  const pathOnly = rawPath.split("?")[0] || "";
-  for (const segment of pathOnly.split("/")) {
-    let current = segment;
-    for (let round = 0; round < 3; round += 1) {
-      try {
-        const decoded = decodeURIComponent(current);
-        if (decoded === current) {
-          break;
-        }
-        current = decoded;
-      } catch {
-        return true;
-      }
-    }
-    if (current === "..") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function validatePublicImageURL(
-  raw: string,
-  fieldLabel: "站点 Icon" | "首页背景图",
-): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  const prefix = fieldLabel === "站点 Icon" ? "站点 Icon " : "首页背景图";
-  if (trimmed.startsWith("//")) {
-    return `${prefix}不能使用协议相对 URL。`;
-  }
-  if (/[\\\u0000-\u001f\u007f\s]/.test(trimmed) || trimmed.includes("#")) {
-    return `${prefix}地址格式无效。`;
-  }
-  if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return `${prefix}需为 http/https 或以 / 开头的相对路径。`;
-      }
-      if (
-        parsed.username ||
-        parsed.password ||
-        parsed.hash ||
-        !parsed.hostname ||
-        parsed.hostname.includes("%")
-      ) {
-        return `${prefix}地址格式无效。`;
-      }
-      if (hasPathTraversal(parsed.pathname)) {
-        return `${prefix}不能包含路径穿越。`;
-      }
-      return null;
-    } catch {
-      return `${prefix}地址格式无效。`;
-    }
-  }
-  if (!trimmed.startsWith("/") && !trimmed.startsWith("./")) {
-    return `${prefix}需为 http/https 或以 / 开头的相对路径。`;
-  }
-  if (hasPathTraversal(trimmed)) {
-    return `${prefix}不能包含路径穿越。`;
-  }
-  return null;
-}
-
-function validateAgentEndpointInput(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "Agent 对接地址需为 http:// 或 https:// 地址。";
-    }
-    if (
-      !parsed.hostname ||
-      parsed.hostname.includes("%") ||
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return "Agent 对接地址格式无效。";
-    }
-    return null;
-  } catch {
-    return "Agent 对接地址格式无效。";
-  }
 }
 
 export interface BasicSettingsProps {
@@ -715,7 +627,7 @@ export default function BasicSettings({
     hasGithubAllowlist;
   const oidcReadyForAuth =
     adminAuthDraftValue.oidcEnabled &&
-    isValidHTTPURL(adminAuthDraftValue.oidcIssuerURL.trim()) &&
+    isValidOIDCIssuerURL(adminAuthDraftValue.oidcIssuerURL.trim()) &&
     Boolean(adminAuthDraftValue.oidcClientID.trim()) &&
     hasOIDCAllowlist;
   const hasConfiguredOAuthProvider = githubReadyForAuth || oidcReadyForAuth;
@@ -726,15 +638,9 @@ export default function BasicSettings({
     fieldErrors?: BasicSettingsFieldErrors;
     firstField?: BasicSettingsErrorField;
   } | null => {
-    const trimmedAdminPath = adminPath.trim();
-    if (!trimmedAdminPath) {
-      return { error: "后台路径不能为空。", section: "credentials" };
-    }
-    if (/[\s?#]/.test(trimmedAdminPath) || trimmedAdminPath.includes("..")) {
-      return { error: "后台路径不能包含空格、?、# 或 ..。", section: "credentials" };
-    }
-    if (normalizeAdminPathCompare(trimmedAdminPath) === "/") {
-      return { error: "后台路径不能为根路径 /。", section: "credentials" };
+    const adminPathError = validateAdminPathInput(adminPath);
+    if (adminPathError) {
+      return { error: adminPathError, section: "credentials" };
     }
     if (!adminUser.trim()) {
       return { error: "管理员账号不能为空。", section: "credentials" };
@@ -757,9 +663,9 @@ export default function BasicSettings({
       }
     }
     if (adminAuthDraftValue.oidcEnabled) {
-      if (!isValidHTTPURL(adminAuthDraftValue.oidcIssuerURL.trim())) {
+      if (!isValidOIDCIssuerURL(adminAuthDraftValue.oidcIssuerURL.trim())) {
         return {
-          error: "启用自定义 OIDC 时 Issuer URL 需为有效的 http:// 或 https:// 地址。",
+          error: "启用自定义 OIDC 时 Issuer URL 需为有效的公网 https:// 地址（不含查询参数、锚点或认证信息）。",
           section: "security",
         };
       }
@@ -800,16 +706,16 @@ export default function BasicSettings({
       };
     }
     const failWindow = parseStrictIntegerInput(loginFailWindow);
-    if (failWindow === null || failWindow < 1 || failWindow > 1440) {
+    if (failWindow === null || failWindow < 1 || failWindow > MAX_LOGIN_DURATION_MINUTES) {
       return {
-        error: "统计窗口需为 1 - 1440 分钟之间的整数。",
+        error: "统计窗口需为 1 - 43200 分钟之间的整数。",
         section: "security",
       };
     }
     const lockMinutes = parseStrictIntegerInput(loginLockMinutes);
-    if (lockMinutes === null || lockMinutes < 1 || lockMinutes > 1440) {
+    if (lockMinutes === null || lockMinutes < 1 || lockMinutes > MAX_LOGIN_DURATION_MINUTES) {
       return {
-        error: "锁定时长需为 1 - 1440 分钟之间的整数。",
+        error: "锁定时长需为 1 - 43200 分钟之间的整数。",
         section: "security",
       };
     }
@@ -1881,56 +1787,32 @@ export default function BasicSettings({
                 label="导入配置"
                 hint="同实例恢复会保留原有密钥；迁移到新实例时需重新填写通知渠道、OAuth 与 AI 密钥"
               >
-                <Dialog.Root
-                  role="alertdialog"
+                <AdminConfirmDialog
                   open={isImportConfirmOpen}
                   onOpenChange={setIsImportConfirmOpen}
-                >
-                  <Dialog.Trigger
-                    render={(props) => (
-                      <Button
-                        {...props}
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        loading={isImporting}
-                        className={cn(adminTextButtonClass, "h-8 shadow-none")}
-                        disabled={isBusy}
-                      >
-                        {isImporting ? "导入中…" : "导入…"}
-                      </Button>
-                    )}
-                  />
-                  <Dialog className="p-6">
-                    <Dialog.Title className="text-base font-semibold text-kumo-default">
-                      确认导入配置？
-                    </Dialog.Title>
-                    <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
-                      当前环境凭证与 Agent 运行时任务会保留；导出文件不含敏感密钥，迁移到新实例后缺失密钥的通知渠道与 OAuth 登录会被自动停用，需重新补全。
-                    </Dialog.Description>
-                    <div className="mt-6 flex items-center justify-end gap-2">
-                      <Dialog.Close
-                        render={(props) => (
-                          <Button variant="secondary" {...props}>
-                            取消
-                          </Button>
-                        )}
-                      />
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        loading={isImporting}
-                        disabled={isBusy}
-                        onClick={() => {
-                          setIsImportConfirmOpen(false);
-                          fileInputRef.current?.click();
-                        }}
-                      >
-                        {isImporting ? "导入中…" : "确认导入"}
-                      </Button>
-                    </div>
-                  </Dialog>
-                </Dialog.Root>
+                  trigger={(props) => (
+                    <Button
+                      {...props}
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      loading={isImporting}
+                      className={cn(adminTextButtonClass, "h-8 shadow-none")}
+                      disabled={isBusy}
+                    >
+                      {isImporting ? "导入中…" : "导入…"}
+                    </Button>
+                  )}
+                  title="确认导入配置？"
+                  description="当前环境凭证与 Agent 运行时任务会保留；导出文件不含敏感密钥，迁移到新实例后缺失密钥的通知渠道与 OAuth 登录会被自动停用，需重新补全。"
+                  confirmLabel={isImporting ? "导入中…" : "确认导入"}
+                  confirmLoading={isImporting}
+                  confirmDisabled={isBusy}
+                  onConfirm={() => {
+                    setIsImportConfirmOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                />
               </AdminGroupedFieldRow>
             </AdminGroupedCard>
 
@@ -2123,13 +2005,14 @@ export default function BasicSettings({
         />
       ) : null}
 
-      <Dialog.Root role="alertdialog" open={isConfirmOpen} onOpenChange={setIsConfirmOpen}>
-        <Dialog className="p-6">
-          <Dialog.Title className="text-base font-semibold text-kumo-default">
-            确认保存基础设置？
-          </Dialog.Title>
-          {adminPathChanged || disablingPasswordLogin ? (
-            <Dialog.Description className="mt-2 space-y-1.5 text-sm leading-relaxed text-kumo-subtle">
+      <AdminConfirmDialog
+        open={isConfirmOpen}
+        onOpenChange={setIsConfirmOpen}
+        title="确认保存基础设置？"
+        descriptionClassName="space-y-1.5"
+        description={
+          adminPathChanged || disablingPasswordLogin ? (
+            <>
               {adminPathChanged ? (
                 <span className="block">
                   <span>后台路径将变更为 </span>
@@ -2144,31 +2027,18 @@ export default function BasicSettings({
                   密码登录将被关闭；请先在无痕窗口确认 OAuth / OIDC 登录可用，以免锁出管理后台。
                 </span>
               ) : null}
-            </Dialog.Description>
-          ) : null}
-          <div className="mt-6 flex items-center justify-end gap-2">
-            <Dialog.Close
-              render={(props) => (
-                <Button variant="secondary" {...props}>
-                  取消
-                </Button>
-              )}
-            />
-            <Button
-              type="button"
-              variant={disablingPasswordLogin ? "destructive" : "primary"}
-              loading={isSaving}
-              disabled={isBusy}
-              onClick={() => {
-                setIsConfirmOpen(false);
-                persistSettings();
-              }}
-            >
-              确认保存
-            </Button>
-          </div>
-        </Dialog>
-      </Dialog.Root>
+            </>
+          ) : undefined
+        }
+        confirmLabel="确认保存"
+        confirmVariant={disablingPasswordLogin ? "destructive" : "primary"}
+        confirmLoading={isSaving}
+        confirmDisabled={isBusy}
+        onConfirm={() => {
+          setIsConfirmOpen(false);
+          persistSettings();
+        }}
+      />
     </div>
   );
 }

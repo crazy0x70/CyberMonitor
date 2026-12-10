@@ -7,10 +7,9 @@
 // =====================================================================
 
 import type { AlertRule, AlertScope, SettingsView } from "@/lib/admin-types";
+import { generatePrefixedID } from "@/lib/utils";
 
 export const OFFLINE_ALERT_RULE_ID = "offline";
-// 新规则 id："r_" + 10 位随机字母数字，与后端 normalizeAlertRule 的生成规则一致。
-const ALERT_RULE_ID_PREFIX = "r_";
 
 // 指标分组（F4 指标表）：资源 / 网络 / 探测 / 生命周期；阈值单位随指标。
 // net_in / net_out 以 B/s 存储、UI 按 Mbps 输入（×125000 换算）；探测类必须
@@ -138,16 +137,8 @@ function parseAlertThresholdInput(value: string): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
-export function generateRuleID(): string {
-  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  const bytes = new Uint8Array(10);
-  crypto.getRandomValues(bytes);
-  let id = "";
-  for (const byte of bytes) {
-    id += alphabet[byte % alphabet.length];
-  }
-  return `${ALERT_RULE_ID_PREFIX}${id}`;
-}
+// 新规则 id："r_" + 10 位随机字母数字，与后端 normalizeAlertRule 的生成规则一致。
+export const generateRuleID = () => generatePrefixedID("r_");
 
 // 规则抽屉草稿：threshold 为输入框字符串（按指标单位），scope 拆为平铺数组。
 export type AlertRuleDraft = {
