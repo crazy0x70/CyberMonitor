@@ -33,8 +33,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["浅色主题", "Light theme"],
   ["深色主题", "Dark theme"],
   ["界面语言", "Language"],
-  ["界面语言已更新", "Language updated"],
-  ["界面语言更新失败", "Failed to update language"],
   ["正在加载页面…", "Loading page..."],
   ["正在加载首页…", "Loading dashboard..."],
   ["正在加载节点管理…", "Loading nodes..."],

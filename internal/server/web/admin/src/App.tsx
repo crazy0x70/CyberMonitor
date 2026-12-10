@@ -878,7 +878,6 @@ export default function App() {
   const systemUpdatePollRef = useRef<number | null>(null);
   const loadAllRequestRef = useRef(0);
   const systemUpdatePollErrorToastAtRef = useRef(0);
-  const localeChangeSeqRef = useRef(0);
 
   const reportActionError = (error: unknown, fallback: string) => {
     if (error instanceof AdminApiError && error.status === 401) {
@@ -1092,32 +1091,10 @@ export default function App() {
     setThemeMode(normalizeThemeMode(value));
   }
 
-  async function handleAdminLocaleChange(value: AdminLocale) {
+  function handleAdminLocaleChange(value: AdminLocale) {
     const nextLocale = normalizeAdminLocale(value);
     setLocale(nextLocale);
     writeStoredAdminLocale(nextLocale);
-    if (!token) {
-      return;
-    }
-    const requestSeq = ++localeChangeSeqRef.current;
-    try {
-      const data = await saveSettings({ locale: nextLocale });
-      if (localeChangeSeqRef.current !== requestSeq) {
-        return;
-      }
-      setSettings(data);
-      setPublicSettings((current) => mergePublicSettings(data, current));
-      toast.success(adminText(nextLocale, "界面语言已更新"));
-    } catch (error) {
-      if (error instanceof AdminApiError && error.status === 401) {
-        handleLogout({
-          errorMessage: adminText(nextLocale, "当前登录态已失效，请重新登录。"),
-          errorType: "expired",
-        });
-        return;
-      }
-      toast.error(getErrorMessage(error, adminText(nextLocale, "界面语言更新失败")));
-    }
   }
 
   function proceedToPage(page: Page, section?: string | null, replace = false) {
@@ -1603,11 +1580,6 @@ export default function App() {
         const data = await saveSettings(payload);
         setSettings(data);
         setPublicSettings((current) => mergePublicSettings(data, current));
-        if (payload.locale !== undefined) {
-          const nextLocale = normalizeAdminLocale(data.locale);
-          setLocale(nextLocale);
-          writeStoredAdminLocale(nextLocale);
-        }
         setStoredAdminToken("session");
         setToken("session");
         void refreshNodesAfterMutation("设置已保存");
@@ -1640,9 +1612,6 @@ export default function App() {
         if (data.settings) {
           setSettings(data.settings);
           setPublicSettings((current) => mergePublicSettings(data.settings || null, current));
-          const nextLocale = normalizeAdminLocale(data.settings.locale);
-          setLocale(nextLocale);
-          writeStoredAdminLocale(nextLocale);
         }
         setStoredAdminToken("session");
         setToken("session");
@@ -2005,9 +1974,7 @@ export default function App() {
                     <AdminLocaleSwitcher
                       locale={locale}
                       t={t}
-                      onLocaleChange={(nextLocale) => {
-                        void handleAdminLocaleChange(nextLocale);
-                      }}
+                      onLocaleChange={handleAdminLocaleChange}
                     />
                     <AdminThemeSwitcher
                       activeThemeOption={activeThemeOption}
@@ -2051,9 +2018,7 @@ export default function App() {
                         locale={locale}
                         side="top"
                         t={t}
-                        onLocaleChange={(nextLocale) => {
-                          void handleAdminLocaleChange(nextLocale);
-                        }}
+                        onLocaleChange={handleAdminLocaleChange}
                       />
                       <AdminThemeSwitcher
                         activeThemeOption={activeThemeOption}
@@ -2102,9 +2067,7 @@ export default function App() {
                       <AdminLocaleSwitcher
                         locale={locale}
                         t={t}
-                        onLocaleChange={(nextLocale) => {
-                          void handleAdminLocaleChange(nextLocale);
-                        }}
+                        onLocaleChange={handleAdminLocaleChange}
                       />
                       <AdminThemeSwitcher
                         activeThemeOption={activeThemeOption}

@@ -337,10 +337,6 @@ function basicSettingsDraft(settings: SettingsView | null) {
 
 type BasicSettingsDraft = ReturnType<typeof basicSettingsDraft>;
 
-function basicSettingsNonLocaleSignature(draft: BasicSettingsDraft) {
-  return draftSignature({ ...draft, locale: "" });
-}
-
 function parseStrictIntegerInput(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) {
@@ -509,13 +505,6 @@ export default function BasicSettings({
   );
   const incomingSourceDraft = basicSettingsDraft(settings);
   const incomingSourceSignature = draftSignature({ ...incomingSourceDraft, adminPass: "" });
-  const incomingNonLocaleSignature = basicSettingsNonLocaleSignature(incomingSourceDraft);
-  const incomingLocale = incomingSourceDraft.locale;
-  const lastSourceRef = useRef({
-    loaded: settings !== null,
-    locale: incomingLocale,
-    nonLocaleSignature: incomingNonLocaleSignature,
-  });
   // F3 第 4 条：保存被服务端拒绝时按错误文案映射出的出错分区（侧栏红点数据源）。
   const [validationErrorSections, setValidationErrorSections] = useState<readonly string[]>([]);
   const [fieldErrors, setFieldErrors] = useState<BasicSettingsFieldErrors>({});
@@ -552,24 +541,13 @@ export default function BasicSettings({
   const settingsLoaded = settings !== null;
 
   const currentDraftSignature = draftSignature({ ...basicDraft, adminPass });
-  const isLocaleOnlySettingsUpdate =
-    lastSourceRef.current.loaded &&
-    settingsLoaded &&
-    incomingLocale !== lastSourceRef.current.locale &&
-    incomingNonLocaleSignature === lastSourceRef.current.nonLocaleSignature;
 
   const [sourceSignature, absorbSourceSignature, discardDraft] = useDraftReconcile({
     draftSignature: currentDraftSignature,
     nextSourceSignature: incomingSourceSignature,
-    isBusy: isBusy || isLocaleOnlySettingsUpdate,
+    isBusy,
     resetDraft: () => {
-      const next = basicSettingsDraft(settings);
-      lastSourceRef.current = {
-        loaded: settings !== null,
-        locale: next.locale,
-        nonLocaleSignature: basicSettingsNonLocaleSignature(next),
-      };
-      setBasicDraft(next);
+      setBasicDraft(basicSettingsDraft(settings));
       setAdminPass("");
     },
     warningText: "服务端基础设置已更新，当前未保存修改已保留。",
@@ -577,44 +555,6 @@ export default function BasicSettings({
       setIsConfirmOpen(false);
     },
   });
-  // 当顶部/侧栏语言切换仅更新 settings.locale 时，若用户未在基础设置页手动改动
-  // locale，则静默同步草稿中的 locale 并吸收服务端签名，避免误报「服务端基础设置已更新」冲突。
-  useEffect(() => {
-    if (isBusy) {
-      return;
-    }
-    const prevSource = lastSourceRef.current;
-    if (
-      prevSource.loaded &&
-      settingsLoaded &&
-      incomingLocale !== prevSource.locale &&
-      incomingNonLocaleSignature === prevSource.nonLocaleSignature
-    ) {
-      const prevLocale = prevSource.locale;
-      lastSourceRef.current = {
-        loaded: true,
-        locale: incomingLocale,
-        nonLocaleSignature: incomingNonLocaleSignature,
-      };
-      setBasicDraft((current) =>
-        current.locale === prevLocale ? { ...current, locale: incomingLocale } : current,
-      );
-      absorbSourceSignature(incomingSourceSignature);
-      return;
-    }
-    lastSourceRef.current = {
-      loaded: settingsLoaded,
-      locale: incomingLocale,
-      nonLocaleSignature: incomingNonLocaleSignature,
-    };
-  }, [
-    absorbSourceSignature,
-    incomingLocale,
-    incomingNonLocaleSignature,
-    incomingSourceSignature,
-    isBusy,
-    settingsLoaded,
-  ]);
   // A-03：isDirty 由「草稿签名 ≠ 已吸收的服务端签名」派生——改回原值后保存条自动消失。
   const isDirty = sourceSignature !== currentDraftSignature;
 
@@ -1003,11 +943,6 @@ export default function BasicSettings({
       },
       onSuccess: (next) => {
         const canonicalDraft = basicSettingsDraft(next);
-        lastSourceRef.current = {
-          loaded: true,
-          locale: canonicalDraft.locale,
-          nonLocaleSignature: basicSettingsNonLocaleSignature(canonicalDraft),
-        };
         setBasicDraft(canonicalDraft);
         setAdminPass("");
         absorbSourceSignature(draftSignature({ ...canonicalDraft, adminPass: "" }));
@@ -1059,11 +994,6 @@ export default function BasicSettings({
       onSuccess: (response) => {
         const canonicalSettings = response.settings ?? settings;
         const canonicalDraft = basicSettingsDraft(canonicalSettings);
-        lastSourceRef.current = {
-          loaded: canonicalSettings !== null,
-          locale: canonicalDraft.locale,
-          nonLocaleSignature: basicSettingsNonLocaleSignature(canonicalDraft),
-        };
         setBasicDraft(canonicalDraft);
         setAdminPass("");
         absorbSourceSignature(draftSignature({ ...canonicalDraft, adminPass: "" }));
