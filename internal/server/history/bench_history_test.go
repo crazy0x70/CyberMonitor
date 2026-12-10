@@ -3,8 +3,12 @@ package history
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"cyber_monitor/internal/metrics"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -234,6 +238,240 @@ func BenchmarkResourceStoreQuery7d(b *testing.B) {
 		}
 		if len(entry.Times) == 0 {
 			b.Fatal("expected non-empty query result")
+		}
+	}
+}
+
+func BenchmarkNetworkStoreAppendBatch200Nodes(b *testing.B) {
+	store, err := OpenNetworkStore(b.TempDir())
+	if err != nil {
+		b.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+	defer store.Close()
+
+	const (
+		numNodes   = 200
+		numTargets = 5
+	)
+	nodeIDs := make([]string, numNodes)
+	batches := make([][]metrics.NetworkTestResult, numNodes)
+	lats := make([]float64, numNodes*numTargets)
+	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+
+	for i := 0; i < numNodes; i++ {
+		nodeIDs[i] = fmt.Sprintf("node-%03d", i)
+		batch := make([]metrics.NetworkTestResult, numTargets)
+		for j := 0; j < numTargets; j++ {
+			idx := i*numTargets + j
+			lats[idx] = 10.0 + float64((i+j)%50)
+			kind, port := "icmp", 0
+			if j%2 == 1 {
+				kind, port = "tcp", 443
+			}
+			batch[j] = metrics.NetworkTestResult{
+				Name:       fmt.Sprintf("Target-%02d", j),
+				Type:       kind,
+				Host:       fmt.Sprintf("198.51.100.%d", j+1),
+				Port:       port,
+				LatencyMs:  &lats[idx],
+				PacketLoss: 0,
+				Status:     "ok",
+				CheckedAt:  base.Unix(),
+			}
+		}
+		batches[i] = batch
+		// Warm up series creation before steady-state benchmark.
+		if err := store.AppendBatch(nodeIDs[i], batch, base); err != nil {
+			b.Fatalf("warmup AppendBatch(%s) failed: %v", nodeIDs[i], err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		ts := base.Add(time.Duration(iter+1) * time.Second)
+		tsSec := ts.Unix()
+		for i := 0; i < numNodes; i++ {
+			batch := batches[i]
+			for j := range batch {
+				batch[j].CheckedAt = tsSec
+			}
+			if err := store.AppendBatch(nodeIDs[i], batch, ts); err != nil {
+				b.Fatalf("AppendBatch(%s) failed: %v", nodeIDs[i], err)
+			}
+		}
+	}
+}
+
+func BenchmarkNetworkStoreAppendBatches200Nodes(b *testing.B) {
+	store, err := OpenNetworkStore(b.TempDir())
+	if err != nil {
+		b.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+	defer store.Close()
+
+	const (
+		numNodes   = 200
+		numTargets = 5
+	)
+	nodeBatches := make([]NetworkNodeBatch, numNodes)
+	lats := make([]float64, numNodes*numTargets)
+	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+
+	for i := 0; i < numNodes; i++ {
+		nodeID := fmt.Sprintf("node-%03d", i)
+		batch := make([]metrics.NetworkTestResult, numTargets)
+		for j := 0; j < numTargets; j++ {
+			idx := i*numTargets + j
+			lats[idx] = 10.0 + float64((i+j)%50)
+			kind, port := "icmp", 0
+			if j%2 == 1 {
+				kind, port = "tcp", 443
+			}
+			batch[j] = metrics.NetworkTestResult{
+				Name:       fmt.Sprintf("Target-%02d", j),
+				Type:       kind,
+				Host:       fmt.Sprintf("198.51.100.%d", j+1),
+				Port:       port,
+				LatencyMs:  &lats[idx],
+				PacketLoss: 0,
+				Status:     "ok",
+				CheckedAt:  base.Unix(),
+			}
+		}
+		nodeBatches[i] = NetworkNodeBatch{NodeID: nodeID, Tests: batch}
+	}
+	if err := store.AppendBatches(nodeBatches, base); err != nil {
+		b.Fatalf("warmup AppendBatches failed: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		ts := base.Add(time.Duration(iter+1) * time.Second)
+		tsSec := ts.Unix()
+		for i := range nodeBatches {
+			for j := range nodeBatches[i].Tests {
+				nodeBatches[i].Tests[j].CheckedAt = tsSec
+			}
+		}
+		if err := store.AppendBatches(nodeBatches, ts); err != nil {
+			b.Fatalf("AppendBatches failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkNetworkStoreAppendBatch200NodesConcurrent(b *testing.B) {
+	store, err := OpenNetworkStore(b.TempDir())
+	if err != nil {
+		b.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+	defer store.Close()
+
+	const (
+		numNodes   = 200
+		numTargets = 5
+	)
+	nodeIDs := make([]string, numNodes)
+	batches := make([][]metrics.NetworkTestResult, numNodes)
+	lats := make([]float64, numNodes*numTargets)
+	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+
+	for i := 0; i < numNodes; i++ {
+		nodeIDs[i] = fmt.Sprintf("node-%03d", i)
+		batch := make([]metrics.NetworkTestResult, numTargets)
+		for j := 0; j < numTargets; j++ {
+			idx := i*numTargets + j
+			lats[idx] = 10.0 + float64((i+j)%50)
+			kind, port := "icmp", 0
+			if j%2 == 1 {
+				kind, port = "tcp", 443
+			}
+			batch[j] = metrics.NetworkTestResult{
+				Name:       fmt.Sprintf("Target-%02d", j),
+				Type:       kind,
+				Host:       fmt.Sprintf("198.51.100.%d", j+1),
+				Port:       port,
+				LatencyMs:  &lats[idx],
+				PacketLoss: 0,
+				Status:     "ok",
+				CheckedAt:  base.Unix(),
+			}
+		}
+		batches[i] = batch
+		if err := store.AppendBatch(nodeIDs[i], batch, base); err != nil {
+			b.Fatalf("warmup AppendBatch(%s) failed: %v", nodeIDs[i], err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		ts := base.Add(time.Duration(iter+1) * time.Second)
+		tsSec := ts.Unix()
+		for i := 0; i < numNodes; i++ {
+			for j := range batches[i] {
+				batches[i][j].CheckedAt = tsSec
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(numNodes)
+		for i := 0; i < numNodes; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				if err := store.AppendBatch(nodeIDs[idx], batches[idx], ts); err != nil {
+					b.Errorf("AppendBatch(%s) failed: %v", nodeIDs[idx], err)
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+}
+
+func BenchmarkResourceStoreFlushExpired200Nodes(b *testing.B) {
+	store, err := OpenResourceStore(b.TempDir(), 7)
+	if err != nil {
+		b.Fatalf("OpenResourceStore failed: %v", err)
+	}
+	defer store.Close()
+
+	const numNodes = 200
+	nodeIDs := make([]string, numNodes)
+	stats := make([]metrics.NodeStats, numNodes)
+	for i := 0; i < numNodes; i++ {
+		nodeIDs[i] = fmt.Sprintf("node-%03d", i)
+		stats[i] = metrics.NodeStats{
+			NodeID:  nodeIDs[i],
+			CPU:     metrics.CPUInfo{UsagePercent: float64(15 + i%70)},
+			Memory:  metrics.MemInfo{Total: 16 << 30, Used: 8 << 30, UsedPercent: float64(30 + i%50)},
+			Network: metrics.NetworkIO{RxBytesPerSec: float64(1024 * (i + 1)), TxBytesPerSec: float64(512 * (i + 1))},
+		}
+	}
+	base := time.Now().UTC().Truncate(resourceBucketInterval).Add(-24 * time.Hour)
+	// Warm up series creation before steady-state benchmark.
+	for i := 0; i < numNodes; i++ {
+		if err := store.Observe(nodeIDs[i], stats[i], base); err != nil {
+			b.Fatalf("warmup Observe(%s) failed: %v", nodeIDs[i], err)
+		}
+	}
+	if err := store.FlushExpired(base.Add(resourceBucketInterval)); err != nil {
+		b.Fatalf("warmup FlushExpired failed: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		b.StopTimer()
+		t := base.Add(time.Duration(iter+1) * resourceBucketInterval)
+		for i := 0; i < numNodes; i++ {
+			if err := store.Observe(nodeIDs[i], stats[i], t); err != nil {
+				b.Fatalf("Observe(%s) failed: %v", nodeIDs[i], err)
+			}
+		}
+		flushAt := t.Add(resourceBucketInterval)
+		b.StartTimer()
+		if err := store.FlushExpired(flushAt); err != nil {
+			b.Fatalf("FlushExpired failed: %v", err)
 		}
 	}
 }

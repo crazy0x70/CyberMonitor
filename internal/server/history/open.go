@@ -248,6 +248,9 @@ func isIgnorableAppendErr(err error) bool {
 	return errors.Is(err, storage.ErrOutOfOrderSample) || errors.Is(err, storage.ErrTooOldSample) ||
 		errors.Is(err, storage.ErrDuplicateSampleForTimestamp) || errors.Is(err, storage.ErrOutOfBounds)
 }
+func isStaleSeriesRefErr(err error) bool {
+	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, tsdb.ErrInvalidSample)
+}
 func openTSDBWithRecovery(dir string, opts *tsdb.Options) (*tsdb.DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -482,6 +485,9 @@ func (m *Manager) OfflineStore() *OfflineStore {
 }
 func (m *Manager) AppendNetworkBatch(nodeID string, tests []metrics.NetworkTestResult, now time.Time) error {
 	return callIf(m.NetworkStore(), func(s *NetworkStore) error { return s.AppendBatch(nodeID, tests, now) })
+}
+func (m *Manager) AppendNetworkBatches(batches []NetworkNodeBatch, now time.Time) error {
+	return callIf(m.NetworkStore(), func(s *NetworkStore) error { return s.AppendBatches(batches, now) })
 }
 func (m *Manager) ObserveResource(nodeID string, stats metrics.NodeStats, now time.Time) error {
 	return callIf(m.ResourceStore(), func(s *ResourceStore) error { return s.Observe(nodeID, stats, now) })

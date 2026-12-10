@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cyber_monitor/internal/metrics"
@@ -53,6 +54,10 @@ type MigrationSample struct {
 	NodeID string
 	Test   metrics.NetworkTestResult
 }
+type NetworkNodeBatch struct {
+	NodeID string
+	Tests  []metrics.NetworkTestResult
+}
 type NetworkOverviewStats struct {
 	AvailSamples, AvailOK   int
 	Latencies               []float64
@@ -60,10 +65,62 @@ type NetworkOverviewStats struct {
 	LatencyCount, LossCount int
 }
 type seriesTimeKey struct{ metric, nodeID, series string }
+type networkRawProbeKey struct {
+	typ  string
+	host string
+	port int
+	name string
+}
+type networkNodeCache struct {
+	bySeriesKey map[string]*networkSeriesEntry
+	byRawKey    map[networkRawProbeKey]*networkSeriesEntry
+}
+type networkSeriesEntry struct {
+	normID    networkTestIdentity
+	seriesKey string
+	portLabel string
+	refs      [3]storage.SeriesRef
+	latest    [3]int64
+	hasLatest [3]bool
+}
+type networkPendingTime struct {
+	entry     *networkSeriesEntry
+	key       seriesTimeKey
+	metricIdx uint8
+	ts        int64
+}
+type networkPendingRef struct {
+	entry     *networkSeriesEntry
+	metricIdx uint8
+	ref       storage.SeriesRef
+}
+type networkAppendReq struct {
+	nodeID string
+	tests  []metrics.NetworkTestResult
+	now    time.Time
+	done   chan error
+}
+
+var networkAppendReqPool = sync.Pool{
+	New: func() any {
+		return &networkAppendReq{done: make(chan error, 1)}
+	},
+}
+
 type NetworkStore struct {
 	tsdbStore
-	latestSeriesTime map[seriesTimeKey]int64
-	latestLoaded     bool
+	latestSeriesTime  map[seriesTimeKey]int64
+	latestLoaded      bool
+	nodeCaches        map[string]*networkNodeCache
+	cachedSeriesCount int
+	pendingTimes      []networkPendingTime
+	pendingRefs       []networkPendingRef
+	groupMu           sync.Mutex
+	groupActive       bool
+	groupQueue        []*networkAppendReq
+	groupDrain        []*networkAppendReq
+	groupSeenNodes    map[string]struct{}
+	batchSeenNodes    map[string]struct{}
 }
 
 func (s *NetworkStore) base() *tsdbStore {
@@ -79,22 +136,49 @@ func (s *NetworkStore) HasNodeHistory(id string) (bool, error) {
 	return s.base().has(id, errNilNetworkStore)
 }
 func OpenNetworkStore(dir string) (*NetworkStore, error) {
-	s := &NetworkStore{latestSeriesTime: map[seriesTimeKey]int64{}}
+	s := &NetworkStore{
+		latestSeriesTime: map[seriesTimeKey]int64{},
+		nodeCaches:       map[string]*networkNodeCache{},
+		groupSeenNodes:   map[string]struct{}{},
+		batchSeenNodes:   map[string]struct{}{},
+	}
 	if err := s.init(dir, "network history dir required", networkRetention, networkOutOfOrderWindow, 2<<30, errNilNetworkStore, networkAllNameMatcher); err != nil {
 		return nil, err
 	}
 	s.onReset = func(id string) {
 		if id == "" {
 			clear(s.latestSeriesTime)
+			s.clearRefCachesLocked()
 			s.latestLoaded = true
-		} else if s.latestLoaded {
-			maps.DeleteFunc(s.latestSeriesTime, func(k seriesTimeKey, _ int64) bool { return k.nodeID == id })
+		} else {
+			if s.latestLoaded {
+				maps.DeleteFunc(s.latestSeriesTime, func(k seriesTimeKey, _ int64) bool { return k.nodeID == id })
+			}
+			if nc := s.nodeCaches[id]; nc != nil {
+				s.cachedSeriesCount -= len(nc.bySeriesKey)
+				delete(s.nodeCaches, id)
+			}
 		}
 	}
 	if err := s.ensureLatestSeriesTimeLoaded(time.Now()); err != nil {
 		log.Printf("history 预热网络最新序列时间戳失败（将在首次写入时重试）: %v", err)
 	}
 	return s, nil
+}
+func (s *NetworkStore) clearRefCachesLocked() {
+	clear(s.nodeCaches)
+	s.cachedSeriesCount = 0
+}
+func (s *NetworkStore) nodeCacheLocked(nodeID string) *networkNodeCache {
+	nc := s.nodeCaches[nodeID]
+	if nc == nil {
+		nc = &networkNodeCache{
+			bySeriesKey: map[string]*networkSeriesEntry{},
+			byRawKey:    map[networkRawProbeKey]*networkSeriesEntry{},
+		}
+		s.nodeCaches[nodeID] = nc
+	}
+	return nc
 }
 func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestResult, now time.Time) error {
 	if s == nil || s.db == nil {
@@ -108,71 +192,367 @@ func (s *NetworkStore) AppendBatch(nodeID string, tests []metrics.NetworkTestRes
 	if len(tests) == 0 {
 		return nil
 	}
-	return s.appendNetworkTx(now, func(app storage.Appender, updates map[seriesTimeKey]int64) error {
-		for _, test := range tests {
-			if err := s.appendNetworkTestLocked(app, id, test, now, updates); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-func (s *NetworkStore) AppendMigrationSamples(samples []MigrationSample) error {
-	now := time.Now()
-	return s.appendNetworkTx(now, func(app storage.Appender, updates map[seriesTimeKey]int64) error {
-		for _, ms := range samples {
-			if id, err := NormalizeNodeID(ms.NodeID); err != nil || id == "" {
-				log.Printf("history 拒绝非法节点 ID %q", strings.TrimSpace(ms.NodeID))
-			} else if err := s.appendNetworkTestLocked(app, id, ms.Test, now, updates); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-func (s *NetworkStore) appendNetworkTx(now time.Time, fn func(storage.Appender, map[seriesTimeKey]int64) error) error {
-	if s == nil {
-		return errNilNetworkStore
+
+	s.groupMu.Lock()
+	if s.groupActive {
+		req := networkAppendReqPool.Get().(*networkAppendReq)
+		req.nodeID = id
+		req.tests = tests
+		req.now = now
+		s.groupQueue = append(s.groupQueue, req)
+		s.groupMu.Unlock()
+		err := <-req.done
+		req.nodeID = ""
+		req.tests = nil
+		networkAppendReqPool.Put(req)
+		return err
 	}
-	return s.withLock(func() error {
-		updates := map[seriesTimeKey]int64{}
-		if err := runAppendTx(s.db.Appender(context.Background()), func(app storage.Appender) (bool, error) { return true, fn(app, updates) }); err != nil {
-			return err
-		}
-		if len(s.latestSeriesTime)+len(updates) > maxLatestSeriesTimeEntries {
-			cutoff := time.Now().Add(-2 * networkOutOfOrderWindow).UnixMilli()
-			maps.DeleteFunc(s.latestSeriesTime, func(_ seriesTimeKey, ts int64) bool { return ts < cutoff })
-		}
-		for key, ts := range updates {
-			if cur, ok := s.latestSeriesTime[key]; (!ok && len(s.latestSeriesTime) < maxLatestSeriesTimeEntries) || (ok && ts > cur) {
-				s.latestSeriesTime[key] = ts
+	s.groupActive = true
+	s.groupMu.Unlock()
+
+	defer func() {
+		// Ensure groupActive is always cleared even on panic.
+		s.groupMu.Lock()
+		if s.groupActive {
+			s.groupActive = false
+			for _, req := range s.groupQueue {
+				req.done <- errNilNetworkStore
 			}
+			clear(s.groupQueue)
+			s.groupQueue = s.groupQueue[:0]
 		}
-		return nil
-	})
+		s.groupMu.Unlock()
+	}()
+
+	ownErr := s.appendSingleNode(id, tests, now)
+	for {
+		s.groupMu.Lock()
+		if len(s.groupQueue) == 0 {
+			s.groupActive = false
+			s.groupMu.Unlock()
+			return ownErr
+		}
+		s.groupDrain, s.groupQueue = s.groupQueue, s.groupDrain[:0]
+		batch := s.groupDrain
+		s.groupMu.Unlock()
+
+		s.commitGroupRequests(batch)
+		clear(batch)
+		s.groupDrain = batch[:0]
+	}
 }
-func (s *NetworkStore) appendNetworkTestLocked(app storage.Appender, nodeID string, test metrics.NetworkTestResult, now time.Time, updates map[seriesTimeKey]int64) error {
-	id, seriesKey := normalizeNetworkSeriesKey(networkTestIdentity{test.Type, test.Host, test.Port, test.Name})
-	if seriesKey == "" {
-		return nil
+func (s *NetworkStore) appendSingleNode(id string, tests []metrics.NetworkTestResult, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return errNilNetworkStore
 	}
 	if err := s.ensureLatestSeriesTimeLoaded(now); err != nil {
 		return err
 	}
-	tsMs, portLabel, lat := resolveTimestampMillis(test.CheckedAt, now), strconv.Itoa(id.Port), math.NaN()
+	s.pendingTimes = s.pendingTimes[:0]
+	s.pendingRefs = s.pendingRefs[:0]
+	app := s.db.Appender(context.Background())
+	nc := s.nodeCacheLocked(id)
+	for _, test := range tests {
+		if err := s.appendNetworkTestLocked(app, id, nc, test, now); err != nil {
+			_ = app.Rollback()
+			s.discardPendingLocked()
+			return err
+		}
+	}
+	if len(s.pendingTimes) == 0 {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return nil
+	}
+	if err := app.Commit(); err != nil {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return err
+	}
+	s.commitPendingLocked()
+	return nil
+}
+func (s *NetworkStore) commitGroupRequests(batch []*networkAppendReq) {
+	for start := 0; start < len(batch); {
+		clear(s.groupSeenNodes)
+		end := start
+		for end < len(batch) {
+			nid := batch[end].nodeID
+			if _, dup := s.groupSeenNodes[nid]; dup {
+				break
+			}
+			s.groupSeenNodes[nid] = struct{}{}
+			end++
+		}
+		sub := batch[start:end]
+		if len(sub) == 1 {
+			req := sub[0]
+			req.done <- s.appendSingleNode(req.nodeID, req.tests, req.now)
+		} else if s.commitDistinctGroup(sub) {
+			for _, req := range sub {
+				req.done <- nil
+			}
+		} else {
+			for _, req := range sub {
+				req.done <- s.appendSingleNode(req.nodeID, req.tests, req.now)
+			}
+		}
+		start = end
+	}
+}
+func (s *NetworkStore) commitDistinctGroup(sub []*networkAppendReq) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return false
+	}
+	s.pendingTimes = s.pendingTimes[:0]
+	s.pendingRefs = s.pendingRefs[:0]
+	app := s.db.Appender(context.Background())
+	for _, req := range sub {
+		if err := s.ensureLatestSeriesTimeLoaded(req.now); err != nil {
+			_ = app.Rollback()
+			s.discardPendingLocked()
+			return false
+		}
+		nc := s.nodeCacheLocked(req.nodeID)
+		for _, test := range req.tests {
+			if err := s.appendNetworkTestLocked(app, req.nodeID, nc, test, req.now); err != nil {
+				_ = app.Rollback()
+				s.discardPendingLocked()
+				return false
+			}
+		}
+	}
+	if len(s.pendingTimes) == 0 {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return true
+	}
+	if err := app.Commit(); err != nil {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return false
+	}
+	s.commitPendingLocked()
+	return true
+}
+func (s *NetworkStore) AppendBatches(batches []NetworkNodeBatch, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errNilNetworkStore
+	}
+	if len(batches) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return errNilNetworkStore
+	}
+	if err := s.ensureLatestSeriesTimeLoaded(now); err != nil {
+		return err
+	}
+	for start := 0; start < len(batches); {
+		clear(s.batchSeenNodes)
+		s.pendingTimes = s.pendingTimes[:0]
+		s.pendingRefs = s.pendingRefs[:0]
+		app := s.db.Appender(context.Background())
+		end := start
+		for end < len(batches) {
+			nb := batches[end]
+			id, err := NormalizeNodeID(nb.NodeID)
+			if err != nil || id == "" {
+				log.Printf("history 拒绝非法节点 ID %q", strings.TrimSpace(nb.NodeID))
+				end++
+				continue
+			}
+			if len(nb.Tests) == 0 {
+				end++
+				continue
+			}
+			if _, dup := s.batchSeenNodes[id]; dup {
+				break
+			}
+			s.batchSeenNodes[id] = struct{}{}
+			nc := s.nodeCacheLocked(id)
+			for _, test := range nb.Tests {
+				if err := s.appendNetworkTestLocked(app, id, nc, test, now); err != nil {
+					_ = app.Rollback()
+					s.discardPendingLocked()
+					return err
+				}
+			}
+			end++
+		}
+		if len(s.pendingTimes) == 0 {
+			_ = app.Rollback()
+			s.discardPendingLocked()
+		} else if err := app.Commit(); err != nil {
+			_ = app.Rollback()
+			s.discardPendingLocked()
+			return err
+		} else {
+			s.commitPendingLocked()
+		}
+		start = end
+	}
+	return nil
+}
+func (s *NetworkStore) AppendMigrationSamples(samples []MigrationSample) error {
+	if s == nil || s.db == nil {
+		return errNilNetworkStore
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return errNilNetworkStore
+	}
+	if err := s.ensureLatestSeriesTimeLoaded(now); err != nil {
+		return err
+	}
+	s.pendingTimes = s.pendingTimes[:0]
+	s.pendingRefs = s.pendingRefs[:0]
+	app := s.db.Appender(context.Background())
+	for _, ms := range samples {
+		if id, err := NormalizeNodeID(ms.NodeID); err != nil || id == "" {
+			log.Printf("history 拒绝非法节点 ID %q", strings.TrimSpace(ms.NodeID))
+		} else if err := s.appendNetworkTestLocked(app, id, s.nodeCacheLocked(id), ms.Test, now); err != nil {
+			_ = app.Rollback()
+			s.discardPendingLocked()
+			return err
+		}
+	}
+	if len(s.pendingTimes) == 0 {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return nil
+	}
+	if err := app.Commit(); err != nil {
+		_ = app.Rollback()
+		s.discardPendingLocked()
+		return err
+	}
+	s.commitPendingLocked()
+	return nil
+}
+func (s *NetworkStore) discardPendingLocked() {
+	clear(s.pendingTimes)
+	clear(s.pendingRefs)
+	s.pendingTimes = s.pendingTimes[:0]
+	s.pendingRefs = s.pendingRefs[:0]
+}
+func (s *NetworkStore) commitPendingLocked() {
+	for _, r := range s.pendingRefs {
+		r.entry.refs[r.metricIdx] = r.ref
+	}
+	clear(s.pendingRefs)
+	s.pendingRefs = s.pendingRefs[:0]
+
+	if len(s.latestSeriesTime)+len(s.pendingTimes) > maxLatestSeriesTimeEntries {
+		cutoff := time.Now().Add(-2 * networkOutOfOrderWindow).UnixMilli()
+		maps.DeleteFunc(s.latestSeriesTime, func(_ seriesTimeKey, ts int64) bool { return ts < cutoff })
+		s.clearRefCachesLocked()
+	}
+	for _, u := range s.pendingTimes {
+		if u.entry.hasLatest[u.metricIdx] {
+			if u.ts > u.entry.latest[u.metricIdx] {
+				u.entry.latest[u.metricIdx] = u.ts
+				s.latestSeriesTime[u.key] = u.ts
+			}
+		} else if len(s.latestSeriesTime) < maxLatestSeriesTimeEntries {
+			u.entry.latest[u.metricIdx] = u.ts
+			u.entry.hasLatest[u.metricIdx] = true
+			s.latestSeriesTime[u.key] = u.ts
+		}
+	}
+	clear(s.pendingTimes)
+	s.pendingTimes = s.pendingTimes[:0]
+}
+func (s *NetworkStore) resolveSeriesEntryLocked(nodeID string, nc *networkNodeCache, test metrics.NetworkTestResult) *networkSeriesEntry {
+	rawKey := networkRawProbeKey{test.Type, test.Host, test.Port, test.Name}
+	if e := nc.byRawKey[rawKey]; e != nil {
+		return e
+	}
+	normID, seriesKey := normalizeNetworkSeriesKey(networkTestIdentity{test.Type, test.Host, test.Port, test.Name})
+	if seriesKey == "" {
+		return nil
+	}
+	e := nc.bySeriesKey[seriesKey]
+	if e == nil {
+		if s.cachedSeriesCount >= maxLatestSeriesTimeEntries {
+			s.clearRefCachesLocked()
+			nc = s.nodeCacheLocked(nodeID)
+		}
+		e = &networkSeriesEntry{
+			normID:    normID,
+			seriesKey: seriesKey,
+			portLabel: strconv.Itoa(normID.Port),
+		}
+		for i, m := range networkAllMetrics {
+			if ts, ok := s.latestSeriesTime[seriesTimeKey{m, nodeID, seriesKey}]; ok {
+				e.latest[i] = ts
+				e.hasLatest[i] = true
+			}
+		}
+		nc.bySeriesKey[seriesKey] = e
+		s.cachedSeriesCount++
+	}
+	if len(nc.byRawKey) >= maxSeriesPerQuery*2 {
+		clear(nc.byRawKey)
+	}
+	nc.byRawKey[rawKey] = e
+	return e
+}
+func (s *NetworkStore) appendNetworkTestLocked(app storage.Appender, nodeID string, nc *networkNodeCache, test metrics.NetworkTestResult, now time.Time) error {
+	entry := s.resolveSeriesEntryLocked(nodeID, nc, test)
+	if entry == nil {
+		return nil
+	}
+	tsMs, lat := resolveTimestampMillis(test.CheckedAt, now), math.NaN()
 	if test.LatencyMs != nil {
 		lat = *test.LatencyMs
 	}
-	for i, v := range [3]float64{lat, test.PacketLoss, availabilityForTest(test)} {
+	vals := [3]float64{lat, test.PacketLoss, availabilityForTest(test)}
+	for i, v := range vals {
 		if v-v != 0 {
 			continue
 		}
-		key := seriesTimeKey{networkAllMetrics[i], nodeID, seriesKey}
-		if latest, ok := s.latestSeriesTime[key]; ok && tsMs <= latest {
+		if entry.hasLatest[i] && tsMs <= entry.latest[i] {
 			continue
 		}
-		if _, err := app.Append(0, labels.FromStrings(labels.MetricName, networkAllMetrics[i], "node_id", nodeID, "type", id.Type, "host", id.Host, "port", portLabel, "name", id.Name), tsMs, v); err == nil {
-			updates[key] = max(updates[key], tsMs)
+		ref := entry.refs[i]
+		var newRef storage.SeriesRef
+		var err error
+		if ref != 0 {
+			newRef, err = app.Append(ref, labels.EmptyLabels(), tsMs, v)
+			if err != nil && isStaleSeriesRefErr(err) {
+				ref = 0
+			}
+		}
+		if ref == 0 {
+			lset := labels.FromStrings(
+				labels.MetricName, networkAllMetrics[i],
+				"node_id", nodeID,
+				"type", entry.normID.Type,
+				"host", entry.normID.Host,
+				"port", entry.portLabel,
+				"name", entry.normID.Name,
+			)
+			newRef, err = app.Append(0, lset, tsMs, v)
+		}
+		if err == nil {
+			s.pendingTimes = append(s.pendingTimes, networkPendingTime{
+				entry:     entry,
+				key:       seriesTimeKey{networkAllMetrics[i], nodeID, entry.seriesKey},
+				metricIdx: uint8(i),
+				ts:        tsMs,
+			})
+			if newRef != 0 && newRef != entry.refs[i] {
+				s.pendingRefs = append(s.pendingRefs, networkPendingRef{entry, uint8(i), newRef})
+			}
 		} else if !isIgnorableAppendErr(err) {
 			return err
 		}
@@ -427,6 +807,7 @@ func (s *NetworkStore) ensureLatestSeriesTimeLoaded(now time.Time) error {
 		return err
 	}
 	s.latestSeriesTime, s.latestLoaded = latest, true
+	s.clearRefCachesLocked()
 	return nil
 }
 func resolveTimestampMillis(checkedAt int64, now time.Time) int64 {

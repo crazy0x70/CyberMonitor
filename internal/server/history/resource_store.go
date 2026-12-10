@@ -49,19 +49,31 @@ type resourceSample struct {
 }
 type resourceAccumulator struct{ cpu, memory, rx, tx *metricSeries }
 
+type resourceRefUpdate struct {
+	nodeID string
+	refs   [4]storage.SeriesRef
+}
+type resourceFlushedNode struct {
+	nodeID string
+	last   *resourceBucket
+}
+
 // ResourceStore persists 30s-averaged resource metrics; lock order is retentionMu -> mu.
 type ResourceStore struct {
 	tsdbStore
-	retentionMu   sync.Mutex
-	accumulators  map[string]*resourceBucket
-	pending       map[string][]*resourceBucket
-	committed     map[string]int64
-	clock         time.Time
-	retentionDays atomic.Int32
-	diagLog       atomic.Int64
-	purgeCh       chan int64
-	purgeDone     chan struct{}
-	purgeCancel   context.CancelFunc
+	retentionMu       sync.Mutex
+	accumulators      map[string]*resourceBucket
+	pending           map[string][]*resourceBucket
+	committed         map[string]int64
+	seriesRefs        map[string][4]storage.SeriesRef
+	pendingRefUpdates []resourceRefUpdate
+	flushedNodes      []resourceFlushedNode
+	clock             time.Time
+	retentionDays     atomic.Int32
+	diagLog           atomic.Int64
+	purgeCh           chan int64
+	purgeDone         chan struct{}
+	purgeCancel       context.CancelFunc
 }
 
 func (s ResourceSeriesStats) Avg() float64 {
@@ -103,7 +115,14 @@ func OpenResourceStore(dir string, retentionDays int) (*ResourceStore, error) {
 	if !ValidResourceRetentionDays(retentionDays) {
 		retentionDays = DefaultResourceRetentionDays
 	}
-	s := &ResourceStore{accumulators: map[string]*resourceBucket{}, pending: map[string][]*resourceBucket{}, committed: map[string]int64{}, purgeCh: make(chan int64, 1), purgeDone: make(chan struct{})}
+	s := &ResourceStore{
+		accumulators: map[string]*resourceBucket{},
+		pending:      map[string][]*resourceBucket{},
+		committed:    map[string]int64{},
+		seriesRefs:   map[string][4]storage.SeriesRef{},
+		purgeCh:      make(chan int64, 1),
+		purgeDone:    make(chan struct{}),
+	}
 	if err := s.init(dir, "resource history dir required", time.Duration(retentionDays)*24*time.Hour, 0, resourceMaxBytes, errNilResourceStore, resourceNameMatcher); err != nil {
 		return nil, err
 	}
@@ -114,10 +133,12 @@ func OpenResourceStore(dir string, retentionDays int) (*ResourceStore, error) {
 	s.onReset = func(id string) {
 		if id == "" {
 			s.accumulators, s.pending, s.committed = map[string]*resourceBucket{}, map[string][]*resourceBucket{}, map[string]int64{}
+			clear(s.seriesRefs)
 		} else {
 			delete(s.accumulators, id)
 			delete(s.pending, id)
 			delete(s.committed, id)
+			delete(s.seriesRefs, id)
 		}
 	}
 	s.hasInMem = func(id string) bool { return s.accumulators[id] != nil || len(s.pending[id]) > 0 }
@@ -173,35 +194,38 @@ func (s *ResourceStore) Observe(nodeID string, stats metrics.NodeStats, now time
 	if sample.valid == [4]bool{} {
 		return nil
 	}
-	return s.withLock(func() error {
-		bucketStart := s.advanceClockLocked(now).Truncate(resourceBucketInterval)
-		if wm, ok := s.committed[id]; ok && bucketStart.UnixMilli() <= wm {
-			if allowRateLimitedLog(&s.diagLog, now) {
-				log.Printf("history 资源迟到样本并入当前桶 node=%s bucket=%d watermark=%d", id, bucketStart.Unix(), wm/1000)
-			}
-			bucketStart = time.UnixMilli(wm).UTC().Add(resourceBucketInterval)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return errNilResourceStore
+	}
+	bucketStart := s.advanceClockLocked(now).Truncate(resourceBucketInterval)
+	if wm, ok := s.committed[id]; ok && bucketStart.UnixMilli() <= wm {
+		if allowRateLimitedLog(&s.diagLog, now) {
+			log.Printf("history 资源迟到样本并入当前桶 node=%s bucket=%d watermark=%d", id, bucketStart.Unix(), wm/1000)
 		}
-		acc := s.accumulators[id]
-		if acc == nil || bucketStart.After(acc.start) {
-			if acc != nil {
-				s.enqueuePendingLocked(id, acc)
-			} else if len(s.accumulators) >= resourceAccumulatorLimit {
-				if s.allowCapLog(now) {
-					log.Printf("history 资源累积器已达上限（%d），忽略新节点 %s", resourceAccumulatorLimit, id)
-				}
-				return nil
+		bucketStart = time.UnixMilli(wm).UTC().Add(resourceBucketInterval)
+	}
+	acc := s.accumulators[id]
+	if acc == nil || bucketStart.After(acc.start) {
+		if acc != nil {
+			s.enqueuePendingLocked(id, acc)
+		} else if len(s.accumulators) >= resourceAccumulatorLimit {
+			if s.allowCapLog(now) {
+				log.Printf("history 资源累积器已达上限（%d），忽略新节点 %s", resourceAccumulatorLimit, id)
 			}
-			acc = &resourceBucket{start: bucketStart}
-			s.accumulators[id] = acc
+			return nil
 		}
-		for i, ok := range sample.valid {
-			if ok {
-				acc.sum[i], acc.count[i] = acc.sum[i]+sample.values[i], acc.count[i]+1
-			}
+		acc = &resourceBucket{start: bucketStart}
+		s.accumulators[id] = acc
+	}
+	for i, ok := range sample.valid {
+		if ok {
+			acc.sum[i], acc.count[i] = acc.sum[i]+sample.values[i], acc.count[i]+1
 		}
-		_ = s.flushPendingLocked(id, s.clock)
-		return nil
-	})
+	}
+	_ = s.flushPendingLocked(id, s.clock)
+	return nil
 }
 func (s *ResourceStore) base() *tsdbStore {
 	if s == nil {
@@ -217,10 +241,15 @@ func (s *ResourceStore) HasNodeHistory(id string) (bool, error) {
 	return s.base().has(id, errNilResourceStore)
 }
 func (s *ResourceStore) FlushExpired(now time.Time) error {
-	if s == nil {
+	if s == nil || s.db == nil {
 		return errNilResourceStore
 	}
-	return s.withLock(func() error { return s.flushCompletedLocked(now) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() || s.db == nil {
+		return errNilResourceStore
+	}
+	return s.flushCompletedLocked(now)
 }
 func (s *ResourceStore) SetRetentionDays(days int) error { return s.applyRetention(days, nil) }
 func (s *ResourceStore) SyncRetention(latest func() int) error {
@@ -404,12 +433,63 @@ func (s *ResourceStore) markCommittedLocked(nodeID string, bucket *resourceBucke
 		s.committed[nodeID] = start
 	}
 }
+func (s *ResourceStore) storeSeriesRefsLocked(nodeID string, refs [4]storage.SeriesRef) {
+	if _, ok := s.seriesRefs[nodeID]; !ok && len(s.seriesRefs) >= resourceAccumulatorLimit {
+		clear(s.seriesRefs)
+	}
+	s.seriesRefs[nodeID] = refs
+}
+func appendResourceMetric(app storage.Appender, nodeID string, metricIdx int, ref storage.SeriesRef, tsMs int64, val float64) (storage.SeriesRef, error) {
+	if ref != 0 {
+		newRef, err := app.Append(ref, labels.EmptyLabels(), tsMs, val)
+		if err == nil {
+			return newRef, nil
+		}
+		if !isStaleSeriesRefErr(err) {
+			return 0, err
+		}
+	}
+	return app.Append(0, labels.FromStrings(labels.MetricName, resourceMetricNames[metricIdx], "node_id", nodeID), tsMs, val)
+}
 func (s *ResourceStore) flushCompletedLocked(now time.Time) error {
 	flushAt := s.advanceClockLocked(now)
-	for id, bucket := range s.accumulators {
-		if !bucket.start.Add(resourceBucketInterval).After(flushAt) {
-			s.enqueuePendingLocked(id, bucket)
-			delete(s.accumulators, id)
+	if len(s.pending) == 0 {
+		s.flushedNodes = s.flushedNodes[:0]
+		for id, bucket := range s.accumulators {
+			if !bucket.start.Add(resourceBucketInterval).After(flushAt) {
+				s.flushedNodes = append(s.flushedNodes, resourceFlushedNode{id, bucket})
+			}
+		}
+		if len(s.flushedNodes) == 0 {
+			return nil
+		}
+		if s.flushDirectBucketsLocked() {
+			return nil
+		}
+		// Fallback on batch failure: move expired buckets into s.pending and retry per node.
+		for _, fn := range s.flushedNodes {
+			s.enqueuePendingLocked(fn.nodeID, fn.last)
+			delete(s.accumulators, fn.nodeID)
+		}
+		clear(s.flushedNodes)
+		s.flushedNodes = s.flushedNodes[:0]
+	} else {
+		for id, bucket := range s.accumulators {
+			if !bucket.start.Add(resourceBucketInterval).After(flushAt) {
+				s.enqueuePendingLocked(id, bucket)
+				delete(s.accumulators, id)
+			}
+		}
+		if len(s.pending) == 0 {
+			return nil
+		}
+		if len(s.pending) == 1 {
+			for id := range s.pending {
+				return s.flushPendingLocked(id, flushAt)
+			}
+		}
+		if s.flushAllPendingBatchLocked() {
+			return nil
 		}
 	}
 	var errs []error
@@ -418,17 +498,144 @@ func (s *ResourceStore) flushCompletedLocked(now time.Time) error {
 	}
 	return errors.Join(errs...)
 }
+func (s *ResourceStore) flushDirectBucketsLocked() bool {
+	s.pendingRefUpdates = s.pendingRefUpdates[:0]
+	app := s.db.Appender(context.Background())
+	appended := false
+	for _, fn := range s.flushedNodes {
+		id, bucket := fn.nodeID, fn.last
+		curRefs := s.seriesRefs[id]
+		refsChanged := false
+		tsMs := bucket.start.UnixMilli()
+		for i, name := range resourceMetricNames {
+			if bucket.count[i] == 0 {
+				continue
+			}
+			newRef, err := appendResourceMetric(app, id, i, curRefs[i], tsMs, bucket.sum[i]/float64(bucket.count[i]))
+			if err == nil {
+				appended = true
+				if newRef != 0 && newRef != curRefs[i] {
+					curRefs[i] = newRef
+					refsChanged = true
+				}
+			} else if !isIgnorableAppendErr(err) {
+				_ = app.Rollback()
+				s.pendingRefUpdates = s.pendingRefUpdates[:0]
+				return false
+			} else if allowRateLimitedLog(&s.diagLog, time.Now()) {
+				log.Printf("history 资源样本已跳过 node=%s ts=%d metric=%s: %v", id, tsMs/1000, name, err)
+			}
+		}
+		if refsChanged {
+			s.pendingRefUpdates = append(s.pendingRefUpdates, resourceRefUpdate{id, curRefs})
+		}
+	}
+	var commitErr error
+	if appended {
+		commitErr = app.Commit()
+	}
+	if commitErr != nil || !appended {
+		_ = app.Rollback()
+	}
+	if commitErr != nil {
+		s.pendingRefUpdates = s.pendingRefUpdates[:0]
+		return false
+	}
+	for _, u := range s.pendingRefUpdates {
+		s.storeSeriesRefsLocked(u.nodeID, u.refs)
+	}
+	for _, fn := range s.flushedNodes {
+		delete(s.accumulators, fn.nodeID)
+		s.markCommittedLocked(fn.nodeID, fn.last)
+	}
+	clear(s.flushedNodes)
+	s.flushedNodes = s.flushedNodes[:0]
+	s.pendingRefUpdates = s.pendingRefUpdates[:0]
+	return true
+}
+func (s *ResourceStore) flushAllPendingBatchLocked() bool {
+	s.pendingRefUpdates = s.pendingRefUpdates[:0]
+	s.flushedNodes = s.flushedNodes[:0]
+	app := s.db.Appender(context.Background())
+	appended := false
+	for id, q := range s.pending {
+		if len(q) == 0 {
+			continue
+		}
+		curRefs := s.seriesRefs[id]
+		refsChanged := false
+		for _, bucket := range q {
+			tsMs := bucket.start.UnixMilli()
+			for i, name := range resourceMetricNames {
+				if bucket.count[i] == 0 {
+					continue
+				}
+				newRef, err := appendResourceMetric(app, id, i, curRefs[i], tsMs, bucket.sum[i]/float64(bucket.count[i]))
+				if err == nil {
+					appended = true
+					if newRef != 0 && newRef != curRefs[i] {
+						curRefs[i] = newRef
+						refsChanged = true
+					}
+				} else if !isIgnorableAppendErr(err) {
+					_ = app.Rollback()
+					clear(s.flushedNodes)
+					s.flushedNodes = s.flushedNodes[:0]
+					s.pendingRefUpdates = s.pendingRefUpdates[:0]
+					return false
+				} else if allowRateLimitedLog(&s.diagLog, time.Now()) {
+					log.Printf("history 资源样本已跳过 node=%s ts=%d metric=%s: %v", id, tsMs/1000, name, err)
+				}
+			}
+		}
+		if refsChanged {
+			s.pendingRefUpdates = append(s.pendingRefUpdates, resourceRefUpdate{id, curRefs})
+		}
+		s.flushedNodes = append(s.flushedNodes, resourceFlushedNode{id, q[len(q)-1]})
+	}
+	var commitErr error
+	if appended {
+		commitErr = app.Commit()
+	}
+	if commitErr != nil || !appended {
+		_ = app.Rollback()
+	}
+	if commitErr != nil {
+		clear(s.flushedNodes)
+		s.flushedNodes = s.flushedNodes[:0]
+		s.pendingRefUpdates = s.pendingRefUpdates[:0]
+		return false
+	}
+	for _, u := range s.pendingRefUpdates {
+		s.storeSeriesRefsLocked(u.nodeID, u.refs)
+	}
+	for _, fn := range s.flushedNodes {
+		s.markCommittedLocked(fn.nodeID, fn.last)
+	}
+	clear(s.pending)
+	clear(s.flushedNodes)
+	s.flushedNodes = s.flushedNodes[:0]
+	s.pendingRefUpdates = s.pendingRefUpdates[:0]
+	return true
+}
 func (s *ResourceStore) flushPendingLocked(nodeID string, now time.Time) error {
 	for q := s.pending[nodeID]; len(q) > 0; q = q[1:] {
 		bucket, tsMs := q[0], q[0].start.UnixMilli()
+		curRefs := s.seriesRefs[nodeID]
+		refsChanged := false
 		err := runAppendTx(s.db.Appender(context.Background()), func(app storage.Appender) (bool, error) {
 			appended := false
 			for i, name := range resourceMetricNames {
 				if bucket.count[i] == 0 {
 					continue
 				}
-				if _, err := app.Append(0, labels.FromStrings(labels.MetricName, name, "node_id", nodeID), tsMs, bucket.sum[i]/float64(bucket.count[i])); err == nil {
+				newRef, err := appendResourceMetric(app, nodeID, i, curRefs[i], tsMs, bucket.sum[i]/float64(bucket.count[i]))
+				if err == nil {
 					appended = true
+					if newRef != 0 && newRef != curRefs[i] {
+						curRefs[i] = newRef
+						refsChanged = true
+					}
 				} else if !isIgnorableAppendErr(err) {
 					return false, err
 				} else if allowRateLimitedLog(&s.diagLog, time.Now()) {
@@ -443,6 +650,9 @@ func (s *ResourceStore) flushPendingLocked(nodeID string, now time.Time) error {
 				log.Printf("history 资源桶写入失败，保留待重试 node=%s ts=%d: %v", nodeID, bucket.start.Unix(), err)
 			}
 			return err
+		}
+		if refsChanged {
+			s.storeSeriesRefsLocked(nodeID, curRefs)
 		}
 		s.markCommittedLocked(nodeID, bucket)
 	}

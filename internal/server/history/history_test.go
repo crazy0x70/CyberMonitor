@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,6 +12,9 @@ import (
 	"time"
 
 	"cyber_monitor/internal/metrics"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 )
 
 func TestParseNetworkSeriesKeyAllowsPipeInName(t *testing.T) {
@@ -570,5 +574,332 @@ func TestOpenTSDBWithRecoveryQuarantinesCorruptionAndPreservesLockedDB(t *testin
 	matchesAfterLock, err := filepath.Glob(corruptDir + ".corrupt-*")
 	if err != nil || len(matchesAfterLock) != 1 {
 		t.Fatalf("expected lock contention NOT to quarantine active TSDB, got %v (err=%v)", matchesAfterLock, err)
+	}
+}
+
+type errNotFoundOnRefAppender struct {
+	storage.Appender
+	notFoundCalls int
+	relabelCalls  int
+}
+
+func (a *errNotFoundOnRefAppender) Append(ref storage.SeriesRef, l labels.Labels, t int64, v float64) (storage.SeriesRef, error) {
+	if ref != 0 {
+		a.notFoundCalls++
+		return 0, storage.ErrNotFound
+	}
+	a.relabelCalls++
+	return a.Appender.Append(0, l, t, v)
+}
+
+func TestNetworkStoreSeriesRefInvalidationReopenDeleteClear(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenNetworkStore(dir)
+	if err != nil {
+		t.Fatalf("OpenNetworkStore failed: %v", err)
+	}
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Minute)
+	lat1, lat2, lat3 := 11.5, 22.5, 33.5
+	makeTest := func(lat float64, ts time.Time) metrics.NetworkTestResult {
+		v := lat
+		return metrics.NetworkTestResult{
+			Name: "CF-Primary", Type: "tcp", Host: "1.1.1.1", Port: 443,
+			LatencyMs: &v, PacketLoss: 0, Status: "ok", CheckedAt: ts.Unix(),
+		}
+	}
+
+	// 1. Initial write populates cached SeriesRefs for node-a and node-b.
+	if err := store.AppendBatch("node-a", []metrics.NetworkTestResult{makeTest(lat1, base)}, base); err != nil {
+		t.Fatalf("AppendBatch(node-a) failed: %v", err)
+	}
+	if err := store.AppendBatch("node-b", []metrics.NetworkTestResult{makeTest(lat1, base)}, base); err != nil {
+		t.Fatalf("AppendBatch(node-b) failed: %v", err)
+	}
+
+	_, skey := normalizeNetworkSeriesKey(networkTestIdentity{"tcp", "1.1.1.1", 443, "CF-Primary"})
+	store.mu.Lock()
+	entryA := store.nodeCaches["node-a"].bySeriesKey[skey]
+	entryB := store.nodeCaches["node-b"].bySeriesKey[skey]
+	if entryA == nil || entryB == nil {
+		store.mu.Unlock()
+		t.Fatalf("expected cached entries for node-a and node-b")
+	}
+	origRefsA := entryA.refs
+	for i, r := range origRefsA {
+		if r == 0 {
+			store.mu.Unlock()
+			t.Fatalf("expected non-zero cached SeriesRef[%d] for node-a", i)
+		}
+	}
+	// 2. Corrupt node-a cached refs to simulate head truncation / GC'd refs.
+	entryA.refs = [3]storage.SeriesRef{999999991, 999999992, 999999993}
+	store.mu.Unlock()
+
+	t2 := base.Add(10 * time.Second)
+	if err := store.AppendBatch("node-a", []metrics.NetworkTestResult{makeTest(lat2, t2)}, t2); err != nil {
+		t.Fatalf("AppendBatch after stale ref corruption failed: %v", err)
+	}
+	store.mu.Lock()
+	repairedRefsA := store.nodeCaches["node-a"].bySeriesKey[skey].refs
+	store.mu.Unlock()
+	if repairedRefsA != origRefsA {
+		t.Fatalf("expected stale refs repaired back to %v, got %v", origRefsA, repairedRefsA)
+	}
+
+	// 3. Explicitly verify storage.ErrNotFound fallback path with wrapper appender.
+	t3 := base.Add(20 * time.Second)
+	store.mu.Lock()
+	mockApp := &errNotFoundOnRefAppender{Appender: store.db.Appender(context.Background())}
+	store.pendingTimes = store.pendingTimes[:0]
+	store.pendingRefs = store.pendingRefs[:0]
+	err = store.appendNetworkTestLocked(mockApp, "node-a", store.nodeCacheLocked("node-a"), makeTest(lat3, t3), t3)
+	if err == nil {
+		err = mockApp.Commit()
+		if err == nil {
+			store.commitPendingLocked()
+		}
+	} else {
+		_ = mockApp.Rollback()
+		store.discardPendingLocked()
+	}
+	store.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ErrNotFound fallback append failed: %v", err)
+	}
+	if mockApp.notFoundCalls != 3 || mockApp.relabelCalls != 3 {
+		t.Fatalf("expected 3 ErrNotFound fallbacks and 3 relabels, got notFound=%d relabel=%d", mockApp.notFoundCalls, mockApp.relabelCalls)
+	}
+
+	// Verify all 3 samples persisted cleanly for node-a.
+	rawA, err := store.QueryRangeRaw(context.Background(), "node-a", base.Add(-time.Minute), t3.Add(time.Minute))
+	if err != nil || rawA[skey] == nil || len(rawA[skey].Times) != 3 {
+		t.Fatalf("expected 3 samples for node-a after stale/ErrNotFound recovery, got err=%v entry=%+v", err, rawA[skey])
+	}
+
+	// 4. DeleteNode invalidates only node-a's cached refs while keeping node-b intact.
+	if err := store.DeleteNode("node-a"); err != nil {
+		t.Fatalf("DeleteNode(node-a) failed: %v", err)
+	}
+	store.mu.Lock()
+	_, hasA := store.nodeCaches["node-a"]
+	_, hasB := store.nodeCaches["node-b"]
+	store.mu.Unlock()
+	if hasA || !hasB {
+		t.Fatalf("expected DeleteNode to evict node-a and keep node-b, got hasA=%v hasB=%v", hasA, hasB)
+	}
+	if err := store.AppendBatch("node-a", []metrics.NetworkTestResult{makeTest(44.5, base.Add(5*time.Second))}, t3); err != nil {
+		t.Fatalf("re-append node-a after DeleteNode failed: %v", err)
+	}
+
+	// 5. Clear invalidates all cached refs.
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	store.mu.Lock()
+	cacheLen, seriesCnt := len(store.nodeCaches), store.cachedSeriesCount
+	store.mu.Unlock()
+	if cacheLen != 0 || seriesCnt != 0 {
+		t.Fatalf("expected Clear to empty ref caches, got nodeCaches=%d cachedSeriesCount=%d", cacheLen, seriesCnt)
+	}
+
+	// 6. AppendBatches multi-node batching + same-node duplicate dedup isolation.
+	t4 := base.Add(40 * time.Second)
+	t5 := base.Add(50 * time.Second)
+	if err := store.AppendBatches([]NetworkNodeBatch{
+		{NodeID: "node-a", Tests: []metrics.NetworkTestResult{makeTest(10.0, t4)}},
+		{NodeID: "node-b", Tests: []metrics.NetworkTestResult{makeTest(20.0, t4)}},
+		{NodeID: "node-a", Tests: []metrics.NetworkTestResult{makeTest(999.0, t4)}}, // duplicate timestamp -> rejected
+		{NodeID: "node-a", Tests: []metrics.NetworkTestResult{makeTest(30.0, t5)}},
+	}, t5); err != nil {
+		t.Fatalf("AppendBatches failed: %v", err)
+	}
+	rawA2, err := store.QueryRangeRaw(context.Background(), "node-a", t4.Add(-time.Second), t5.Add(time.Second))
+	if err != nil || rawA2[skey] == nil || len(rawA2[skey].Times) != 2 {
+		t.Fatalf("expected 2 deduplicated samples for node-a, got err=%v entry=%+v", err, rawA2[skey])
+	}
+	if math.Abs(*rawA2[skey].Latency[0]-10.0) > 1e-6 || math.Abs(*rawA2[skey].Latency[1]-30.0) > 1e-6 {
+		t.Fatalf("unexpected node-a latencies after AppendBatches dedup: %v, %v", *rawA2[skey].Latency[0], *rawA2[skey].Latency[1])
+	}
+
+	// 7. Reopen safety: fresh empty cache, prewarmed dedup, new writes succeed and preserve history.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	reopened, err := OpenNetworkStore(dir)
+	if err != nil {
+		t.Fatalf("reopen OpenNetworkStore failed: %v", err)
+	}
+	defer reopened.Close()
+	if len(reopened.nodeCaches) != 0 {
+		t.Fatalf("expected empty nodeCaches on reopen, got %d", len(reopened.nodeCaches))
+	}
+	t6 := base.Add(60 * time.Second)
+	if err := reopened.AppendBatch("node-a", []metrics.NetworkTestResult{makeTest(40.0, t6)}, t6); err != nil {
+		t.Fatalf("AppendBatch after reopen failed: %v", err)
+	}
+	rawReopen, err := reopened.QueryRangeRaw(context.Background(), "node-a", t4.Add(-time.Second), t6.Add(time.Second))
+	if err != nil || rawReopen[skey] == nil || len(rawReopen[skey].Times) != 3 {
+		t.Fatalf("expected 3 samples across reopen, got err=%v entry=%+v", err, rawReopen[skey])
+	}
+
+	// 8. Concurrent group-commit stress under -race (multiple writers + readers + AppendBatches).
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			nid := fmt.Sprintf("conc-node-%d", gid%6)
+			for step := 0; step < 15; step++ {
+				ts := t6.Add(time.Duration(step*2+gid+1) * time.Second)
+				if err := reopened.AppendBatch(nid, []metrics.NetworkTestResult{makeTest(float64(10+step), ts)}, ts); err != nil {
+					t.Errorf("concurrent AppendBatch(%s) failed: %v", nid, err)
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for step := 0; step < 10; step++ {
+			if _, err := reopened.QueryPublicRange(context.Background(), "conc-node-0", base, t6.Add(time.Minute)); err != nil {
+				t.Errorf("concurrent QueryPublicRange failed: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestResourceStoreSeriesRefInvalidationReopenDeleteClear(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenResourceStore(dir, 7)
+	if err != nil {
+		t.Fatalf("OpenResourceStore failed: %v", err)
+	}
+
+	base := time.Now().UTC().Truncate(resourceBucketInterval).Add(-time.Hour)
+	makeStats := func(cpu, mem, rx, tx float64) metrics.NodeStats {
+		return metrics.NodeStats{
+			CPU:     metrics.CPUInfo{UsagePercent: cpu},
+			Memory:  metrics.MemInfo{Total: 16 << 30, Used: 8 << 30, UsedPercent: mem},
+			Network: metrics.NetworkIO{RxBytesPerSec: rx, TxBytesPerSec: tx},
+		}
+	}
+
+	// 1. Batched FlushExpired across 6 nodes populates cached SeriesRefs.
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("rnode-%d", i)
+		if err := store.Observe(id, makeStats(float64(10+i), float64(40+i), 1000, 500), base); err != nil {
+			t.Fatalf("Observe(%s) failed: %v", id, err)
+		}
+	}
+	if err := store.FlushExpired(base.Add(resourceBucketInterval)); err != nil {
+		t.Fatalf("FlushExpired failed: %v", err)
+	}
+	store.mu.Lock()
+	origRefs0 := store.seriesRefs["rnode-0"]
+	for i, r := range origRefs0 {
+		if r == 0 {
+			store.mu.Unlock()
+			t.Fatalf("expected non-zero cached resource SeriesRef[%d]", i)
+		}
+	}
+	// 2. Corrupt cached refs for rnode-0 to test automatic stale-ref fallback in direct batch flush.
+	store.seriesRefs["rnode-0"] = [4]storage.SeriesRef{88888881, 88888882, 88888883, 88888884}
+	store.mu.Unlock()
+
+	t2 := base.Add(resourceBucketInterval)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("rnode-%d", i)
+		if err := store.Observe(id, makeStats(float64(20+i), float64(50+i), 2000, 1000), t2); err != nil {
+			t.Fatalf("Observe(%s, t2) failed: %v", id, err)
+		}
+	}
+	if err := store.FlushExpired(t2.Add(resourceBucketInterval)); err != nil {
+		t.Fatalf("FlushExpired(t2) after stale ref corruption failed: %v", err)
+	}
+	store.mu.Lock()
+	repairedRefs0 := store.seriesRefs["rnode-0"]
+	store.mu.Unlock()
+	if repairedRefs0 != origRefs0 {
+		t.Fatalf("expected repaired resource refs %v, got %v", origRefs0, repairedRefs0)
+	}
+
+	// 3. Explicitly verify storage.ErrNotFound fallback in appendResourceMetric.
+	t3 := base.Add(2 * resourceBucketInterval)
+	store.mu.Lock()
+	mockApp := &errNotFoundOnRefAppender{Appender: store.db.Appender(context.Background())}
+	gotRef, err := appendResourceMetric(mockApp, "rnode-0", 0, origRefs0[0], t3.UnixMilli(), 30.0)
+	if err != nil {
+		_ = mockApp.Rollback()
+		store.mu.Unlock()
+		t.Fatalf("appendResourceMetric ErrNotFound fallback failed: %v", err)
+	}
+	if err := mockApp.Commit(); err != nil {
+		_ = mockApp.Rollback()
+		store.mu.Unlock()
+		t.Fatalf("mockApp.Commit failed: %v", err)
+	}
+	store.mu.Unlock()
+	if mockApp.notFoundCalls != 1 || mockApp.relabelCalls != 1 || gotRef != origRefs0[0] {
+		t.Fatalf("expected 1 ErrNotFound fallback + relabel returning %v, got nf=%d rl=%d ref=%v", origRefs0[0], mockApp.notFoundCalls, mockApp.relabelCalls, gotRef)
+	}
+
+	// 4. DeleteNode invalidates only rnode-0's cached refs.
+	if err := store.DeleteNode("rnode-0"); err != nil {
+		t.Fatalf("DeleteNode(rnode-0) failed: %v", err)
+	}
+	store.mu.Lock()
+	_, hasR0 := store.seriesRefs["rnode-0"]
+	_, hasR1 := store.seriesRefs["rnode-1"]
+	store.mu.Unlock()
+	if hasR0 || !hasR1 {
+		t.Fatalf("expected DeleteNode to evict rnode-0 and keep rnode-1, got hasR0=%v hasR1=%v", hasR0, hasR1)
+	}
+
+	// 5. Clear invalidates all cached refs.
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	store.mu.Lock()
+	refsAfterClear := len(store.seriesRefs)
+	store.mu.Unlock()
+	if refsAfterClear != 0 {
+		t.Fatalf("expected Clear to empty resource seriesRefs, got %d", refsAfterClear)
+	}
+
+	// 6. Write fresh buckets, reopen, and verify continuity + fresh ref population.
+	t4 := base.Add(4 * resourceBucketInterval)
+	if err := store.Observe("rnode-1", makeStats(55, 65, 3000, 1500), t4); err != nil {
+		t.Fatalf("Observe(t4) failed: %v", err)
+	}
+	if err := store.FlushExpired(t4.Add(resourceBucketInterval)); err != nil {
+		t.Fatalf("FlushExpired(t4) failed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	reopened, err := OpenResourceStore(dir, 7)
+	if err != nil {
+		t.Fatalf("reopen OpenResourceStore failed: %v", err)
+	}
+	defer reopened.Close()
+	if len(reopened.seriesRefs) != 0 {
+		t.Fatalf("expected empty seriesRefs on reopen, got %d", len(reopened.seriesRefs))
+	}
+	t5 := t4.Add(resourceBucketInterval)
+	if err := reopened.Observe("rnode-1", makeStats(75, 85, 4000, 2000), t5); err != nil {
+		t.Fatalf("Observe(t5) after reopen failed: %v", err)
+	}
+	if err := reopened.FlushExpired(t5.Add(resourceBucketInterval)); err != nil {
+		t.Fatalf("FlushExpired(t5) after reopen failed: %v", err)
+	}
+	hist, err := reopened.QueryPublicRange(context.Background(), "rnode-1", t4.Add(-time.Minute), t5.Add(time.Minute))
+	if err != nil || len(hist.Times) != 2 {
+		t.Fatalf("expected 2 persisted resource buckets across reopen, got err=%v entry=%+v", err, hist)
+	}
+	if math.Abs(*hist.CPU[0]-55) > 1e-6 || math.Abs(*hist.CPU[1]-75) > 1e-6 {
+		t.Fatalf("unexpected CPU values across reopen: %v, %v", *hist.CPU[0], *hist.CPU[1])
 	}
 }
