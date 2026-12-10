@@ -599,9 +599,9 @@ func (s *Store) sfEvalThresholdRuleLocked(rule AlertRule, scope sfCompiledScope,
 			if sfRetryDue(state, now) {
 				alertEvents, state.NextRetryAt = append(alertEvents, mkEv(state.EventID, state.ViolatedRatio, value, rule.DurationSec, state.Delivered, true, offline || !known)), time.Time{}
 				save(state)
-			} else if rule.Repeat == alertRepeatBackoff && !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
-				repRatio, repID, step := scIf(window.ready, curRatio, state.ViolatedRatio), sfNewRuleEventID(now), state.NextRepeatAt.Sub(state.LastNotifiedAt)
-				alertEvents = append(alertEvents, mkEv(repID, repRatio, value, rule.DurationSec, nil, false, offline || !known))
+			} else if !offline && known && window.ready && rule.Repeat == alertRepeatBackoff && !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
+				repRatio, repID, step := curRatio, sfNewRuleEventID(now), state.NextRepeatAt.Sub(state.LastNotifiedAt)
+				alertEvents = append(alertEvents, mkEv(repID, repRatio, value, rule.DurationSec, nil, false, false))
 				state.EventID, state.ViolatedRatio, state.Delivered, state.RetryCount = repID, scClonePtr(repRatio), nil, 0
 				state.NextRetryAt, state.LastNotifiedAt, state.NextRepeatAt = time.Time{}, now, now.Add(min(scIf(step > 0, step, 15*time.Minute)*2, 24*time.Hour))
 				save(state)
@@ -616,7 +616,7 @@ func (s *Store) sfEvalThresholdRuleLocked(rule AlertRule, scope sfCompiledScope,
 			save(RuleAlertState{State: ruleStateFiring, FiringSince: now, LastNotifiedAt: now, NextRepeatAt: scIf(rule.Repeat == alertRepeatBackoff, now.Add(15*time.Minute), time.Time{}), EventID: evID, ViolatedRatio: scClonePtr(curRatio)})
 		} else if recovered && isFiring {
 			dur := scIf(state.FiringSince.IsZero(), int64(0), int64(now.Sub(state.FiringSince).Seconds()))
-			if rule.NotifyRecover && !(!state.FiringSince.IsZero() && state.LastNotifiedAt.Equal(state.FiringSince) && state.RetryCount > 0 && len(state.Delivered) == 0) {
+			if rule.NotifyRecover && (state.FiringDelivered || len(state.Delivered) > 0) {
 				newID := sfNewRuleEventID(now)
 				recoveryEvents = append(recoveryEvents, mkEv(newID, curRatio, value, dur, nil, false, false))
 				save(RuleAlertState{State: ruleStateOK, FiringSince: state.FiringSince, LastNotifiedAt: state.LastNotifiedAt, EventID: newID, ViolatedRatio: scClonePtr(curRatio), RecoveryValue: scPtr(value), RecoveryDurationSec: scPtr(dur)})
@@ -854,14 +854,14 @@ func (s *Store) applyTrafficCounterLocked(nodeID string, profile *NodeProfile, s
 		profile.TrafficCounter = &TrafficCounter{CycleStart: start.Unix(), LastSent: sent, LastRecv: recv}
 		return true, true
 	}
-	if sent == 0 && recv == 0 && (c.LastSent > 0 || c.LastRecv > 0) {
-		return false, false
-	}
 	reset, clamped := s.sfSyncTrafficCycleLocked(nodeID, c, start, next)
+	changed, cycleReset = reset || clamped, reset || clamped
+	if sent == 0 && recv == 0 && (c.LastSent > 0 || c.LastRecv > 0) {
+		return changed, cycleReset
+	}
 	if reset {
 		c.LastSent, c.LastRecv = sent, recv
 	}
-	changed, cycleReset = reset || clamped, reset || clamped
 	rebooted := prevUptimeSec == 0 || (stats.UptimeSec > 0 && stats.UptimeSec < prevUptimeSec)
 	inc := func(cur, last uint64) uint64 { return scIf(cur >= last, cur-last, scIf(rebooted, cur, uint64(0))) }
 	if incS, incR := inc(sent, c.LastSent), inc(recv, c.LastRecv); incS > 0 || incR > 0 || sent != c.LastSent || recv != c.LastRecv {
@@ -924,6 +924,17 @@ func (s *Store) sfRecordRuleDelivery(batch RuleNoticeBatch, results map[string]b
 		if !ok || st.EventID != ev.EventID {
 			continue
 		}
+		if len(batch.Channels) == 0 && len(results) == 0 {
+			if batch.Kind == ruleNoticeRecovery {
+				delete(s.alertStates, key)
+				needsPersist = true
+			} else if st.RetryCount != 0 || !st.NextRetryAt.IsZero() {
+				st.RetryCount, st.NextRetryAt = 0, time.Time{}
+				s.alertStates[key] = st
+				needsPersist = true
+			}
+			continue
+		}
 		allOK := len(results) > 0
 		for chID, sent := range results {
 			if sent {
@@ -931,6 +942,9 @@ func (s *Store) sfRecordRuleDelivery(batch RuleNoticeBatch, results map[string]b
 					st.Delivered = make(map[string]bool)
 				}
 				st.Delivered[chID] = true
+				if batch.Kind == ruleNoticeAlert {
+					st.FiringDelivered = true
+				}
 			}
 			allOK = allOK && st.Delivered[chID]
 		}

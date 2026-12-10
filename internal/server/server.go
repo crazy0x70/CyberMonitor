@@ -828,6 +828,7 @@ type RuleAlertState struct {
 	LastNotifiedAt      time.Time       `json:"last_notified_at,omitempty"`
 	NextRepeatAt        time.Time       `json:"next_repeat_at,omitempty"`
 	Delivered           map[string]bool `json:"delivered,omitempty"`
+	FiringDelivered     bool            `json:"firing_delivered,omitempty"`
 	RetryCount          int             `json:"retry_count,omitempty"`
 	NextRetryAt         time.Time       `json:"next_retry_at,omitempty"`
 	LastStepPct         float64         `json:"last_step_pct,omitempty"`
@@ -885,6 +886,7 @@ type ConfigTransferProfile struct {
 	Group                string          `json:"group,omitempty"`
 	Tags                 []string        `json:"tags,omitempty"`
 	Groups               []string        `json:"groups,omitempty"`
+	GroupSeeded          bool            `json:"group_seeded,omitempty"`
 	Region               string          `json:"region,omitempty"`
 	HideFromCR           bool            `json:"hide_from_cr,omitempty"`
 	HideFromAll          bool            `json:"hide_from_all,omitempty"`
@@ -3400,6 +3402,9 @@ func (s *Store) ImportConfig(payload ConfigTransferData) (SettingsView, error) {
 	})
 	v, optStr := payload.Settings, func(raw string) *string { return scIf(scTrim(raw) != "", scPtr(scTrim(raw)), nil) }
 	groups, tree, cat, rules := slices.Clone(v.Groups), cloneGroupNodes(v.GroupTree), cloneTestCatalog(v.TestCatalog), cloneAlertRules(v.AlertRules)
+	if len(tree) == 0 && len(groups) > 0 {
+		tree = buildGroupTree(groups)
+	}
 	auth := preserveAdminAuthSecrets(cloneAdminAuthSettings(v.AdminAuth), staged.settings.AdminAuth)
 	auth.GitHub.Enabled, auth.OIDC.Enabled = auth.GitHub.Enabled && scTrim(auth.GitHub.ClientSecret) != "", auth.OIDC.Enabled && scTrim(auth.OIDC.ClientSecret) != ""
 	auth.PasswordLoginEnabled = auth.PasswordLoginEnabled || !adminAuthProviderConfigured(auth)
@@ -3503,6 +3508,7 @@ func (s *Store) normalizeProfilesForImportLocked(profiles, existing map[string]*
 	}
 	copyRT := func(dst, src *NodeProfile) {
 		dst.ServerID = scDefaultedTrim(dst.ServerID, scTrim(src.ServerID))
+		dst.GroupSeeded = dst.GroupSeeded || src.GroupSeeded
 		scWhen(dst.TrafficCounter == nil, func() { dst.TrafficCounter = scClonePtr(src.TrafficCounter) })
 		dst.AgentAuthToken, dst.AgentUpdate, dst.AgentUpdateState, dst.AgentUpdateTargetVersion, dst.AgentUpdateMessage, dst.AgentUpdateLeaseUntil, dst.AgentUpdateReportedAt = scTrim(src.AgentAuthToken), scClonePtr(src.AgentUpdate), scTrim(src.AgentUpdateState), scTrim(src.AgentUpdateTargetVersion), scTrim(src.AgentUpdateMessage), src.AgentUpdateLeaseUntil, src.AgentUpdateReportedAt
 	}
@@ -4779,6 +4785,8 @@ func scHashProfile(id string, p *NodeProfile, tickU int64, tickW, snapW *[32][2]
 		if tc.CycleStart > 0 {
 			v ^= uint64(cs)*0x517cc1b727220a95 ^ scIf(tc.CycleStart < cs || tc.CycleStart >= ncs, uint64(0xa5a5a5a5a5a5a5a5), 0)
 			needRec = needRec || (chk && (tc.CycleStart < tickW[rd][0] || tc.CycleStart >= tickW[rd][1]))
+		} else if p.TrafficLimitBytes > 0 {
+			v ^= uint64(cs) * 0x517cc1b727220a95
 		}
 	} else if p.TrafficLimitBytes > 0 {
 		v ^= uint64(cs) * 0x517cc1b727220a95
@@ -6930,6 +6938,13 @@ func readPersistedDataFile(path string) (PersistedData, bool, error) {
 		payload.Nodes[id] = node
 	}
 	payload.OfflineSessions, payload.Alerted, payload.AlertStates = normalizeNodeIDMap("offline_sessions", payload.OfflineSessions), normalizeNodeIDMap("alerted", payload.Alerted), normalizeAlertStates(payload.AlertStates)
+	if len(payload.Settings.GroupTree) == 0 && len(payload.Settings.Groups) > 0 {
+		payload.Settings.GroupTree = buildGroupTree(payload.Settings.Groups)
+		payload.Settings.Groups = flattenGroupTree(payload.Settings.GroupTree)
+	} else if len(payload.Settings.GroupTree) > 0 {
+		payload.Settings.GroupTree = normalizeGroupTree(payload.Settings.GroupTree)
+		payload.Settings.Groups = flattenGroupTree(payload.Settings.GroupTree)
+	}
 	if payload.Profiles, err = (&Store{settings: cloneSettings(payload.Settings), nodes: payload.Nodes}).normalizeProfilesForImportLocked(normalizeNodeIDMap("profiles", payload.Profiles), nil); err != nil {
 		return PersistedData{}, false, err
 	}
@@ -7346,25 +7361,52 @@ func normalizeUniqueStrings(values []string, skip func(string) bool) []string {
 		return v, v != "" && (skip == nil || !skip(v)) && scOnce(seen, v)
 	})
 }
+func isReservedGroupName(v string) bool {
+	return scHas(scReservedGroups, strings.ToUpper(scTrim(v)))
+}
 func normalizeGroups(g []string) []string {
-	return normalizeUniqueStrings(g, func(v string) bool { return scHas(scReservedGroups, v) })
+	return normalizeUniqueStrings(g, isReservedGroupName)
 }
 func normalizeGroupName(v string) string {
 	t := scTrim(v)
-	return scIf(scHas(scReservedGroups, t), "", t)
+	return scIf(isReservedGroupName(t), "", t)
 }
 func canonicalGroupSelection(group, tag string) string { return scIf(tag == "", group, group+":"+tag) }
 func parseGroupSelection(value string) (string, string) {
 	raw := scTrim(value)
-	if raw == "" || scHas(scReservedGroups, raw) {
+	if raw == "" || isReservedGroupName(raw) {
 		return "", ""
 	}
-	g, t, ok := strings.Cut(raw, ":")
-	if !ok {
-		g, t, _ = strings.Cut(raw, "/")
+	hasColon, hasSlash := strings.Contains(raw, ":"), strings.Contains(raw, "/")
+	if hasColon && hasSlash {
+		return "", ""
+	}
+	sep := ""
+	if hasColon {
+		sep = ":"
+	} else if hasSlash {
+		sep = "/"
+	}
+	if sep == "" {
+		return normalizeGroupName(raw), ""
+	}
+	g, t, _ := strings.Cut(raw, sep)
+	if strings.Contains(t, sep) {
+		return "", ""
 	}
 	g = normalizeGroupName(g)
-	return g, scIf(g == "", "", scTrim(t))
+	if g == "" {
+		return "", ""
+	}
+	t = scTrim(t)
+	if t == "" {
+		return g, ""
+	}
+	t = normalizeGroupName(t)
+	if t == "" {
+		return "", ""
+	}
+	return g, t
 }
 func groupSelectionSets(settings Settings) (map[string]struct{}, map[string]struct{}, bool) {
 	groups, tags := map[string]struct{}{}, map[string]struct{}{}
@@ -7415,9 +7457,8 @@ func primaryGroupTagsFromNormalizedSelections(sels []string) (string, []string, 
 	}
 	seen, standalone, tagsByGroup, primary := make(map[string]struct{}, len(sels)), make(map[string]bool, len(sels)), map[string][]string{}, ""
 	for _, v := range sels {
-		raw := scTrim(v)
-		g, t := parseGroupSelection(raw)
-		if raw == "" || raw == "全部" || g == "" || raw != canonicalGroupSelection(g, t) || !scOnce(seen, raw) || (t == "" && len(tagsByGroup[g]) > 0) || (t != "" && standalone[g]) {
+		g, t := parseGroupSelection(v)
+		if v == "" || g == "" || v != canonicalGroupSelection(g, t) || !scOnce(seen, v) || (t == "" && len(tagsByGroup[g]) > 0) || (t != "" && standalone[g]) {
 			return "", nil, false
 		}
 		primary = cmp.Or(primary, g)
@@ -7437,25 +7478,32 @@ func primaryGroupTagsFromSelections(sels []string) (string, []string) {
 	return g, t
 }
 func normalizeGroupTree(nodes []GroupNode) []GroupNode {
-	seen := map[string]struct{}{}
-	return scFilterMap(nodes, func(n GroupNode) (GroupNode, bool) {
+	idxByName := map[string]int{}
+	tagSeenByRoot := map[string]map[string]struct{}{}
+	out := make([]GroupNode, 0, len(nodes))
+	for _, n := range nodes {
 		name := normalizeGroupName(n.Name)
-		if name == "" || strings.ContainsAny(name, ":/") || !scOnce(seen, name) {
-			return GroupNode{}, false
+		if name == "" || strings.ContainsAny(name, ":/") {
+			continue
 		}
-		tagSeen := map[string]struct{}{}
-		var tags []GroupNode
+		idx, ok := idxByName[name]
+		if !ok {
+			idx, idxByName[name] = len(out), len(out)
+			tagSeenByRoot[name] = map[string]struct{}{}
+			out = append(out, GroupNode{Name: name})
+		}
+		tagSeen := tagSeenByRoot[name]
 		var walk func([]GroupNode)
 		walk = func(items []GroupNode) {
 			for _, it := range items {
 				tn := normalizeGroupName(it.Name)
-				scAppendIf(tn != "" && scOnce(tagSeen, tn), &tags, GroupNode{Name: tn})
+				scAppendIf(tn != "" && !strings.ContainsAny(tn, ":/") && scOnce(tagSeen, tn), &out[idx].Children, GroupNode{Name: tn})
 				walk(it.Children)
 			}
 		}
 		walk(n.Children)
-		return GroupNode{name, tags}, true
-	})
+	}
+	return out
 }
 func flattenGroupTree(nodes []GroupNode) []string {
 	seen := map[string]struct{}{}
@@ -7466,21 +7514,15 @@ func flattenGroupTree(nodes []GroupNode) []string {
 	return scIf(len(out) == 0, nil, out)
 }
 func buildGroupTree(groups []string) []GroupNode {
-	var root []GroupNode
-	idxByName := map[string]int{}
-	for _, g := range groups {
-		head, tail, hasTail := strings.Cut(scTrim(g), "/")
-		if name := normalizeGroupName(head); name != "" {
-			idx, ok := idxByName[name]
-			if !ok {
-				idx, idxByName[name] = len(root), len(root)
-				root = append(root, GroupNode{Name: name})
-			}
-			tag := normalizeGroupName(tail)
-			scAppendIf(hasTail && tag != "", &root[idx].Children, GroupNode{Name: tag})
+	return normalizeGroupTree(scFilterMap(groups, func(g string) (GroupNode, bool) {
+		name, tag := parseGroupSelection(g)
+		if name == "" || strings.ContainsAny(name, ":/") {
+			return GroupNode{}, false
 		}
-	}
-	return normalizeGroupTree(root)
+		node := GroupNode{Name: name}
+		scAppendIf(tag != "" && !strings.ContainsAny(tag, ":/"), &node.Children, GroupNode{Name: tag})
+		return node, true
+	}))
 }
 func parseSeededNodeGroup(raw string) (string, string, bool) {
 	g, t := parseGroupSelection(cleanAgentText(raw, 120))
