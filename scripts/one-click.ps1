@@ -219,11 +219,11 @@ function Remove-LegacyAgentFiles([string]$Mode, [string[]]$ExtraPaths = @()) {
   }
 }
 
-function Resolve-GitHubVersion([int]$TimeoutSec = 10) {
+function Resolve-ReleaseVersionFromMirror([string]$RedirectUrl, [string]$ApiUrl, [string]$AcceptHeader, [string]$FieldName, [string]$StripPrefix = "", [int]$TimeoutSec = 10) {
   $v = ""
-  # Prefer the web redirect URL first to avoid unauthenticated GitHub API rate limits (60/hr).
+  # Prefer the web redirect URL first to avoid unauthenticated API rate limits.
   try {
-    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $req = [System.Net.HttpWebRequest]::Create($RedirectUrl)
     $req.Method = "GET"
     $req.AllowAutoRedirect = $false
     $req.UserAgent = "CyberMonitor-Installer"
@@ -231,11 +231,8 @@ function Resolve-GitHubVersion([int]$TimeoutSec = 10) {
     $resp = $req.GetResponse()
     try {
       $loc = $resp.Headers["Location"]
-      if ($loc) {
-        $loc = $loc.Trim()
-        if ($loc -match '/releases/tag/([^/?#\s]+)/?(?:[?#].*)?$') {
-          $v = $Matches[1]
-        }
+      if ($loc -and ($loc.Trim() -match '/releases/tag/([^/?#\s]+)/?(?:[?#].*)?$')) {
+        $v = $Matches[1]
       }
     } finally {
       $resp.Close()
@@ -243,10 +240,10 @@ function Resolve-GitHubVersion([int]$TimeoutSec = 10) {
   } catch {}
   if (-not $v -or $v -eq "latest") {
     try {
-      $headers = @{ "Accept" = "application/vnd.github+json" }
-      $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec $TimeoutSec -UserAgent "CyberMonitor-Installer" -Headers $headers "https://api.github.com/repos/$Repo/releases/latest"
-      if ($rel -and $rel.tag_name) {
-        $tag = "$($rel.tag_name)".Trim()
+      $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec $TimeoutSec -UserAgent "CyberMonitor-Installer" -Headers @{ "Accept" = $AcceptHeader } $ApiUrl
+      if ($rel -and $rel.$FieldName) {
+        $tag = "$($rel.$FieldName)".Trim()
+        if ($StripPrefix) { $tag = $tag -replace $StripPrefix, '' }
         if ($tag -and $tag -ne "latest" -and -not $tag.Contains("/") -and $tag -notmatch '\s') {
           $v = $tag
         }
@@ -256,40 +253,12 @@ function Resolve-GitHubVersion([int]$TimeoutSec = 10) {
   return $v
 }
 
+function Resolve-GitHubVersion([int]$TimeoutSec = 10) {
+  return Resolve-ReleaseVersionFromMirror "https://github.com/$Repo/releases/latest" "https://api.github.com/repos/$Repo/releases/latest" "application/vnd.github+json" "tag_name" "" $TimeoutSec
+}
+
 function Resolve-CnbVersion([int]$TimeoutSec = 12) {
-  $v = ""
-  try {
-    $req = [System.Net.HttpWebRequest]::Create("https://cnb.cool/$Repo/-/releases/latest")
-    $req.Method = "GET"
-    $req.AllowAutoRedirect = $false
-    $req.UserAgent = "CyberMonitor-Installer"
-    $req.Timeout = $TimeoutSec * 1000
-    $resp = $req.GetResponse()
-    try {
-      $loc = $resp.Headers["Location"]
-      if ($loc) {
-        $loc = $loc.Trim()
-        if ($loc -match '/releases/tag/([^/?#\s]+)/?(?:[?#].*)?$') {
-          $v = $Matches[1]
-        }
-      }
-    } finally {
-      $resp.Close()
-    }
-  } catch {}
-  if (-not $v -or $v -eq "latest") {
-    try {
-      $headers = @{ "Accept" = "application/vnd.cnb.web+json" }
-      $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec $TimeoutSec -UserAgent "CyberMonitor-Installer" -Headers $headers "https://cnb.cool/$Repo/-/releases/latest"
-      if ($rel -and $rel.tag_ref) {
-        $tag = ("$($rel.tag_ref)".Trim() -replace '^refs/tags/', '')
-        if ($tag -and $tag -ne "latest" -and -not $tag.Contains("/") -and $tag -notmatch '\s') {
-          $v = $tag
-        }
-      }
-    } catch {}
-  }
-  return $v
+  return Resolve-ReleaseVersionFromMirror "https://cnb.cool/$Repo/-/releases/latest" "https://cnb.cool/$Repo/-/releases/latest" "application/vnd.cnb.web+json" "tag_ref" '^refs/tags/' $TimeoutSec
 }
 
 function Resolve-Version([string]$Value) {
@@ -525,21 +494,6 @@ function Read-FirstExistingSecret([string[]]$Candidates) {
   return ""
 }
 
-function Write-SecretFile([string]$Path, [string]$Value) {
-  $dir = Split-Path -Parent $Path
-  if ($dir) {
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    Protect-Dir $dir
-  }
-  $tmp = Join-Path $dir (".tmp-" + [guid]::NewGuid().ToString("N"))
-  try {
-    [IO.File]::WriteAllText($tmp, $Value)
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
-  } finally {
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-  }
-}
-
 function Cleanup-TempArtifactsInDir([string]$Dir) {
   if (-not [string]::IsNullOrWhiteSpace($Dir) -and (Test-Path -LiteralPath $Dir)) {
     Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue |
@@ -649,6 +603,22 @@ function Test-SmartctlInstalled {
       (Test-Path "C:\Program Files (x86)\smartmontools\bin\smartctl.exe"))
 }
 
+function Invoke-SmartmontoolsPkgManager([string]$Exe, [string[]]$Args, [string]$Label) {
+  if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) { return $false }
+  $prevEAP = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    & $Exe @Args 2>&1 | Out-Null
+  } catch {} finally {
+    $ErrorActionPreference = $prevEAP
+  }
+  if (Test-SmartctlInstalled) {
+    Write-Host "  smartmontools installed via $Label."
+    return $true
+  }
+  return $false
+}
+
 # Best-effort smartmontools installation for SMART disk metrics; never aborts install/upgrade.
 function Ensure-Smartmontools {
   if (Test-SmartctlInstalled) {
@@ -656,32 +626,8 @@ function Ensure-Smartmontools {
   }
   Write-Host "Checking optional smartmontools for SMART disk telemetry ..."
   try {
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-      $prevEAP = $ErrorActionPreference
-      try {
-        $ErrorActionPreference = "Continue"
-        & winget install --id smartmontools.smartmontools --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
-      } catch {} finally {
-        $ErrorActionPreference = $prevEAP
-      }
-      if (Test-SmartctlInstalled) {
-        Write-Host "  smartmontools installed via winget."
-        return
-      }
-    }
-    if (Get-Command choco -ErrorAction SilentlyContinue) {
-      $prevEAP = $ErrorActionPreference
-      try {
-        $ErrorActionPreference = "Continue"
-        & choco install smartmontools -y --no-progress 2>&1 | Out-Null
-      } catch {} finally {
-        $ErrorActionPreference = $prevEAP
-      }
-      if (Test-SmartctlInstalled) {
-        Write-Host "  smartmontools installed via Chocolatey."
-        return
-      }
-    }
+    if (Invoke-SmartmontoolsPkgManager "winget" @("install", "--id", "smartmontools.smartmontools", "--silent", "--accept-package-agreements", "--accept-source-agreements") "winget") { return }
+    if (Invoke-SmartmontoolsPkgManager "choco" @("install", "smartmontools", "-y", "--no-progress") "Chocolatey") { return }
     # Fallback: download official Windows silent NSIS installer directly from GitHub Releases.
     $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 "https://api.github.com/repos/smartmontools/smartmontools/releases/latest"
     $asset = @($rel.assets) | Where-Object { $_.name -like "*.win32-setup.exe" } | Select-Object -First 1
@@ -755,10 +701,6 @@ function Register-AgentNode([string]$Url, [string]$Token, [string]$Id) {
   return [string]$resp.agent_token
 }
 
-function Build-AgentServiceCommand {
-  return (Quote (Get-BinaryPath "agent"))
-}
-
 function Build-AgentServiceEnv([string]$Url, [string]$Id, [string]$NodeToken, [string]$Iface, [bool]$NoUpdate, [string]$MirrorSetting = "") {
   $envList = @(
     "CM_SERVER_URL=$Url",
@@ -773,31 +715,59 @@ function Build-AgentServiceEnv([string]$Url, [string]$Id, [string]$NodeToken, [s
   return $envList
 }
 
+function Get-AgentServiceState([string]$Name = $AgentService) {
+  $existing = Get-ServiceCommand $Name
+  $url = Get-ServiceEnvValue $Name "CM_SERVER_URL"
+  if (-not $url) { $url = Get-ServiceArgValue $existing "--server-url" }
+  $nodeId = Get-ServiceEnvValue $Name "CM_NODE_ID"
+  if (-not $nodeId) { $nodeId = Get-ServiceArgValue $existing "--node-id" }
+  $token = Get-ServiceEnvValue $Name "CM_AGENT_TOKEN"
+  if (-not $token) { $token = Get-ServiceArgValue $existing "--agent-token" }
+  $iface = Get-ServiceEnvValue $Name "CM_NET_IFACE"
+  if (-not $iface) { $iface = Get-ServiceArgValue $existing "--net-iface" }
+  $noUpdate = ((Get-ServiceEnvValue $Name "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
+  $legacyFiles = @(
+    (Get-ServiceArgValue $existing "--node-id-file"),
+    (Get-ServiceArgValue $existing "--agent-token-file"),
+    (Get-ServiceEnvValue $Name "CM_NODE_ID_FILE"),
+    (Get-ServiceEnvValue $Name "CM_AGENT_TOKEN_FILE")
+  )
+  return @{
+    Command         = $existing
+    Url             = $url
+    NodeId          = $nodeId
+    Token           = $token
+    Iface           = $iface
+    NoUpdate        = $noUpdate
+    NodeIdFile      = $legacyFiles[0]
+    TokenFile       = $legacyFiles[1]
+    NodeIdEnvFile   = $legacyFiles[2]
+    TokenEnvFile    = $legacyFiles[3]
+    LegacyFiles     = $legacyFiles
+  }
+}
+
+function Apply-AgentServiceConfig([string]$Name, [string]$Url, [string]$Id, [string]$NodeToken, [string]$Iface, [bool]$NoUpdate) {
+  $cmd = Quote (Get-BinaryPath "agent")
+  $envEntries = Build-AgentServiceEnv $Url $Id $NodeToken $Iface $NoUpdate
+  Set-ServiceCommand $Name "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
+}
+
 function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface, [bool]$NoUpdate, [string]$Ver) {
-  $existing = Get-ServiceCommand $AgentService
-  $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
-  $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
-  $curNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
-  $curTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
-  $curNodeId = Get-ServiceEnvValue $AgentService "CM_NODE_ID"
-  if (-not $curNodeId) { $curNodeId = Get-ServiceArgValue $existing "--node-id" }
-  $curIface = Get-ServiceEnvValue $AgentService "CM_NET_IFACE"
-  if (-not $curIface) { $curIface = Get-ServiceArgValue $existing "--net-iface" }
-  $curNoUpdate = ((Get-ServiceEnvValue $AgentService "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
+  $cur = Get-AgentServiceState $AgentService
 
   $Url = "$Url".Trim()
-  if (-not $Url) { $Url = Get-ServiceEnvValue $AgentService "CM_SERVER_URL" }
-  if (-not $Url) { $Url = Get-ServiceArgValue $existing "--server-url" }
+  if (-not $Url) { $Url = $cur.Url }
   $Url = $Url.TrimEnd("/")
   if (-not $Url) { throw "-ServerUrl is required." }
   if (-not $Token) { throw "-AgentToken is required." }
 
   if ($Id) {
     $Id = Normalize-NodeId $Id
-  } elseif ($curNodeId) {
-    $Id = Normalize-NodeId $curNodeId
+  } elseif ($cur.NodeId) {
+    $Id = Normalize-NodeId $cur.NodeId
   } else {
-    $foundId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $curNodeIdEnvFile, $LegacyNodeIdFile)
+    $foundId = Read-FirstExistingSecret @($NodeIdFile, $cur.NodeIdFile, $cur.NodeIdEnvFile, $LegacyNodeIdFile)
     if ($foundId) { $Id = Normalize-NodeId $foundId }
   }
   if (-not $Id) { $Id = "node-" + [guid]::NewGuid().ToString("N").Substring(0, 16) }
@@ -811,12 +781,9 @@ function Install-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Iface
   Protect-Dir $AgentInstallDir
 
   $Iface = "$Iface".Trim()
-  $effectiveIface = if ($Iface) { $Iface } else { $curIface }
-  $effectiveNoUpdate = ($NoUpdate -or $curNoUpdate)
-  $cmd = Build-AgentServiceCommand
-  $envEntries = Build-AgentServiceEnv $Url $Id $nodeToken $effectiveIface $effectiveNoUpdate
-  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
-  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
+  $effectiveIface = if ($Iface) { $Iface } else { $cur.Iface }
+  Apply-AgentServiceConfig $AgentService $Url $Id $nodeToken $effectiveIface ($NoUpdate -or $cur.NoUpdate)
+  Remove-LegacyAgentFiles "migrate" $cur.LegacyFiles
   Write-Host ""
   Write-Host "CyberMonitor Agent $Ver installed and started"
   Write-Host "  Node ID: $Id"
@@ -826,10 +793,9 @@ function Reconnect-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Ifa
   if (-not $Id) { throw "-NodeId is required." }
   $Id = Normalize-NodeId $Id
   if (-not $Token) { throw "-AgentToken is required." }
-  $existing = Get-ServiceCommand $AgentService
+  $cur = Get-AgentServiceState $AgentService
   $Url = "$Url".Trim()
-  if (-not $Url) { $Url = Get-ServiceEnvValue $AgentService "CM_SERVER_URL" }
-  if (-not $Url) { $Url = Get-ServiceArgValue $existing "--server-url" }
+  if (-not $Url) { $Url = $cur.Url }
   $Url = $Url.TrimEnd("/")
   if (-not $Url) { throw "-ServerUrl is required (no installed Agent configuration found)." }
 
@@ -857,32 +823,17 @@ function Reconnect-Agent([string]$Url, [string]$Token, [string]$Id, [string]$Ifa
     }
   }
 
-  $curIface = Get-ServiceEnvValue $AgentService "CM_NET_IFACE"
-  if (-not $curIface) { $curIface = Get-ServiceArgValue $existing "--net-iface" }
-  $curNoUpdate = ((Get-ServiceEnvValue $AgentService "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
-  $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
-  $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
-  $curNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
-  $curTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
-
   $Iface = "$Iface".Trim()
-  $effectiveIface = if ($Iface) { $Iface } else { $curIface }
-  $effectiveNoUpdate = ($NoUpdate -or $curNoUpdate)
-  $cmd = Build-AgentServiceCommand
-  $envEntries = Build-AgentServiceEnv $Url $Id $nodeToken $effectiveIface $effectiveNoUpdate
-  Set-ServiceCommand $AgentService "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
-  Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
+  $effectiveIface = if ($Iface) { $Iface } else { $cur.Iface }
+  Apply-AgentServiceConfig $AgentService $Url $Id $nodeToken $effectiveIface ($NoUpdate -or $cur.NoUpdate)
+  Remove-LegacyAgentFiles "migrate" $cur.LegacyFiles
   Write-Host ""
   Write-Host "CyberMonitor Agent reconnected and restarted"
   Write-Host "  Node ID: $Id"
 }
 
 function Uninstall-Agent {
-  $existing = Get-ServiceCommand $AgentService
-  $recNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
-  $recTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
-  $recNodeIdEnvFile = Get-ServiceEnvValue $AgentService "CM_NODE_ID_FILE"
-  $recTokenEnvFile = Get-ServiceEnvValue $AgentService "CM_AGENT_TOKEN_FILE"
+  $cur = Get-AgentServiceState $AgentService
 
   Remove-ServiceIfExists $AgentService
   if (Test-Path -LiteralPath $AgentInstallDir) {
@@ -893,7 +844,7 @@ function Uninstall-Agent {
       Remove-ExactAgentFilesInDir $AgentInstallDir
     }
   }
-  Remove-LegacyAgentFiles "uninstall" @($recNodeIdFile, $recTokenFile, $recNodeIdEnvFile, $recTokenEnvFile)
+  Remove-LegacyAgentFiles "uninstall" $cur.LegacyFiles
   Write-Host "CyberMonitor Agent uninstalled"
 }
 
@@ -920,20 +871,9 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   if (-not ($hasNewBin -or $hasLegacyBin)) { throw "CyberMonitor agent is not installed." }
   if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { throw "Windows service $Name is not registered; run install-agent instead." }
 
-  $existing = Get-ServiceCommand $Name
-  $curUrl = Get-ServiceEnvValue $Name "CM_SERVER_URL"
-  if (-not $curUrl) { $curUrl = Get-ServiceArgValue $existing "--server-url" }
-  $curIface = Get-ServiceEnvValue $Name "CM_NET_IFACE"
-  if (-not $curIface) { $curIface = Get-ServiceArgValue $existing "--net-iface" }
-  $curNoUpdate = ((Get-ServiceEnvValue $Name "CM_DISABLE_UPDATE") -in @("1", "true", "TRUE")) -or ($existing -match '(?:^|\s)--?disable-update(?:\s|$)')
-  $curNodeIdFile = Get-ServiceArgValue $existing "--node-id-file"
-  $curTokenFile = Get-ServiceArgValue $existing "--agent-token-file"
-  $curNodeIdEnvFile = Get-ServiceEnvValue $Name "CM_NODE_ID_FILE"
-  $curTokenEnvFile = Get-ServiceEnvValue $Name "CM_AGENT_TOKEN_FILE"
-  $curNodeId = Get-ServiceEnvValue $Name "CM_NODE_ID"
-  if (-not $curNodeId) { $curNodeId = Get-ServiceArgValue $existing "--node-id" }
-  $curToken = Get-ServiceEnvValue $Name "CM_AGENT_TOKEN"
-  if (-not $curToken) { $curToken = Get-ServiceArgValue $existing "--agent-token" }
+  $cur = Get-AgentServiceState $Name
+  $curNodeId = $cur.NodeId
+  $curToken = $cur.Token
 
   $Ver = Resolve-Version $Ver
   Stop-IfRunning $Name
@@ -942,23 +882,22 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
   Protect-Dir $AgentInstallDir
 
   if (-not $curNodeId) {
-    $migratedId = Read-FirstExistingSecret @($NodeIdFile, $curNodeIdFile, $curNodeIdEnvFile, $LegacyNodeIdFile)
+    $migratedId = Read-FirstExistingSecret @($NodeIdFile, $cur.NodeIdFile, $cur.NodeIdEnvFile, $LegacyNodeIdFile)
     if ($migratedId) { $curNodeId = Normalize-NodeId $migratedId }
   }
   if (-not $curToken) {
-    $curToken = Read-FirstExistingSecret @($TokenFile, $curTokenFile, $curTokenEnvFile, $LegacyTokenFile)
+    $curToken = Read-FirstExistingSecret @($TokenFile, $cur.TokenFile, $cur.TokenEnvFile, $LegacyTokenFile)
   }
 
-  $pointsToNewBin = ($existing -eq (Quote $newBin))
+  $pointsToNewBin = ($cur.Command -eq (Quote $newBin))
   $mirrorChanged = ($EffectiveMirror -in @("cnb", "github")) -and ((Get-ServiceEnvValue $Name "CM_MIRROR") -ne $EffectiveMirror)
-  $needRewrite = $hasLegacyBin -or (-not $pointsToNewBin) -or (-not [string]::IsNullOrWhiteSpace($curNodeIdFile)) -or (-not [string]::IsNullOrWhiteSpace($curTokenFile)) -or (-not [string]::IsNullOrWhiteSpace($curNodeIdEnvFile)) -or (-not [string]::IsNullOrWhiteSpace($curTokenEnvFile)) -or (-not (Get-ServiceEnvValue $Name "CM_AGENT_TOKEN")) -or $mirrorChanged
+  $hasLegacyFileRef = @($cur.LegacyFiles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+  $needRewrite = $hasLegacyBin -or (-not $pointsToNewBin) -or $hasLegacyFileRef -or (-not (Get-ServiceEnvValue $Name "CM_AGENT_TOKEN")) -or $mirrorChanged
 
   $skipLegacyCleanup = $false
   if ($needRewrite) {
-    if ($curUrl -and $curToken) {
-      $cmd = Build-AgentServiceCommand
-      $envEntries = Build-AgentServiceEnv $curUrl $curNodeId $curToken $curIface $curNoUpdate
-      Set-ServiceCommand $Name "CyberMonitor Agent" $cmd $envEntries @("CM_NODE_ID_FILE", "CM_AGENT_TOKEN_FILE")
+    if ($cur.Url -and $curToken) {
+      Apply-AgentServiceConfig $Name $cur.Url $curNodeId $curToken $cur.Iface $cur.NoUpdate
     } else {
       $skipLegacyCleanup = $true
       Write-Warning "Skipping service migration and legacy Agent file cleanup because existing service credentials were incomplete; restarting existing service."
@@ -968,7 +907,7 @@ function Upgrade-Component([string]$Type, [string]$Name, [string]$Ver) {
     Start-Service -Name $Name
   }
   if (-not $skipLegacyCleanup) {
-    Remove-LegacyAgentFiles "migrate" @($curNodeIdFile, $curTokenFile, $curNodeIdEnvFile, $curTokenEnvFile)
+    Remove-LegacyAgentFiles "migrate" $cur.LegacyFiles
   }
   Write-Host "CyberMonitor agent upgraded to $Ver"
 }
@@ -992,9 +931,7 @@ function Show-Menu {
     "5" { Uninstall-Server ((Read-Host "Keep data directory? [y/N]") -match '^[Yy]') }
     "6" { Uninstall-Agent }
     "7" {
-      $existing = Get-ServiceCommand $AgentService
-      $defaultUrl = Get-ServiceEnvValue $AgentService "CM_SERVER_URL"
-      if (-not $defaultUrl) { $defaultUrl = Get-ServiceArgValue $existing "--server-url" }
+      $defaultUrl = (Get-AgentServiceState $AgentService).Url
       $urlPrompt = if ($defaultUrl) { "Server URL [$defaultUrl]" } else { "Server URL (e.g. http://1.2.3.4:25012)" }
       $inputUrl = Read-Host $urlPrompt
       if (-not $inputUrl) { $inputUrl = $defaultUrl }

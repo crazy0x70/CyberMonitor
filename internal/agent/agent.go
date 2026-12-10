@@ -985,9 +985,6 @@ type TokenFileOptions struct {
 	IsDocker bool
 }
 
-func ResolveAgentTokenFilePath(explicit string) (string, error) {
-	return ResolveAgentTokenFilePathWithOptions(TokenFileOptions{Explicit: explicit, IsDocker: updater.DetectDeployMode() == updater.DeployModeDocker})
-}
 func ResolveAgentTokenFilePathWithOptions(opts TokenFileOptions) (string, error) {
 	return strings.TrimSpace(opts.Explicit), nil
 }

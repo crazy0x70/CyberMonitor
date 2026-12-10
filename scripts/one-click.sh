@@ -477,6 +477,11 @@ cleanup_legacy_agent_files() {
 
 # ---------- 版本与下载 ----------
 
+is_valid_release_tag() {
+  local tag="${1:-}"
+  [[ -n "${tag}" && "${tag}" != "latest" && "${tag}" != */* && "${tag}" != *[[:space:]]* ]]
+}
+
 extract_release_tag() {
   local url="${1:-}" tag=""
   url="${url%%#*}"
@@ -485,16 +490,10 @@ extract_release_tag() {
     url="${url%/}"
   done
   case "${url}" in
-    */releases/tag/*)
-      tag="${url#*/releases/tag/}"
-      ;;
-    *)
-      return 1
-      ;;
+    */releases/tag/*) tag="${url#*/releases/tag/}" ;;
+    *) return 1 ;;
   esac
-  if [[ -z "${tag}" || "${tag}" == "latest" || "${tag}" == */* || "${tag}" == *[[:space:]]* ]]; then
-    return 1
-  fi
+  is_valid_release_tag "${tag}" || return 1
   printf '%s\n' "${tag}"
 }
 
@@ -513,85 +512,63 @@ extract_location_header() {
   '
 }
 
-resolve_github_version() {
-  local connect_timeout="${1:-5}" max_timeout="${2:-10}"
-  local version="" headers="" location="" effective_url=""
-
-  # Tier 1: 单跳 GET 提取 Location 响应头（避免 HEAD 被边缘限流，且不消耗 API 配额）。
+resolve_release_tag_from_redirect() {
+  local url="$1" connect_timeout="$2" max_timeout="$3"
+  local headers="" location=""
   headers="$(curl -fsS --connect-timeout "${connect_timeout}" --max-time "${max_timeout}" \
     -H "User-Agent: CyberMonitor-Installer" \
-    -D - -o /dev/null "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    -D - -o /dev/null "${url}" 2>/dev/null || true)"
   if [[ -n "${headers}" ]]; then
     location="$(extract_location_header "${headers}")"
-    if [[ -n "${location}" ]]; then
-      version="$(extract_release_tag "${location}" || true)"
-    fi
+    [[ -z "${location}" ]] || extract_release_tag "${location}" || true
   fi
+}
 
+resolve_release_tag_from_api() {
+  local url="$1" accept="$2" field="$3" strip_prefix="$4" connect_timeout="$5" max_timeout="$6"
+  local api_tmp="" api_code="" val=""
+  api_tmp="$(mktemp "${TMPDIR:-/tmp}/cybermonitor-release.XXXXXX")"
+  api_code="$(curl -sSL --connect-timeout "${connect_timeout}" --max-time "${max_timeout}" \
+    -H "Accept: ${accept}" \
+    -H "User-Agent: CyberMonitor-Installer" \
+    -o "${api_tmp}" -w '%{http_code}' "${url}" 2>/dev/null || true)"
+  if [[ "${api_code}" == "200" ]]; then
+    val="$(read_json_string_field "${api_tmp}" "${field}" || true)"
+    [[ -z "${strip_prefix}" ]] || val="${val#${strip_prefix}}"
+    is_valid_release_tag "${val}" || val=""
+  fi
+  rm -f "${api_tmp}"
+  printf '%s\n' "${val}"
+}
+
+resolve_github_version() {
+  local connect_timeout="${1:-5}" max_timeout="${2:-10}"
+  local version="" effective_url=""
+  # Tier 1: 单跳 GET 提取 Location 响应头（避免 HEAD 被边缘限流，且不消耗 API 配额）。
+  version="$(resolve_release_tag_from_redirect "https://github.com/${REPO}/releases/latest" "${connect_timeout}" "${max_timeout}")"
   # Tier 2: 透明代理场景下跟随重定向 GET 并校验最终 URL。
   if [[ -z "${version}" ]]; then
     effective_url="$(curl -fsSL --connect-timeout "${connect_timeout}" --max-time "${max_timeout}" \
       -H "User-Agent: CyberMonitor-Installer" \
       -r 0-0 -o /dev/null -w '%{url_effective}' \
       "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
-    if [[ -n "${effective_url}" ]]; then
-      version="$(extract_release_tag "${effective_url}" || true)"
-    fi
+    [[ -z "${effective_url}" ]] || version="$(extract_release_tag "${effective_url}" || true)"
   fi
-
   # Tier 3: GitHub REST API 回退。
   if [[ -z "${version}" ]]; then
-    local api_tmp="" api_code=""
-    api_tmp="$(mktemp "${TMPDIR:-/tmp}/cybermonitor-release.XXXXXX")"
-    api_code="$(curl -sSL --connect-timeout "${connect_timeout}" --max-time "${max_timeout}" \
-      -H "Accept: application/vnd.github+json" \
-      -H "User-Agent: CyberMonitor-Installer" \
-      -o "${api_tmp}" -w '%{http_code}' \
-      "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
-    if [[ "${api_code}" == "200" ]]; then
-      version="$(read_json_string_field "${api_tmp}" "tag_name" || true)"
-      if [[ -z "${version}" || "${version}" == "latest" || "${version}" == */* || "${version}" == *[[:space:]]* ]]; then
-        version=""
-      fi
-    fi
-    rm -f "${api_tmp}"
+    version="$(resolve_release_tag_from_api "https://api.github.com/repos/${REPO}/releases/latest" "application/vnd.github+json" "tag_name" "" "${connect_timeout}" "${max_timeout}")"
   fi
-
-  [[ -n "${version}" && "${version}" != "latest" ]] || return 1
+  is_valid_release_tag "${version}" || return 1
   printf '%s\n' "${version}"
 }
 
 resolve_cnb_version() {
-  local version="" headers="" location=""
-  headers="$(curl -fsS --connect-timeout 5 --max-time 10 \
-    -H "User-Agent: CyberMonitor-Installer" \
-    -D - -o /dev/null "https://cnb.cool/${REPO}/-/releases/latest" 2>/dev/null || true)"
-  if [[ -n "${headers}" ]]; then
-    location="$(extract_location_header "${headers}")"
-    if [[ -n "${location}" ]]; then
-      version="$(extract_release_tag "${location}" || true)"
-    fi
-  fi
-
+  local version=""
+  version="$(resolve_release_tag_from_redirect "https://cnb.cool/${REPO}/-/releases/latest" 5 10)"
   if [[ -z "${version}" ]]; then
-    local api_tmp="" api_code="" tag_ref=""
-    api_tmp="$(mktemp "${TMPDIR:-/tmp}/cybermonitor-cnb-release.XXXXXX")"
-    api_code="$(curl -sSL --connect-timeout 5 --max-time 12 \
-      -H "Accept: application/vnd.cnb.web+json" \
-      -H "User-Agent: CyberMonitor-Installer" \
-      -o "${api_tmp}" -w '%{http_code}' \
-      "https://cnb.cool/${REPO}/-/releases/latest" 2>/dev/null || true)"
-    if [[ "${api_code}" == "200" ]]; then
-      tag_ref="$(read_json_string_field "${api_tmp}" "tag_ref" || true)"
-      version="${tag_ref#refs/tags/}"
-      if [[ -z "${version}" || "${version}" == "latest" || "${version}" == */* || "${version}" == *[[:space:]]* ]]; then
-        version=""
-      fi
-    fi
-    rm -f "${api_tmp}"
+    version="$(resolve_release_tag_from_api "https://cnb.cool/${REPO}/-/releases/latest" "application/vnd.cnb.web+json" "tag_ref" "refs/tags/" 5 12)"
   fi
-
-  [[ -n "${version}" && "${version}" != "latest" ]] || return 1
+  is_valid_release_tag "${version}" || return 1
   printf '%s\n' "${version}"
 }
 
@@ -686,23 +663,6 @@ download_binary() {
 }
 
 # ---------- 配置文件（KEY=VALUE，每行一项） ----------
-
-# write_secret_file FILE VALUE：以 0600 权限原子写入单行密钥/标识文件（父目录 0700）。
-write_secret_file() {
-  local file="$1" value="$2" dir tmp
-  dir="$(dirname "${file}")"
-  ensure_private_dir "${dir}"
-  tmp="$(mktemp "${dir}/.$(basename "${file}").XXXXXX")"
-  (
-    umask 077
-    printf '%s\n' "${value}" >"${tmp}"
-    chmod 600 "${tmp}"
-  ) || {
-    rm -f "${tmp}"
-    return 1
-  }
-  mv -f "${tmp}" "${file}"
-}
 
 read_secret_file() {
   local file="$1" val="" bom=""
@@ -802,53 +762,86 @@ read_agent_setting() {
   printf '%s\n' "${val}"
 }
 
-read_extra_agent_conf_keys() {
-  local file="$1"
+AGENT_MANAGED_KEYS_RE='^(CM_SERVER_URL|CM_NODE_ID_FILE|CM_AGENT_TOKEN_FILE|CM_AGENT_TOKEN|CM_NET_IFACE|CM_DISABLE_UPDATE|CM_NODE_ID|CM_MIRROR)$'
+SERVER_MANAGED_KEYS_RE='^(CM_LISTEN|CM_DATA_DIR|CM_MIRROR|CM_ADMIN_PASS)$'
+
+read_extra_conf_keys() {
+  local file="$1" exclude_re="$2"
   [[ -f "${file}" ]] || return 0
-  awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {
-    k = $1
-    if (k != "CM_SERVER_URL" && k != "CM_NODE_ID_FILE" && k != "CM_AGENT_TOKEN_FILE" &&
-        k != "CM_AGENT_TOKEN" && k != "CM_NET_IFACE" && k != "CM_DISABLE_UPDATE" && k != "CM_NODE_ID" && k != "CM_MIRROR") {
-      print k
-    }
-  }' "${file}"
+  awk -F= -v re="${exclude_re}" '/^[A-Za-z_][A-Za-z0-9_]*=/ && $1 !~ re { print $1 }' "${file}"
 }
 
 read_extra_agent_setting_keys() {
   local conf="$1"
   if [[ -n "${conf}" && -f "${conf}" ]]; then
-    read_extra_agent_conf_keys "${conf}"
+    read_extra_conf_keys "${conf}" "${AGENT_MANAGED_KEYS_RE}"
     return 0
   fi
   if [[ "${OS}" == "darwin" ]]; then
     local plist="${LAUNCHD_DIR}/${LABEL_PREFIX}-agent.plist"
     [[ -f "${plist}" ]] || return 0
-    awk '
+    awk -v re="${AGENT_MANAGED_KEYS_RE}" '
       /<key>EnvironmentVariables<\/key>/ { wait_dict = 1; next }
       wait_dict && /<dict>/ { in_env = 1; wait_dict = 0; next }
       in_env && /<\/dict>/ { exit }
-      in_env {
-        if (match($0, /<key>[A-Za-z_][A-Za-z0-9_]*<\/key><string>/)) {
-          k = substr($0, RSTART + 5, RLENGTH - 5 - 14)
-          if (k != "CM_SERVER_URL" && k != "CM_NODE_ID_FILE" && k != "CM_AGENT_TOKEN_FILE" &&
-              k != "CM_AGENT_TOKEN" && k != "CM_NET_IFACE" && k != "CM_DISABLE_UPDATE" && k != "CM_NODE_ID" && k != "CM_MIRROR") {
-            print k
-          }
-        }
+      in_env && match($0, /<key>[A-Za-z_][A-Za-z0-9_]*<\/key><string>/) {
+        k = substr($0, RSTART + 5, RLENGTH - 5 - 14)
+        if (k !~ re) print k
       }
     ' "${plist}"
   fi
 }
 
-read_extra_server_conf_keys() {
-  local file="$1"
-  [[ -f "${file}" ]] || return 0
-  awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {
-    k = $1
-    if (k != "CM_LISTEN" && k != "CM_DATA_DIR" && k != "CM_MIRROR" && k != "CM_ADMIN_PASS") {
-      print k
-    }
-  }' "${file}"
+resolve_effective_mirror() {
+  if [[ "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ]]; then
+    printf '%s\n' "${MIRROR}"
+  elif [[ -n "${1:-}" ]]; then
+    printf '%s\n' "$1"
+  fi
+}
+
+write_server_service() {
+  local conf="$1" listen="$2" data_dir="$3"
+  shift 3
+  local server_env=("CM_LISTEN=${listen}" "CM_DATA_DIR=${data_dir}")
+  local effective_mirror="" extra_key extra_val
+  effective_mirror="$(resolve_effective_mirror "$(read_conf "${conf}" CM_MIRROR)")"
+  [[ -z "${effective_mirror}" ]] || server_env+=("CM_MIRROR=${effective_mirror}")
+  if [[ -f "${conf}" ]]; then
+    while IFS= read -r extra_key; do
+      [[ -n "${extra_key}" ]] || continue
+      extra_val="$(read_conf "${conf}" "${extra_key}")"
+      server_env+=("${extra_key}=${extra_val}")
+    done < <(read_extra_conf_keys "${conf}" "${SERVER_MANAGED_KEYS_RE}")
+  fi
+  if [[ $# -gt 0 ]]; then
+    server_env+=("$@")
+  fi
+  write_service server "${server_env[@]}"
+}
+
+write_agent_service() {
+  local src_conf="$1" server_url="$2" node_id="$3" node_token="$4" net_iface_override="${5:-}" disable_update_override="${6:-0}"
+  local cur_net_iface cur_disable_update cur_mirror effective_net_iface effective_disable_update effective_mirror extra_key extra_val
+  cur_net_iface="$(read_agent_setting "${src_conf}" CM_NET_IFACE)"
+  cur_disable_update="$(read_agent_setting "${src_conf}" CM_DISABLE_UPDATE)"
+  cur_mirror="$(read_agent_setting "${src_conf}" CM_MIRROR)"
+  effective_net_iface="${net_iface_override:-${cur_net_iface}}"
+  effective_disable_update="${cur_disable_update}"
+  [[ "${disable_update_override}" != "1" ]] || effective_disable_update="1"
+  effective_mirror="$(resolve_effective_mirror "${cur_mirror}")"
+  local env=("CM_SERVER_URL=${server_url}")
+  [[ -z "${node_id}" ]] || env+=("CM_NODE_ID=${node_id}")
+  env+=("CM_AGENT_TOKEN=${node_token}")
+  [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
+  [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
+  [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
+  while IFS= read -r extra_key; do
+    [[ -n "${extra_key}" ]] || continue
+    extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
+    env+=("${extra_key}=${extra_val}")
+  done < <(read_extra_agent_setting_keys "${src_conf}")
+  write_service agent "${env[@]}"
 }
 
 read_json_string_field() {
@@ -1034,33 +1027,16 @@ install_server() {
   fi
   mkdir -p "${data_dir}"
   download_binary server "${version}"
-  local server_env=("CM_LISTEN=${listen}" "CM_DATA_DIR=${data_dir}")
-  local cur_mirror="" effective_mirror=""
-  cur_mirror="$(read_conf "${conf}" CM_MIRROR)"
-  if [[ "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ]]; then
-    effective_mirror="${MIRROR}"
-  elif [[ -n "${cur_mirror}" ]]; then
-    effective_mirror="${cur_mirror}"
-  fi
-  [[ -z "${effective_mirror}" ]] || server_env+=("CM_MIRROR=${effective_mirror}")
-  if [[ -f "${conf}" ]]; then
-    local extra_key extra_val
-    while IFS= read -r extra_key; do
-      [[ -n "${extra_key}" ]] || continue
-      extra_val="$(read_conf "${conf}" "${extra_key}")"
-      server_env+=("${extra_key}=${extra_val}")
-    done < <(read_extra_server_conf_keys "${conf}")
-  fi
   if [[ -z "${admin_pass}" ]]; then
-    write_service server "${server_env[@]}"
+    write_server_service "${conf}" "${listen}" "${data_dir}"
   else
-    write_service server "${server_env[@]}" "CM_ADMIN_PASS=${admin_pass}"
+    write_server_service "${conf}" "${listen}" "${data_dir}" "CM_ADMIN_PASS=${admin_pass}"
     # 首次启动写出 state.json 后，去掉配置里的明文密码再重启。
     for i in $(seq 1 30); do
       [[ -f "${data_dir}/state.json" ]] && break
       sleep 1
     done
-    write_service server "${server_env[@]}"
+    write_server_service "${conf}" "${listen}" "${data_dir}"
   fi
   for i in $(seq 1 10); do
     curl -fs -o /dev/null "http://127.0.0.1:${listen##*:}/api/v1/health" && break
@@ -1259,11 +1235,9 @@ read_first_existing_secret() {
 
 install_agent() {
   local server_url="$1" token="$2" node_id="$3" net_iface="$4" disable_update="$5" version
-  local src_conf="" old_id_file="" old_token_file="" cur_net_iface="" cur_disable_update="" cur_node_id=""
+  local src_conf="" old_id_file="" old_token_file="" cur_node_id=""
   src_conf="$(find_existing_agent_conf)"
   [[ -n "${server_url}" ]] || server_url="$(read_agent_setting "${src_conf}" CM_SERVER_URL)"
-  cur_net_iface="$(read_agent_setting "${src_conf}" CM_NET_IFACE)"
-  cur_disable_update="$(read_agent_setting "${src_conf}" CM_DISABLE_UPDATE)"
   cur_node_id="$(read_agent_setting "${src_conf}" CM_NODE_ID)"
   old_id_file="$(read_agent_setting "${src_conf}" CM_NODE_ID_FILE)"
   old_token_file="$(read_agent_setting "${src_conf}" CM_AGENT_TOKEN_FILE)"
@@ -1300,31 +1274,7 @@ install_agent() {
 
   download_binary agent "${version}"
   ensure_smartmontools
-
-  local effective_net_iface="${net_iface:-${cur_net_iface}}"
-  local effective_disable_update="${cur_disable_update}"
-  if [[ "${disable_update}" == "1" ]]; then
-    effective_disable_update="1"
-  fi
-  local effective_mirror="" cur_mirror=""
-  cur_mirror="$(read_agent_setting "${src_conf}" CM_MIRROR)"
-  if [[ "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ]]; then
-    effective_mirror="${MIRROR}"
-  elif [[ -n "${cur_mirror}" ]]; then
-    effective_mirror="${cur_mirror}"
-  fi
-  local env=("CM_SERVER_URL=${server_url}" "CM_NODE_ID=${node_id}" "CM_AGENT_TOKEN=${node_token}")
-  [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
-  [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
-  [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-  local extra_key extra_val
-  while IFS= read -r extra_key; do
-    [[ -n "${extra_key}" ]] || continue
-    extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
-    env+=("${extra_key}=${extra_val}")
-  done < <(read_extra_agent_setting_keys "${src_conf}")
-
-  write_service agent "${env[@]}"
+  write_agent_service "${src_conf}" "${server_url}" "${node_id}" "${node_token}" "${net_iface}" "${disable_update}"
   cleanup_legacy_agent_files migrate "${old_id_file}" "${old_token_file}"
   echo
   echo "CyberMonitor Agent ${version} 已安装并启动"
@@ -1367,35 +1317,10 @@ reconnect_agent() {
     mv -f "${tmp_bin}" "${new_bin}"
   fi
 
-  local cur_net_iface cur_disable_update cur_id_file cur_token_file
-  cur_net_iface="$(read_agent_setting "${src_conf}" CM_NET_IFACE)"
-  cur_disable_update="$(read_agent_setting "${src_conf}" CM_DISABLE_UPDATE)"
+  local cur_id_file cur_token_file
   cur_id_file="$(read_agent_setting "${src_conf}" CM_NODE_ID_FILE)"
   cur_token_file="$(read_agent_setting "${src_conf}" CM_AGENT_TOKEN_FILE)"
-
-  local effective_net_iface="${net_iface:-${cur_net_iface}}"
-  local effective_disable_update="${cur_disable_update}"
-  if [[ "${disable_update}" == "1" ]]; then
-    effective_disable_update="1"
-  fi
-  local effective_mirror="" cur_mirror=""
-  cur_mirror="$(read_agent_setting "${src_conf}" CM_MIRROR)"
-  if [[ "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ]]; then
-    effective_mirror="${MIRROR}"
-  elif [[ -n "${cur_mirror}" ]]; then
-    effective_mirror="${cur_mirror}"
-  fi
-  local env=("CM_SERVER_URL=${server_url}" "CM_NODE_ID=${node_id}" "CM_AGENT_TOKEN=${node_token}")
-  [[ -z "${effective_net_iface}" ]] || env+=("CM_NET_IFACE=${effective_net_iface}")
-  [[ -z "${effective_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${effective_disable_update}")
-  [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-  local extra_key extra_val
-  while IFS= read -r extra_key; do
-    [[ -n "${extra_key}" ]] || continue
-    extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
-    env+=("${extra_key}=${extra_val}")
-  done < <(read_extra_agent_setting_keys "${src_conf}")
-  write_service agent "${env[@]}"
+  write_agent_service "${src_conf}" "${server_url}" "${node_id}" "${node_token}" "${net_iface}" "${disable_update}"
   cleanup_legacy_agent_files migrate "${cur_id_file}" "${cur_token_file}"
   echo
   echo "CyberMonitor Agent 已重新绑定并重启"
@@ -1438,16 +1363,7 @@ upgrade_server() {
   if [[ ( "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ) && "${cur_mirror}" != "${MIRROR}" && -f "${conf}" ]]; then
     listen="$(read_conf "${conf}" CM_LISTEN)"
     data_dir="$(read_conf "${conf}" CM_DATA_DIR)"
-    listen="${listen:-${DEFAULT_LISTEN}}"
-    data_dir="${data_dir:-$(default_data_dir)}"
-    local server_env=("CM_LISTEN=${listen}" "CM_DATA_DIR=${data_dir}" "CM_MIRROR=${MIRROR}")
-    local extra_key extra_val
-    while IFS= read -r extra_key; do
-      [[ -n "${extra_key}" ]] || continue
-      extra_val="$(read_conf "${conf}" "${extra_key}")"
-      server_env+=("${extra_key}=${extra_val}")
-    done < <(read_extra_server_conf_keys "${conf}")
-    write_service server "${server_env[@]}"
+    write_server_service "${conf}" "${listen:-${DEFAULT_LISTEN}}" "${data_dir:-$(default_data_dir)}"
   else
     restart_service server
   fi
@@ -1473,10 +1389,8 @@ upgrade_agent() {
   local src_conf=""
   src_conf="$(find_existing_agent_conf)"
 
-  local cur_server_url cur_net_iface cur_disable_update cur_id_file cur_token_file cur_node_id cur_token cur_mirror
+  local cur_server_url cur_id_file cur_token_file cur_node_id cur_token cur_mirror
   cur_server_url="$(read_agent_setting "${src_conf}" CM_SERVER_URL)"
-  cur_net_iface="$(read_agent_setting "${src_conf}" CM_NET_IFACE)"
-  cur_disable_update="$(read_agent_setting "${src_conf}" CM_DISABLE_UPDATE)"
   cur_id_file="$(read_agent_setting "${src_conf}" CM_NODE_ID_FILE)"
   cur_token_file="$(read_agent_setting "${src_conf}" CM_AGENT_TOKEN_FILE)"
   cur_node_id="$(read_agent_setting "${src_conf}" CM_NODE_ID)"
@@ -1513,24 +1427,7 @@ upgrade_agent() {
   local skip_legacy_cleanup="0"
   if [[ "${need_rewrite}" == "1" ]]; then
     if [[ -n "${cur_server_url}" && -n "${cur_token}" ]]; then
-      local effective_mirror=""
-      if [[ "${MIRROR}" == "cnb" || "${MIRROR}" == "github" ]]; then
-        effective_mirror="${MIRROR}"
-      elif [[ -n "${cur_mirror}" ]]; then
-        effective_mirror="${cur_mirror}"
-      fi
-      local env=("CM_SERVER_URL=${cur_server_url}" "CM_AGENT_TOKEN=${cur_token}")
-      [[ -z "${cur_node_id}" ]] || env+=("CM_NODE_ID=${cur_node_id}")
-      [[ -z "${cur_net_iface}" ]] || env+=("CM_NET_IFACE=${cur_net_iface}")
-      [[ -z "${cur_disable_update}" ]] || env+=("CM_DISABLE_UPDATE=${cur_disable_update}")
-      [[ -z "${effective_mirror}" ]] || env+=("CM_MIRROR=${effective_mirror}")
-      local extra_key extra_val
-      while IFS= read -r extra_key; do
-        [[ -n "${extra_key}" ]] || continue
-        extra_val="$(read_agent_setting "${src_conf}" "${extra_key}")"
-        env+=("${extra_key}=${extra_val}")
-      done < <(read_extra_agent_setting_keys "${src_conf}")
-      write_service agent "${env[@]}"
+      write_agent_service "${src_conf}" "${cur_server_url}" "${cur_node_id}" "${cur_token}" "" "0"
     else
       skip_legacy_cleanup="1"
       echo "警告: 未检测到完整 Agent 凭据，已跳过服务配置迁移与旧版状态文件清理；服务仍按原配置重启" >&2

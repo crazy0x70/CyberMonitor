@@ -2292,10 +2292,6 @@ func (s *Store) settingsGroupsLocked() []string {
 	}
 	return slices.Clone(s.settings.Groups)
 }
-func (s *Store) SettingsGroups() []string { return scRLock(&s.mu, s.settingsGroupsLocked) }
-func (s *Store) SettingsGroupTree() []GroupNode {
-	return scRLock(&s.mu, func() []GroupNode { return cloneGroupNodes(s.settings.GroupTree) })
-}
 func (s *Store) BuildVersion() string  { return scG(s, func(x *Store) string { return x.buildVersion }) }
 func (s *Store) BuildCommit() string   { return scG(s, func(x *Store) string { return x.buildCommit }) }
 func (s *Store) StartedAt() time.Time  { return scG(s, func(x *Store) time.Time { return x.startedAt }) }
@@ -2502,9 +2498,6 @@ func (h *Hub) CloseAll() {
 		_ = c.close()
 	}
 }
-func (h *Hub) scBroadcastBuf(payload []byte, buf *scSharedBuf, variant, salt string) {
-	h.scBroadcastBufSeq(payload, buf, 0, variant, salt)
-}
 func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, variant, salt string) {
 	if h == nil {
 		return
@@ -2564,8 +2557,6 @@ func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, va
 		scWhen(dead, func() { h.removeClient(c) })
 	}
 }
-func (h *Hub) BroadcastVariant(p []byte, v string) { h.scBroadcastBuf(p, nil, v, "") }
-func (h *Hub) BroadcastAdmin(p []byte, s string)   { h.scBroadcastBuf(p, nil, adminVariant, s) }
 func (h *Hub) ClientCounts() (admin, public int) {
 	if h == nil {
 		return 0, 0
@@ -2623,16 +2614,6 @@ func (h *Hub) EvictStaleAdminClients(salt string, now time.Time) {
 			h.removeClient(c)
 		}
 	}
-}
-func (h *Hub) HasVariant(v string) bool {
-	return h != nil && scRLock(&h.mu, func() bool {
-		for _, c := range h.clients {
-			if c != nil && c.variant == v {
-				return true
-			}
-		}
-		return false
-	})
 }
 func marshalWSControlMessage(kind string, now time.Time) []byte {
 	if p, err := json.Marshal(wsControlMessage{kind, now.Unix()}); err == nil {
@@ -7247,7 +7228,6 @@ func cloneNodeProfileValue(p *NodeProfile) NodeProfile {
 	cp.AgentUpdate, cp.TrafficCounter, cp.AlertEnabled = scClonePtr(p.AgentUpdate), scClonePtr(p.TrafficCounter), scClonePtr(p.AlertEnabled)
 	return cp
 }
-func cloneFloat64Ptr(raw *float64) *float64                { return scClonePtr(raw) }
 func cloneNotifyBoolMap(m map[string]bool) map[string]bool { return scCloneMap(m) }
 func initSettings(cfg Config) (Settings, error) {
 	p, user, pass, salt := scTrim(cfg.AdminPath), scTrim(cfg.AdminUser), scTrim(cfg.AdminPass), ""

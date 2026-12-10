@@ -53,12 +53,6 @@ func sfIsTimeoutErr(err error) bool {
 	var netErr net.Error
 	return err != nil && (errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()))
 }
-func readResponseBodyLimited(body io.Reader) ([]byte, error) {
-	if body == nil {
-		return nil, nil
-	}
-	return io.ReadAll(io.LimitReader(body, maxHTTPErrorBodyBytes))
-}
 func sfTruncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return scIf(maxBytes <= 0, "", s)

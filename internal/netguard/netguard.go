@@ -17,16 +17,6 @@ func IsAllowedPublicIP(ip net.IP) bool {
 	}
 	return isAllowedPublicV6([16]byte(ip))
 }
-func IsAllowedPublicIPString(raw string) bool {
-	addr, err := netip.ParseAddr(raw)
-	if err != nil || addr.Zone() != "" {
-		return false
-	}
-	if addr = addr.Unmap(); addr.Is4() {
-		return isAllowedPublicV4(addr.As4())
-	}
-	return isAllowedPublicV6(addr.As16())
-}
 func AddrFromIP(ip net.IP) (netip.Addr, bool) {
 	addr, ok := netip.AddrFromSlice(ip)
 	return addr.Unmap(), ok
