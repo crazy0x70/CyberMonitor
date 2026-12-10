@@ -1037,7 +1037,7 @@ html[data-theme="dark"] #theme-icon:not([data-icon-kind]) > svg[data-theme-svg="
   display: inline-flex;
   align-items: center;
   width: 210px;
-  height: 36px;
+  height: 38px;
   background: var(--surface-raised);
   border: 1px solid var(--hairline);
   border-radius: var(--r-full);
@@ -1063,7 +1063,7 @@ html[data-theme="dark"] #theme-icon:not([data-icon-kind]) > svg[data-theme-svg="
   border: 0;
   background: transparent;
   color: var(--label-1);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-md);
   outline: none;
   min-width: 0;
   -webkit-appearance: none;
@@ -3320,6 +3320,10 @@ html[data-theme="dark"] .network-loading-state span::after {
     content: "";
     position: absolute;
     inset: -6px -4px;
+  }
+
+  .group-tab {
+    height: 36px;
   }
 
   .fleet-search {
