@@ -7953,6 +7953,8 @@ function niceStep(value) {
   return niceFraction * pow;
 }
 
+const LATENCY_Y_TICK_MIN_STEP = 0.1;
+
 function computeLatencyYTicks(values) {
 
   const finite = (Array.isArray(values) ? values : []).filter(
@@ -7970,11 +7972,14 @@ function computeLatencyYTicks(values) {
   if (!(max > 0)) {
     return { ticks: [0, 10, 20, 30, 40], step: 10, maxValue: 40 };
   }
-  const step = niceStep(max / 4);
+  const step = Math.max(LATENCY_Y_TICK_MIN_STEP, niceStep(max / 4));
+  const quantize = (value) =>
+    step >= 1 ? Math.round(value) : Math.round(value * 10) / 10;
+  const ticks = [0, 1, 2, 3, 4].map((index) => quantize(step * index));
   return {
-    ticks: [0, step, step * 2, step * 3, step * 4],
-    step,
-    maxValue: step * 4,
+    ticks,
+    step: ticks[1],
+    maxValue: ticks[ticks.length - 1],
   };
 }
 
