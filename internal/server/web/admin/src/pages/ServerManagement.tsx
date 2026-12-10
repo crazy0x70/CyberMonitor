@@ -138,18 +138,6 @@ const agentInstallLinuxId = "server-management-agent-install-linux";
 
 const agentInstallWindowsId = "server-management-agent-install-windows";
 
-const agentInstallTargetId = "server-management-agent-install-target";
-
-const NEW_NODE_INSTALL_VALUE = "__new__/auto";
-
-function resolveNodeInstallPlatform(osLabel?: string): "unix" | "windows" | null {
-  const normalized = String(osLabel || "").trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  return normalized.includes("windows") ? "windows" : "unix";
-}
-
 type RenewPlan = "none" | "month" | "quarter" | "half" | "year";
 
 type DiskCheckIntervalOption = "86400" | "604800" | "2592000";
@@ -988,7 +976,6 @@ export default function ServerManagement({
   const [updateAllDialogOpen, setUpdateAllDialogOpen] = useState(false);
   const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
   const [batchUpdateProgress, setBatchUpdateProgress] = useState<{ done: number; total: number } | null>(null);
-  const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedDrawerCommand, setCopiedDrawerCommand] = useState<"unix" | "windows" | null>(null);
   const [refreshingAgentUpdate, setRefreshingAgentUpdate] = useState(false);
   const [agentUpdateInfo, setAgentUpdateInfo] = useState<AgentUpdateInfo | null>(null);
@@ -1002,7 +989,6 @@ export default function ServerManagement({
       return "github";
     }
   });
-  const [reconnectNodeId, setReconnectNodeId] = useState("");
   // A-01 步骤 3（D-08）：节点抽屉的规则草稿（完整列表，AlertRuleDraft 形态）与
   // 打开抽屉时的基线（settings.alert_rules 的原始存储形态）。抽屉内的全部规则
   // 操作只改草稿，随「保存配置」一次提交；「取消」放弃。
@@ -1018,7 +1004,6 @@ export default function ServerManagement({
   const lastOpenedNodeCardRef = useRef("");
   const deletingNodeIdRef = useRef("");
   const restoreFocusTimerRef = useRef<number | null>(null);
-  const copyFeedbackTimerRef = useRef<number | null>(null);
   const drawerCopyFeedbackTimerRef = useRef<number | null>(null);
   const drawerCopySessionRef = useRef(0);
   const nodeDrawerBodyRef = useRef<HTMLDivElement>(null);
@@ -1144,19 +1129,6 @@ export default function ServerManagement({
     [nodeListEntries],
   );
 
-  const reconnectNodeOptions = useMemo(
-    () => [
-      ...sortedNodeListEntries.filter((entry) => entry.nodeId && entry.node.status !== "online"),
-      ...sortedNodeListEntries.filter((entry) => entry.nodeId && entry.node.status === "online"),
-    ],
-    [sortedNodeListEntries],
-  );
-
-  const reconnectNodeEntryMap = useMemo(
-    () => new Map(reconnectNodeOptions.map((entry) => [entry.nodeId, entry])),
-    [reconnectNodeOptions],
-  );
-
   const toggleStatusFilter = (target: NodeStatusFilter) => {
     setStatusFilter((current) => (current === target && target !== "all" ? "all" : target));
   };
@@ -1223,36 +1195,16 @@ export default function ServerManagement({
   const agentEndpoint = configuredAgentEndpoint || agentEndpointSuggestion;
   const usingSuggestedEndpoint = !configuredAgentEndpoint && Boolean(agentEndpointSuggestion);
   const agentToken = settings?.agent_token?.trim() || "";
-  const effectiveReconnectNodeId =
-    reconnectNodeId && nodeLookup.has(reconnectNodeId) ? reconnectNodeId : "";
   const linuxInstallCommand = useMemo(
-    () =>
-      buildAgentInstallCommand(
-        agentEndpoint,
-        agentToken,
-        effectiveReconnectNodeId,
-        installMirror,
-      ),
-    [agentEndpoint, agentToken, effectiveReconnectNodeId, installMirror],
+    () => buildAgentInstallCommand(agentEndpoint, agentToken, undefined, installMirror),
+    [agentEndpoint, agentToken, installMirror],
   );
   const windowsInstallCommand = useMemo(
-    () =>
-      buildAgentWindowsInstallCommand(
-        agentEndpoint,
-        agentToken,
-        effectiveReconnectNodeId,
-        installMirror,
-      ),
-    [agentEndpoint, agentToken, effectiveReconnectNodeId, installMirror],
+    () => buildAgentWindowsInstallCommand(agentEndpoint, agentToken, undefined, installMirror),
+    [agentEndpoint, agentToken, installMirror],
   );
   const installReady = Boolean(linuxInstallCommand && windowsInstallCommand);
   const activeInstallCommand = installPlatform === "windows" ? windowsInstallCommand : linuxInstallCommand;
-
-  useEffect(() => {
-    if (reconnectNodeId && !nodeLookup.has(reconnectNodeId)) {
-      setReconnectNodeId("");
-    }
-  }, [nodeLookup, reconnectNodeId]);
 
   const editingNode = useMemo(
     () => nodeLookup.get(editingNodeId) || null,
@@ -1290,23 +1242,12 @@ export default function ServerManagement({
       if (restoreFocusTimerRef.current !== null) {
         window.clearTimeout(restoreFocusTimerRef.current);
       }
-      if (copyFeedbackTimerRef.current !== null) {
-        window.clearTimeout(copyFeedbackTimerRef.current);
-      }
       if (drawerCopyFeedbackTimerRef.current !== null) {
         window.clearTimeout(drawerCopyFeedbackTimerRef.current);
       }
     },
     [],
   );
-
-  useEffect(() => {
-    if (copyFeedbackTimerRef.current !== null) {
-      window.clearTimeout(copyFeedbackTimerRef.current);
-      copyFeedbackTimerRef.current = null;
-    }
-    setCopiedCommand(false);
-  }, [effectiveReconnectNodeId, installMirror, installPlatform]);
 
   useEffect(() => {
     drawerCopySessionRef.current += 1;
@@ -1917,16 +1858,6 @@ export default function ServerManagement({
       fallbackError: "复制失败，请手动选择命令后复制",
       fixedErrorText: true,
       successToast: "命令已复制",
-      onSuccess: () => {
-        setCopiedCommand(true);
-        if (copyFeedbackTimerRef.current !== null) {
-          window.clearTimeout(copyFeedbackTimerRef.current);
-        }
-        copyFeedbackTimerRef.current = window.setTimeout(() => {
-          copyFeedbackTimerRef.current = null;
-          setCopiedCommand(false);
-        }, 1800);
-      },
     });
   };
 
@@ -2159,7 +2090,7 @@ export default function ServerManagement({
 
       <AdminMetricStrip ariaLabel="节点统计" items={metricItems} />
 
-      {/* 快速接入在节点列表之上：始终直接展示安装命令，支持复制按钮与点击命令块复制。 */}
+      {/* 快速接入在节点列表之上：始终直接展示新节点安装命令，支持点击命令块复制。 */}
       <AdminPanel
         title="Agent 快速接入"
         actions={
@@ -2218,31 +2149,6 @@ export default function ServerManagement({
                   ]}
                 />
               </div>
-              <Button
-                type="button"
-                variant="secondary"
-                size="base"
-                className={cn(
-                  copiedCommand &&
-                    "border-kumo-success/40 bg-kumo-success-tint text-kumo-success hover:bg-kumo-success-tint hover:text-kumo-success",
-                )}
-                icon={
-                  <MorphIcon
-                    className="size-4"
-                    activeKey={copiedCommand ? "copied" : "copy"}
-                    items={[
-                      { key: "copy", icon: <CopyIcon className="size-4" aria-hidden="true" /> },
-                      {
-                        key: "copied",
-                        icon: <CheckIcon className="size-4 text-kumo-success" aria-hidden="true" />,
-                      },
-                    ]}
-                  />
-                }
-                onClick={() => copyInstallCommand(activeInstallCommand)}
-              >
-                {copiedCommand ? "已复制" : "复制命令"}
-              </Button>
             </div>
           ) : null
         }
@@ -2306,76 +2212,6 @@ export default function ServerManagement({
                   <span>中设置后直接复制使用。</span>
                 </p>
               </Banner>
-            ) : null}
-            {reconnectNodeOptions.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
-                  <label
-                    htmlFor={agentInstallTargetId}
-                    className="shrink-0 text-[13px] font-medium text-kumo-subtle"
-                  >
-                    接入目标
-                  </label>
-                  <div className="w-full sm:max-w-[420px] sm:flex-1">
-                    <Select
-                      id={agentInstallTargetId}
-                      aria-label="接入目标"
-                      className="w-full text-sm"
-                      value={effectiveReconnectNodeId || NEW_NODE_INSTALL_VALUE}
-                      renderValue={(value) => {
-                        if (!value || value === NEW_NODE_INSTALL_VALUE) {
-                          return <span key={NEW_NODE_INSTALL_VALUE}>作为新节点接入（默认）</span>;
-                        }
-                        const entry = reconnectNodeEntryMap.get(String(value));
-                        if (!entry) {
-                          return <span key={NEW_NODE_INSTALL_VALUE}>作为新节点接入（默认）</span>;
-                        }
-                        return (
-                          <span key={entry.nodeId}>
-                            <span data-admin-i18n-skip="">
-                              {`${entry.nodeName} (${entry.nodeId})`}
-                            </span>
-                            {entry.node.status !== "online" ? <span>（离线）</span> : null}
-                          </span>
-                        );
-                      }}
-                      onValueChange={(value) => {
-                        if (value === null || value === NEW_NODE_INSTALL_VALUE) {
-                          setReconnectNodeId("");
-                          return;
-                        }
-                        const nextNodeId = String(value);
-                        setReconnectNodeId(nextNodeId);
-                        const detected = resolveNodeInstallPlatform(
-                          reconnectNodeEntryMap.get(nextNodeId)?.node.stats.os,
-                        );
-                        if (detected) {
-                          setInstallPlatform(detected);
-                        }
-                      }}
-                    >
-                      <Select.Option value={NEW_NODE_INSTALL_VALUE} className="text-sm">
-                        作为新节点接入（默认）
-                      </Select.Option>
-                      {reconnectNodeOptions.map((entry) => (
-                        <Select.Option
-                          key={entry.nodeId}
-                          value={entry.nodeId}
-                          className="text-sm"
-                        >
-                          <span data-admin-i18n-skip="">
-                            {`${entry.nodeName} (${entry.nodeId})`}
-                          </span>
-                          {entry.node.status !== "online" ? <span>（离线）</span> : null}
-                        </Select.Option>
-                      ))}
-                    </Select>
-                  </div>
-                </div>
-                <p className={adminHelpTextClass}>
-                  选择已有节点将绑定其 Node ID，重装系统后可恢复原配置与历史数据，避免重复注册新节点。
-                </p>
-              </div>
             ) : null}
             <code
               id={installPlatform === "windows" ? agentInstallWindowsId : agentInstallLinuxId}

@@ -133,8 +133,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["操作", "Actions"],
   ["接入地址", "Endpoint"],
   ["未设置", "Not set"],
-  ["复制 Windows Agent 接入命令", "Copy Windows agent install command"],
-  ["复制 Linux / macOS Agent 接入命令", "Copy Linux and macOS agent install command"],
   ["兼容服务商", "Compatible provider"],
   ["安全设置", "Security settings"],
   ["接入配置", "Agent onboarding"],
@@ -779,7 +777,6 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ],
   ["去接入节点", "Connect a node"],
   ["填写对接地址", "Set endpoint"],
-  ["复制命令", "Copy command"],
   ["加载失败", "Load failed"],
   ["该渠道仍被告警规则引用", "This channel is used by alert rules"],
   [
@@ -1094,14 +1091,7 @@ const ADMIN_ZH_TO_EN_ENTRIES = [
   ["服务商配置有未保存修改，请点击「完成」或「取消」。", "Provider settings have unsaved changes. Click Done or Cancel."],
   ["通知渠道有未保存修改，请点击「完成」或「取消」。", "Channel settings have unsaved changes. Click Done or Cancel."],
   ["服务商类型：", "Provider type:"],
-  // Agent 按既有 Node ID 重装重连（节点管理快速接入与节点详情抽屉）
-  ["接入目标", "Onboarding target"],
-  ["作为新节点接入（默认）", "Connect as new node (default)"],
-  ["（离线）", " (offline)"],
-  [
-    "选择已有节点将绑定其 Node ID，重装系统后可恢复原配置与历史数据，避免重复注册新节点。",
-    "Selecting an existing node binds its Node ID so a reinstalled server restores its configuration and history instead of registering as a new node.",
-  ],
+  // Agent 按既有 Node ID 重装重连（节点详情抽屉）
   ["重装恢复命令", "Reinstall recovery command"],
   ["复制", "Copy"],
   ["显示内容", "Reveal value"],
@@ -1250,12 +1240,6 @@ const ADMIN_TEXT_PATTERNS: Array<{
     toEn: (match) => `New version ${match[1]} available`,
     en: /^New version\s+(.+?)\s+available$/,
     toZh: (match) => `发现新版本 ${match[1]}`,
-  },
-  {
-    zh: /^复制\s+(.+)\s+Agent 接入命令$/,
-    toEn: (match) => `Copy ${match[1]} Agent onboarding command`,
-    en: /^Copy\s+(.+)\s+Agent onboarding command$/,
-    toZh: (match) => `复制 ${match[1]} Agent 接入命令`,
   },
   {
     zh: /^Node ID:\s+(.+)\s+\/\s+主机名：(.+)\s+\/\s+Agent:\s+(.+)$/,
