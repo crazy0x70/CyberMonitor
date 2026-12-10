@@ -1118,6 +1118,10 @@ const enToZh = new Map<string, string>(
   ADMIN_ZH_TO_EN_ENTRIES.map(([zh, en]) => [en.trim(), zh] as [string, string]),
 );
 
+function pluralEn(count: string, singular: string, plural = `${singular}s`) {
+  return `${count} ${count === "1" ? singular : plural}`;
+}
+
 const ADMIN_TEXT_PATTERNS: Array<{
   zh: RegExp;
   toEn: (match: RegExpMatchArray) => string;
@@ -1262,28 +1266,28 @@ const ADMIN_TEXT_PATTERNS: Array<{
   },
   {
     zh: /^(\d+)\s+个节点$/,
-    toEn: (match) => `${match[1]} nodes`,
-    en: /^(\d+)\s+nodes$/,
+    toEn: (match) => pluralEn(match[1], "node"),
+    en: /^(\d+)\s+nodes?$/,
     toZh: (match) => `${match[1]} 个节点`,
   },
   {
     zh: /^(\d+)\s+个分组\s+·\s+(\d+)\s+个节点$/,
-    toEn: (match) => `${match[1]} groups · ${match[2]} nodes`,
-    en: /^(\d+)\s+groups\s+·\s+(\d+)\s+nodes$/,
+    toEn: (match) => `${pluralEn(match[1], "group")} · ${pluralEn(match[2], "node")}`,
+    en: /^(\d+)\s+groups?\s+·\s+(\d+)\s+nodes?$/,
     toZh: (match) => `${match[1]} 个分组 · ${match[2]} 个节点`,
   },
   {
     // O-01：探测设置「下发」列的「N 个分组」。
     zh: /^(\d+)\s+个分组$/,
-    toEn: (match) => `${match[1]} groups`,
-    en: /^(\d+)\s+groups$/,
+    toEn: (match) => pluralEn(match[1], "group"),
+    en: /^(\d+)\s+groups?$/,
     toZh: (match) => `${match[1]} 个分组`,
   },
   {
     // P1：没有下发范围、由节点抽屉手动选择的节点数。
     zh: /^(\d+)\s+个节点（手动）$/,
-    toEn: (match) => `${match[1]} ${match[1] === "1" ? "node" : "nodes"} (manual)`,
-    en: /^(\d+)\s+(?:node|nodes) \(manual\)$/,
+    toEn: (match) => `${pluralEn(match[1], "node")} (manual)`,
+    en: /^(\d+)\s+nodes? \(manual\)$/,
     toZh: (match) => `${match[1]} 个节点（手动）`,
   },
   {
@@ -1296,20 +1300,20 @@ const ADMIN_TEXT_PATTERNS: Array<{
   },
   {
     zh: /^(\d+)\s+个标签$/,
-    toEn: (match) => `${match[1]} tags`,
-    en: /^(\d+)\s+tags$/,
+    toEn: (match) => pluralEn(match[1], "tag"),
+    en: /^(\d+)\s+tags?$/,
     toZh: (match) => `${match[1]} 个标签`,
   },
   {
     zh: /^(\d+)\s+个标签 · (\d+)\s+个节点$/,
-    toEn: (match) => `${match[1]} tags · ${match[2]} nodes`,
-    en: /^(\d+)\s+tags · (\d+)\s+nodes$/,
+    toEn: (match) => `${pluralEn(match[1], "tag")} · ${pluralEn(match[2], "node")}`,
+    en: /^(\d+)\s+tags? · (\d+)\s+nodes?$/,
     toZh: (match) => `${match[1]} 个标签 · ${match[2]} 个节点`,
   },
   {
     zh: /^共\s+(\d+)\s+个有效标签$/,
-    toEn: (match) => `${match[1]} valid tags total`,
-    en: /^(\d+)\s+valid tags total$/,
+    toEn: (match) => `${pluralEn(match[1], "valid tag")} total`,
+    en: /^(\d+)\s+valid tags? total$/,
     toZh: (match) => `共 ${match[1]} 个有效标签`,
   },
   {
@@ -1422,15 +1426,15 @@ const ADMIN_TEXT_PATTERNS: Array<{
   {
     zh: /^(\d+)\s+个节点\s+·\s+分组：(.+?)\s+等\s+(\d+)\s+项$/,
     toEn: (match) =>
-      `${match[1]} nodes · Group: ${translateNameSegment(match[2], "en-US")} (${match[3]} total)`,
-    en: /^(\d+)\s+nodes\s+·\s+Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
+      `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2], "en-US")} (${match[3]} total)`,
+    en: /^(\d+)\s+nodes?\s+·\s+Group:\s+(.+?)\s+\((\d+)\s+total\)$/,
     toZh: (match) =>
       `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")} 等 ${match[3]} 项`,
   },
   {
     zh: /^(\d+)\s+个节点\s+·\s+分组：(.+)$/,
-    toEn: (match) => `${match[1]} nodes · Group: ${translateNameSegment(match[2], "en-US")}`,
-    en: /^(\d+)\s+nodes\s+·\s+Group:\s+(.+)$/,
+    toEn: (match) => `${pluralEn(match[1], "node")} · Group: ${translateNameSegment(match[2], "en-US")}`,
+    en: /^(\d+)\s+nodes?\s+·\s+Group:\s+(.+)$/,
     toZh: (match) => `${match[1]} 个节点 · 分组：${translateNameSegment(match[2], "zh-CN")}`,
   },
   {
@@ -1453,8 +1457,8 @@ const ADMIN_TEXT_PATTERNS: Array<{
   },
   {
     zh: /^已选\s+(\d+)\s+个节点$/,
-    toEn: (match) => `${match[1]} nodes selected`,
-    en: /^(\d+)\s+nodes selected$/,
+    toEn: (match) => `${pluralEn(match[1], "node")} selected`,
+    en: /^(\d+)\s+nodes? selected$/,
     toZh: (match) => `已选 ${match[1]} 个节点`,
   },
   {

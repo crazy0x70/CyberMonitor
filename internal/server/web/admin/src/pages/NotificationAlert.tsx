@@ -1307,20 +1307,25 @@ export default function NotificationAlert({
               emptyLabel="暂无告警规则"
               rows={rules}
               rowKey={(rule) => rule.id}
-              onRowClick={(rule) => openRuleDrawer(rule)}
               columns={[
                 {
                   key: "name",
                   label: "名称",
                   render: (rule) => (
-                    <span
-                      className="text-sm font-medium"
-                      data-admin-i18n-skip={
-                        rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
-                      }
+                    <button
+                      type="button"
+                      className="cursor-pointer rounded-sm text-left text-sm font-medium text-kumo-default transition-colors hover:text-kumo-link focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand"
+                      disabled={isBusy}
+                      onClick={() => openRuleDrawer(rule)}
                     >
-                      {ruleDisplayName(rule)}
-                    </span>
+                      <span
+                        data-admin-i18n-skip={
+                          rule.metric !== OFFLINE_ALERT_RULE_ID && rule.name.trim() ? true : undefined
+                        }
+                      >
+                        {ruleDisplayName(rule)}
+                      </span>
+                    </button>
                   ),
                 },
                 {
@@ -1377,12 +1382,7 @@ export default function NotificationAlert({
                   label: "启用",
                   align: "center",
                   render: (rule) => (
-                    // 行内开关：阻止冒泡，避免触发整行点击（打开抽屉）与行键盘事件。
-                    <span
-                      className="inline-flex justify-center"
-                      onClick={(event) => event.stopPropagation()}
-                      onKeyDown={(event) => event.stopPropagation()}
-                    >
+                    <span className="inline-flex justify-center">
                       <Switch
                         size="sm"
                         checked={rule.enabled}
@@ -1391,6 +1391,25 @@ export default function NotificationAlert({
                         aria-label="启用规则"
                       />
                     </span>
+                  ),
+                },
+                {
+                  key: "actions",
+                  label: <span className="sr-only">操作</span>,
+                  align: "right",
+                  width: "48px",
+                  render: (rule) => (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      shape="circle"
+                      size="sm"
+                      icon={CaretRightIcon}
+                      aria-label="编辑规则"
+                      className="size-8 text-kumo-subtle hover:text-kumo-default"
+                      disabled={isBusy}
+                      onClick={() => openRuleDrawer(rule)}
+                    />
                   ),
                 },
               ]}

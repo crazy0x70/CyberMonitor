@@ -5,7 +5,22 @@ import {defineConfig} from 'vite';
 
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'admin-theme-boot',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html) {
+          return html.replace(
+            '</title>',
+            '</title>\n    <script src="./assets/theme-boot.js"></script>',
+          );
+        },
+      },
+    },
+  ],
   build: {
     outDir: path.resolve(import.meta.dirname, '../dist/admin'),
     emptyOutDir: true,

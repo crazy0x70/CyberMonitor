@@ -102,6 +102,7 @@ import {
 } from "@/lib/admin-sections";
 import {
   ADMIN_LOCALE_OPTIONS,
+  ADMIN_LOCALE_STORAGE_KEY,
   adminBrowserTitleForLocale,
   adminText,
   normalizeAdminLocale,
@@ -163,6 +164,8 @@ function createLoginState(
 }
 
 const THEME_STORAGE_KEY = "cm_theme_mode";
+const ADMIN_THEME_COLOR_LIGHT = "#f5f5f7";
+const ADMIN_THEME_COLOR_DARK = "#0b0b0d";
 const ADMIN_THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
   { value: "auto", label: "跟随系统" },
   { value: "light", label: "浅色主题" },
@@ -937,12 +940,39 @@ export default function App() {
     root.setAttribute("data-theme", "kumo");
     root.setAttribute("data-theme-mode", themeMode);
     root.style.colorScheme = theme;
+    const themeColor = isDark ? ADMIN_THEME_COLOR_DARK : ADMIN_THEME_COLOR_LIGHT;
+    document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach((meta) => {
+      meta.setAttribute("content", themeColor);
+    });
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+      if (window.localStorage.getItem(THEME_STORAGE_KEY) !== themeMode) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+      }
     } catch {
       // localStorage 不可用时主题仅存内存，勿因持久化失败打断渲染。
     }
   }, [isDark, theme, themeMode]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.storageArea && event.storageArea !== window.localStorage) {
+        return;
+      }
+      if (event.key === null || event.key === THEME_STORAGE_KEY) {
+        setThemeMode(normalizeThemeMode(event.newValue));
+      }
+      if (event.key === null || event.key === ADMIN_LOCALE_STORAGE_KEY) {
+        const raw = event.key === null ? readStoredAdminLocale() : event.newValue;
+        setLocale(
+          raw ? normalizeAdminLocale(raw) : normalizeAdminLocale(settings?.locale || publicSettings?.locale),
+        );
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [publicSettings?.locale, settings?.locale]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) {

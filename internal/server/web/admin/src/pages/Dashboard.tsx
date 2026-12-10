@@ -371,141 +371,104 @@ function DashboardKpiCard({
   return <LayerCard className={cardClass}>{content}</LayerCard>;
 }
 
-// 估算节点名展示宽度（px）：用于将列标题「节点名称」在左对齐的最长节点名宽度内居中。
-function estimateNodeNameBlockWidthPx(rows: readonly NodeHealthRow[]): number {
-  let maxTextPx = 0;
-  for (const row of rows) {
-    let px = 0;
-    for (const ch of row.nodeName) {
-      const code = ch.codePointAt(0) ?? 0;
-      if (code > 0x2e80) {
-        px += 14;
-      } else if (ch === " " || ch === "-" || ch === "." || ch === "i" || ch === "l" || ch === "1") {
-        px += 5.5;
-      } else if (code >= 65 && code <= 90) {
-        px += 9.5;
-      } else {
-        px += 8;
-      }
-    }
-    if (px > maxTextPx) {
-      maxTextPx = px;
-    }
-  }
-  // 含 6px 状态圆点 + 8px 间距 + 轻微余量，上限 260px 避免超长名挤压其它列。
-  return Math.round(Math.min(260, Math.max(84, maxTextPx + 22)));
-}
-
 // =====================================================================
 // 节点概览表（全宽 12 列，无内部纵向滚动条）：
 // 节点名称 | CPU | 内存 | 磁盘 | 实时带宽 | 运行时长 | 在线率
 // =====================================================================
 
-function buildNodeOverviewColumns(
-  nodeBlockWidthPx: number,
-): ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> {
-  return [
-    {
-      key: "node",
-      label: (
+const nodeOverviewColumns: ReadonlyArray<AdminDataTableColumn<NodeHealthRow>> = [
+  {
+    key: "node",
+    label: "节点名称",
+    align: "left",
+    render: (row) => (
+      <span
+        className="flex max-w-[260px] items-center gap-2 text-left text-sm font-medium text-kumo-default"
+        title={row.nodeName}
+        data-admin-i18n-skip=""
+      >
         <span
-          className="inline-block text-center"
-          style={{ width: `${nodeBlockWidthPx}px`, maxWidth: "100%" }}
-        >
-          节点名称
-        </span>
-      ),
-      align: "left",
-      render: (row) => (
-        <span
-          className="flex items-center gap-2 text-left text-sm font-medium text-kumo-default"
-          style={{ maxWidth: `${nodeBlockWidthPx}px` }}
-          title={row.nodeName}
-          data-admin-i18n-skip=""
-        >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              row.online ? "bg-kumo-success" : "bg-kumo-interact",
-            )}
-          />
-          <span className="truncate">{row.nodeName}</span>
-        </span>
-      ),
-    },
-    {
-      key: "cpu",
-      label: "CPU",
-      align: "center",
-      render: (row) => (
-        <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.cpuPct))}>
-          {row.cpuPct == null ? "—" : formatDashboardPercent(row.cpuPct)}
-        </span>
-      ),
-    },
-    {
-      key: "mem",
-      label: "内存",
-      align: "center",
-      render: (row) => (
-        <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.memPct))}>
-          {row.memPct == null ? "—" : formatDashboardPercent(row.memPct)}
-        </span>
-      ),
-    },
-    {
-      key: "disk",
-      label: "磁盘",
-      align: "center",
-      render: (row) => (
-        <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.diskPct))}>
-          {row.diskPct == null ? "—" : formatDashboardPercent(row.diskPct)}
-        </span>
-      ),
-    },
-    {
-      key: "bandwidth",
-      label: "实时带宽",
-      align: "center",
-      render: (row) => (
-        <span className="text-[13px] tabular-nums text-kumo-subtle">
-          {row.online
-            ? `↑ ${formatByteRate(row.txBytesPerSec)} · ↓ ${formatByteRate(row.rxBytesPerSec)}`
-            : "—"}
-        </span>
-      ),
-    },
-    {
-      key: "uptime",
-      label: "运行时长",
-      align: "center",
-      render: (row) =>
-        row.online ? (
-          <span className="text-[13px] tabular-nums text-kumo-subtle">
-            {formatUptimeZh(row.uptimeSec)}
-          </span>
-        ) : (
-          <Badge variant="error">离线</Badge>
-        ),
-    },
-    {
-      key: "availability",
-      label: "可用率",
-      align: "center",
-      render: (row) => (
-        <span
+          aria-hidden="true"
           className={cn(
-            "text-[13px] font-semibold tabular-nums",
-            availabilityToneClass(row.samples === 0 ? undefined : row.availabilityPct),
+            "size-1.5 shrink-0 rounded-full",
+            row.online ? "bg-kumo-success" : "bg-kumo-interact",
           )}
-        >
-          {row.samples === 0 ? "—" : formatDashboardPercent(row.availabilityPct)}
+        />
+        <span className="truncate">{row.nodeName}</span>
+      </span>
+    ),
+  },
+  {
+    key: "cpu",
+    label: "CPU",
+    align: "center",
+    render: (row) => (
+      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.cpuPct))}>
+        {row.cpuPct == null ? "—" : formatDashboardPercent(row.cpuPct)}
+      </span>
+    ),
+  },
+  {
+    key: "mem",
+    label: "内存",
+    align: "center",
+    render: (row) => (
+      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.memPct))}>
+        {row.memPct == null ? "—" : formatDashboardPercent(row.memPct)}
+      </span>
+    ),
+  },
+  {
+    key: "disk",
+    label: "磁盘",
+    align: "center",
+    render: (row) => (
+      <span className={cn("text-[13px] tabular-nums", resourceUsageToneClass(row.diskPct))}>
+        {row.diskPct == null ? "—" : formatDashboardPercent(row.diskPct)}
+      </span>
+    ),
+  },
+  {
+    key: "bandwidth",
+    label: "实时带宽",
+    align: "center",
+    render: (row) => (
+      <span className="text-[13px] tabular-nums text-kumo-subtle">
+        {row.online
+          ? `↑ ${formatByteRate(row.txBytesPerSec)} · ↓ ${formatByteRate(row.rxBytesPerSec)}`
+          : "—"}
+      </span>
+    ),
+  },
+  {
+    key: "uptime",
+    label: "运行时长",
+    align: "center",
+    render: (row) =>
+      row.online ? (
+        <span className="text-[13px] tabular-nums text-kumo-subtle">
+          {formatUptimeZh(row.uptimeSec)}
         </span>
+      ) : (
+        <Badge variant="error">离线</Badge>
       ),
-    },
-  ];
-}
+  },
+  {
+    key: "availability",
+    label: "可用率",
+    align: "center",
+    render: (row) => (
+      <span
+        className={cn(
+          "text-[13px] font-semibold tabular-nums",
+          availabilityToneClass(row.samples === 0 ? undefined : row.availabilityPct),
+        )}
+      >
+        {row.samples === 0 ? "—" : formatDashboardPercent(row.availabilityPct)}
+      </span>
+    ),
+  },
+];
 
 export default function Dashboard({ nodes, nodesLoaded, onNavigate, settings }: DashboardProps) {
   const [clockText, setClockText] = useState(() => formatDashboardClock(new Date()));
@@ -629,14 +592,6 @@ export default function Dashboard({ nodes, nodesLoaded, onNavigate, settings }: 
   const nodeHealthRows = useMemo(
     () => deriveNodeHealthRows(probesOverview?.nodes || [], nodes),
     [probesOverview, nodes],
-  );
-  const nodeBlockWidthPx = useMemo(
-    () => estimateNodeNameBlockWidthPx(nodeHealthRows),
-    [nodeHealthRows],
-  );
-  const nodeOverviewColumns = useMemo(
-    () => buildNodeOverviewColumns(nodeBlockWidthPx),
-    [nodeBlockWidthPx],
   );
 
   // 「告警中」与「主控负载」状态降级文案
