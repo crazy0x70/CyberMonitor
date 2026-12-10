@@ -3,9 +3,11 @@ package server
 import (
 	"cmp"
 	"fmt"
+	"hash/maphash"
 	"log"
 	"maps"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,22 +51,38 @@ var (
 		"net_in": {"B/s", true}, "net_out": {"B/s", true}, "tcp_conn": {"个", true}, "process_count": {"个", true},
 		"probe_latency": {"ms", true}, "probe_loss": {"%", true}, alertMetricExpiry: {"天", false}, alertMetricTrafficQuota: {"%", false},
 	}
-	sfScalarMetricFns = map[string]func(metrics.NodeStats) (float64, bool){
-		alertMetricCPU:    func(s metrics.NodeStats) (float64, bool) { return s.CPU.UsagePercent, true },
-		"load1":           func(s metrics.NodeStats) (float64, bool) { return s.CPU.Load1, true },
-		"load5":           func(s metrics.NodeStats) (float64, bool) { return s.CPU.Load5, true },
-		"load15":          func(s metrics.NodeStats) (float64, bool) { return s.CPU.Load15, true },
-		alertMetricMemory: func(s metrics.NodeStats) (float64, bool) { return s.Memory.UsedPercent, s.Memory.Total > 0 },
-		"disk": func(s metrics.NodeStats) (float64, bool) {
-			_, _, v, ok := nodeDiskUsage(s.Disk)
-			return v, ok
-		},
-		"net_in":        func(s metrics.NodeStats) (float64, bool) { return s.Network.RxBytesPerSec, true },
-		"net_out":       func(s metrics.NodeStats) (float64, bool) { return s.Network.TxBytesPerSec, true },
-		"tcp_conn":      func(s metrics.NodeStats) (float64, bool) { return float64(s.TCPConns), true },
-		"process_count": func(s metrics.NodeStats) (float64, bool) { return float64(s.ProcessCount), true },
+	sfMetricKindMap = map[string]sfMetricKind{
+		alertMetricCPU: sfMetricCPU, "load1": sfMetricLoad1, "load5": sfMetricLoad5, "load15": sfMetricLoad15,
+		alertMetricMemory: sfMetricMemory, "disk": sfMetricDisk, "net_in": sfMetricNetIn, "net_out": sfMetricNetOut,
+		"tcp_conn": sfMetricTCPConn, "process_count": sfMetricProcessCount, "gpu": sfMetricGPU, "gpu_temp": sfMetricGPUTemp,
+		"probe_latency": sfMetricProbeLatency, "probe_loss": sfMetricProbeLoss,
 	}
-	sfRuleEventSeq atomic.Uint64
+	defaultExpiryLeadDays = []int{7, 3, 1}
+	sfRuleEventSeq        atomic.Uint64
+)
+
+type ruleSampleKey struct {
+	nodeID, ruleID string
+}
+
+type sfMetricKind uint8
+
+const (
+	sfMetricOther sfMetricKind = iota
+	sfMetricCPU
+	sfMetricLoad1
+	sfMetricLoad5
+	sfMetricLoad15
+	sfMetricMemory
+	sfMetricDisk
+	sfMetricNetIn
+	sfMetricNetOut
+	sfMetricTCPConn
+	sfMetricProcessCount
+	sfMetricGPU
+	sfMetricGPUTemp
+	sfMetricProbeLatency
+	sfMetricProbeLoss
 )
 
 func sfMirrorOfflineSec(s *Settings) int64 {
@@ -281,6 +299,27 @@ func sfCompileScope(scope AlertScope) sfCompiledScope {
 	}
 	return cs
 }
+func (cs sfCompiledScope) matchesSels(nodeID string, sels []sfGroupSel) bool {
+	if _, ex := cs.exclude[nodeID]; ex {
+		return false
+	}
+	if _, ok := cs.nodes[nodeID]; !cs.include || ok {
+		return true
+	}
+	if len(cs.groups) == 0 || len(sels) == 0 {
+		return false
+	}
+	for i := range cs.groups {
+		w := cs.groups[i]
+		for j := range sels {
+			h := sels[j]
+			if h.group == w.group && (w.tag == "" || h.tag == w.tag) {
+				return true
+			}
+		}
+	}
+	return false
+}
 func (cs sfCompiledScope) matches(nodeID string, profile *NodeProfile, cache map[string][]sfGroupSel) bool {
 	if _, ex := cs.exclude[nodeID]; ex {
 		return false
@@ -302,31 +341,59 @@ func (cs sfCompiledScope) matches(nodeID string, profile *NodeProfile, cache map
 			cache[nodeID] = sels
 		}
 	}
-	return slices.ContainsFunc(cs.groups, func(w sfGroupSel) bool {
-		return slices.ContainsFunc(sels, func(h sfGroupSel) bool { return h.group == w.group && (w.tag == "" || h.tag == w.tag) })
-	})
+	return cs.matchesSels(nodeID, sels)
 }
 func ruleScopeMatches(scope AlertScope, nodeID string, profile *NodeProfile) bool {
 	return sfCompileScope(scope).matches(nodeID, profile, nil)
 }
-func sfAlertMetricValue(metric, probeName string, st metrics.NodeStats) (float64, bool) {
+func sfAlertMetricValueByKind(kind sfMetricKind, probeTrimmed string, st *metrics.NodeStats) (float64, bool) {
 	var v float64
 	var ok bool
-	if fn, exists := sfScalarMetricFns[metric]; exists {
-		v, ok = fn(st)
-	} else if metric == "gpu" || metric == "gpu_temp" {
-		for _, g := range st.GPU {
-			v = max(v, scIf(metric == "gpu", g.UtilizationPercent, g.TemperatureC))
+	switch kind {
+	case sfMetricCPU:
+		v, ok = st.CPU.UsagePercent, true
+	case sfMetricLoad1:
+		v, ok = st.CPU.Load1, true
+	case sfMetricLoad5:
+		v, ok = st.CPU.Load5, true
+	case sfMetricLoad15:
+		v, ok = st.CPU.Load15, true
+	case sfMetricMemory:
+		v, ok = st.Memory.UsedPercent, st.Memory.Total > 0
+	case sfMetricDisk:
+		_, _, v, ok = nodeDiskUsage(st.Disk)
+	case sfMetricNetIn:
+		v, ok = st.Network.RxBytesPerSec, true
+	case sfMetricNetOut:
+		v, ok = st.Network.TxBytesPerSec, true
+	case sfMetricTCPConn:
+		v, ok = float64(st.TCPConns), true
+	case sfMetricProcessCount:
+		v, ok = float64(st.ProcessCount), true
+	case sfMetricGPU:
+		for i := range st.GPU {
+			if st.GPU[i].UtilizationPercent > v {
+				v = st.GPU[i].UtilizationPercent
+			}
 		}
-		ok = len(st.GPU) > 0 && (metric == "gpu" || v > 0)
-	} else if metric == "probe_latency" || metric == "probe_loss" {
-		if i := slices.IndexFunc(st.NetworkTests, func(t metrics.NetworkTestResult) bool {
-			return strings.TrimSpace(t.Name) == strings.TrimSpace(probeName)
-		}); i >= 0 {
-			if metric == "probe_loss" {
-				v, ok = st.NetworkTests[i].PacketLoss, true
-			} else if st.NetworkTests[i].LatencyMs != nil {
-				v, ok = *st.NetworkTests[i].LatencyMs, true
+		ok = len(st.GPU) > 0
+	case sfMetricGPUTemp:
+		for i := range st.GPU {
+			if st.GPU[i].TemperatureC > v {
+				v = st.GPU[i].TemperatureC
+			}
+		}
+		ok = len(st.GPU) > 0 && v > 0
+	case sfMetricProbeLatency, sfMetricProbeLoss:
+		for i := range st.NetworkTests {
+			t := &st.NetworkTests[i]
+			if t.Name == probeTrimmed || strings.TrimSpace(t.Name) == probeTrimmed {
+				if kind == sfMetricProbeLoss {
+					v, ok = t.PacketLoss, true
+				} else if t.LatencyMs != nil {
+					v, ok = *t.LatencyMs, true
+				}
+				break
 			}
 		}
 	}
@@ -334,6 +401,9 @@ func sfAlertMetricValue(metric, probeName string, st metrics.NodeStats) (float64
 		return 0, false
 	}
 	return v, true
+}
+func sfAlertMetricValue(metric, probeName string, st metrics.NodeStats) (float64, bool) {
+	return sfAlertMetricValueByKind(sfMetricKindMap[metric], strings.TrimSpace(probeName), &st)
 }
 
 type ruleSample struct {
@@ -431,10 +501,306 @@ type RuleNoticeBatch struct {
 	Events    []RuleAlertEvent
 }
 
+type sfCompiledRule struct {
+	rule         AlertRule
+	compiledIdx  int
+	scope        sfCompiledScope
+	metricKind   sfMetricKind
+	probeTrimmed string
+	opLT         bool
+	threshold    float64
+	ratio        float64
+	duration     time.Duration
+	winStart     time.Time
+	recoverRatio float64
+	isThreshold  bool
+	isExpiry     bool
+	isTraffic    bool
+}
+
+type sfNodeRuleSlot struct {
+	matched bool
+	samples []ruleSample
+}
+
+type sfNodeEvalEntry struct {
+	profile         *NodeProfile
+	alertEnabledPtr *bool
+	alertEnabledVal bool
+	alertEnabled    bool
+	group           string
+	groupsLen       int
+	group0          string
+	groupsHash      uint64
+	tagsLen         int
+	tag0            string
+	tagsHash        uint64
+	groupSels       []sfGroupSel
+	offlineMatched  bool
+	matchMask       uint64
+	slots           []sfNodeRuleSlot
+}
+
+type sfRuleEvalCache struct {
+	valid             bool
+	rulesLen          int
+	rulesHash         uint64
+	allUniqueIDs      bool
+	activeRuleIDs     map[string]struct{}
+	offlineRule       AlertRule
+	offlineScope      sfCompiledScope
+	compiledRules     []sfCompiledRule
+	thresholdRules    []sfCompiledRule
+	eventRules        []sfCompiledRule
+	nodes             map[string]*sfNodeEvalEntry
+	expectedSampleCnt int
+	samplesSynced     bool
+}
+
+func sfHashStrings(items []string) uint64 {
+	h := scMix64(uint64(len(items)))
+	for i, s := range items {
+		h ^= scMix64(maphash.String(scMapHashSeed, s) ^ uint64(i)*0x9e3779b97f4a7c15)
+	}
+	return h
+}
+
+func sfStringSliceSig(items []string) (first string, hash uint64) {
+	if len(items) == 1 {
+		return items[0], 0
+	}
+	if len(items) > 1 {
+		return "", sfHashStrings(items)
+	}
+	return "", 0
+}
+
+func sfStringSliceMatches(items []string, cachedLen int, first string, hash uint64) bool {
+	if len(items) != cachedLen {
+		return false
+	}
+	if len(items) == 1 {
+		return items[0] == first
+	}
+	return len(items) == 0 || sfHashStrings(items) == hash
+}
+
+func sfHashAlertRules(rules []AlertRule, offlineSec int64) uint64 {
+	h := scMix64(uint64(len(rules)) ^ uint64(offlineSec)*0x517cc1b727220a95)
+	for i := range rules {
+		r := &rules[i]
+		rh := maphash.String(scMapHashSeed, r.ID) ^
+			maphash.String(scMapHashSeed, r.Name)*0x9e3779b97f4a7c15 ^
+			maphash.String(scMapHashSeed, r.Metric)*0xbf58476d1ce4e5b9 ^
+			maphash.String(scMapHashSeed, r.Op)*0x94d049bb133111eb ^
+			maphash.String(scMapHashSeed, r.ProbeName)*0x517cc1b727220a95 ^
+			maphash.String(scMapHashSeed, r.Repeat)*0x2545f4914f6cdd1d ^
+			math.Float64bits(r.Threshold) ^ math.Float64bits(r.Ratio)*0x9e3779b97f4a7c15 ^ uint64(r.DurationSec)*0xbf58476d1ce4e5b9 ^
+			maphash.String(scMapHashSeed, r.Scope.Mode)*0x94d049bb133111eb ^
+			sfHashStrings(r.Scope.Nodes)*0x517cc1b727220a95 ^ sfHashStrings(r.Scope.Groups)*0x9e3779b97f4a7c15 ^
+			sfHashStrings(r.Scope.Exclude)*0xbf58476d1ce4e5b9 ^ sfHashStrings(r.ChannelIDs)*0x2545f4914f6cdd1d
+		if r.Enabled {
+			rh ^= 0x1111111111111111
+		}
+		if r.NotifyRecover {
+			rh ^= 0x2222222222222222
+		}
+		for j, d := range r.LeadDays {
+			rh ^= scMix64(uint64(d) ^ uint64(j)*0x9e3779b97f4a7c15)
+		}
+		h ^= scMix64(rh ^ uint64(i)*0x517cc1b727220a95)
+	}
+	return h
+}
+
+func (e *sfNodeEvalEntry) matchesProfile(p *NodeProfile) bool {
+	if e.profile != p {
+		return false
+	}
+	if p == nil {
+		return true
+	}
+	return e.alertEnabledPtr == p.AlertEnabled &&
+		(p.AlertEnabled == nil || *p.AlertEnabled == e.alertEnabledVal) &&
+		e.group == p.Group &&
+		sfStringSliceMatches(p.Groups, e.groupsLen, e.group0, e.groupsHash) &&
+		sfStringSliceMatches(p.Tags, e.tagsLen, e.tag0, e.tagsHash)
+}
+
+func (e *sfNodeEvalEntry) rebuild(nodeID string, p *NodeProfile, c *sfRuleEvalCache) {
+	e.profile, e.alertEnabled = p, isAlertEnabled(p)
+	if p != nil {
+		e.alertEnabledPtr, e.alertEnabledVal = p.AlertEnabled, p.AlertEnabled != nil && *p.AlertEnabled
+		e.group, e.groupsLen, e.tagsLen = p.Group, len(p.Groups), len(p.Tags)
+		e.group0, e.groupsHash = sfStringSliceSig(p.Groups)
+		e.tag0, e.tagsHash = sfStringSliceSig(p.Tags)
+		raw := normalizeGroupSelections(p.Groups)
+		if len(raw) == 0 {
+			raw = selectionsFromGroupTags(p.Group, p.Tags)
+		}
+		e.groupSels = sfParseGroupSels(raw)
+	} else {
+		e.alertEnabledPtr, e.alertEnabledVal = nil, false
+		e.group, e.groupsLen, e.group0, e.groupsHash, e.tagsLen, e.tag0, e.tagsHash, e.groupSels = "", 0, "", 0, 0, "", 0, nil
+	}
+	e.offlineMatched = e.alertEnabled && c.offlineScope.matchesSels(nodeID, e.groupSels)
+	if nThr := len(c.thresholdRules); cap(e.slots) < nThr {
+		e.slots = make([]sfNodeRuleSlot, nThr)
+	} else {
+		e.slots = e.slots[:nThr]
+		clear(e.slots)
+	}
+	var mask uint64
+	for i := range c.thresholdRules {
+		m := e.alertEnabled && c.thresholdRules[i].scope.matchesSels(nodeID, e.groupSels)
+		e.slots[i].matched = m
+		if m && i < 64 {
+			mask |= uint64(1) << uint(i)
+		}
+	}
+	e.matchMask = mask
+}
+
+func (s *Store) invalidateRuleEvalCacheLocked() {
+	s.ruleEval.valid = false
+	s.ruleEval.samplesSynced = false
+}
+
+func (s *Store) invalidateNodeRuleEvalLocked(nodeID string) {
+	if s.ruleEval.nodes != nil {
+		delete(s.ruleEval.nodes, nodeID)
+	}
+	s.ruleEval.samplesSynced = false
+}
+
+func (s *Store) sfEnsureRuleEvalCacheLocked() *sfRuleEvalCache {
+	c := &s.ruleEval
+	rh := sfHashAlertRules(s.settings.AlertRules, s.settings.AlertOfflineSec)
+	if c.valid && c.rulesLen == len(s.settings.AlertRules) && c.rulesHash == rh {
+		return c
+	}
+	c.valid = true
+	c.rulesLen = len(s.settings.AlertRules)
+	c.rulesHash = rh
+	c.allUniqueIDs = true
+	c.samplesSynced = false
+	c.offlineRule = s.offlineAlertRuleLocked()
+	c.offlineScope = sfCompileScope(c.offlineRule.Scope)
+	if c.activeRuleIDs == nil {
+		c.activeRuleIDs = make(map[string]struct{}, len(s.settings.AlertRules))
+	} else {
+		clear(c.activeRuleIDs)
+	}
+	c.compiledRules = c.compiledRules[:0]
+	c.thresholdRules = c.thresholdRules[:0]
+	c.eventRules = c.eventRules[:0]
+	for i := range s.settings.AlertRules {
+		r := s.settings.AlertRules[i]
+		if !r.Enabled || r.Metric == alertMetricOffline {
+			continue
+		}
+		if _, dup := c.activeRuleIDs[r.ID]; dup {
+			c.allUniqueIDs = false
+		}
+		c.activeRuleIDs[r.ID] = struct{}{}
+		ci := len(c.compiledRules)
+		cr := sfCompiledRule{
+			rule:         r,
+			compiledIdx:  ci,
+			scope:        sfCompileScope(r.Scope),
+			metricKind:   sfMetricKindMap[r.Metric],
+			probeTrimmed: strings.TrimSpace(r.ProbeName),
+			opLT:         r.Op == alertOpLT,
+			threshold:    r.Threshold,
+			ratio:        r.Ratio,
+			duration:     time.Duration(r.DurationSec) * time.Second,
+			recoverRatio: max(0.0, min(r.Ratio/2, 1-r.Ratio)),
+			isThreshold:  alertRuleMetricTable[r.Metric].threshold,
+			isExpiry:     r.Metric == alertMetricExpiry,
+			isTraffic:    r.Metric == alertMetricTrafficQuota,
+		}
+		c.compiledRules = append(c.compiledRules, cr)
+		if cr.isThreshold {
+			c.thresholdRules = append(c.thresholdRules, cr)
+		} else if cr.isExpiry || cr.isTraffic {
+			c.eventRules = append(c.eventRules, cr)
+		}
+	}
+	if c.nodes == nil {
+		c.nodes = make(map[string]*sfNodeEvalEntry, len(s.nodes))
+	} else {
+		clear(c.nodes)
+	}
+	return c
+}
+
+func (s *Store) sfNodeEvalEntryLocked(c *sfRuleEvalCache, nodeID string, p *NodeProfile) (*sfNodeEvalEntry, bool) {
+	entry := c.nodes[nodeID]
+	if entry == nil {
+		entry = &sfNodeEvalEntry{}
+		c.nodes[nodeID] = entry
+		entry.rebuild(nodeID, p, c)
+		return entry, true
+	}
+	if !entry.matchesProfile(p) || len(entry.slots) != len(c.thresholdRules) {
+		entry.rebuild(nodeID, p, c)
+		return entry, true
+	}
+	return entry, false
+}
+
+func (s *Store) sfNodeOfflineMatchesLocked(c *sfRuleEvalCache, nodeID string, p *NodeProfile) bool {
+	entry, _ := s.sfNodeEvalEntryLocked(c, nodeID, p)
+	return entry.offlineMatched
+}
+
+func sfAlertStateGet(m map[string]RuleAlertState, nodeID, ruleID string) (RuleAlertState, bool) {
+	if len(m) == 0 {
+		return RuleAlertState{}, false
+	}
+	if n := len(nodeID) + 1 + len(ruleID); n <= 128 {
+		var buf [128]byte
+		copy(buf[:], nodeID)
+		buf[len(nodeID)] = '|'
+		copy(buf[len(nodeID)+1:], ruleID)
+		st, ok := m[string(buf[:n])]
+		return st, ok
+	}
+	st, ok := m[ruleStateKey(nodeID, ruleID)]
+	return st, ok
+}
+
+func sfAlertStateDelete(m map[string]RuleAlertState, nodeID, ruleID string) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if n := len(nodeID) + 1 + len(ruleID); n <= 128 {
+		var buf [128]byte
+		copy(buf[:], nodeID)
+		buf[len(nodeID)] = '|'
+		copy(buf[len(nodeID)+1:], ruleID)
+		if _, ok := m[string(buf[:n])]; ok {
+			delete(m, string(buf[:n]))
+			return true
+		}
+		return false
+	}
+	key := ruleStateKey(nodeID, ruleID)
+	if _, ok := m[key]; ok {
+		delete(m, key)
+		return true
+	}
+	return false
+}
+
 func (s *Store) sfRuleKeyLiveLocked(key string) bool {
 	nID, rID, ok := parseRuleStateKey(key)
 	_, nOK := s.nodes[nID]
 	return ok && nOK && slices.ContainsFunc(s.settings.AlertRules, func(r AlertRule) bool { return r.ID == rID && r.Enabled && r.Metric != alertMetricOffline })
+}
+func (s *Store) sfRuleSampleKeyLiveLocked(key ruleSampleKey) bool {
+	_, nOK := s.nodes[key.nodeID]
+	return nOK && slices.ContainsFunc(s.settings.AlertRules, func(r AlertRule) bool { return r.ID == key.ruleID && r.Enabled && r.Metric != alertMetricOffline })
 }
 func (s *Store) sfRuleEventsFastSkip(now time.Time, cadence RuleEvalCadence) bool {
 	s.mu.RLock()
@@ -462,62 +828,352 @@ func (s *Store) sfRuleEventsFastSkip(now time.Time, cadence RuleEvalCadence) boo
 		}
 	}
 	for key := range s.ruleSamples {
-		if !s.sfRuleKeyLiveLocked(key) {
+		if !s.sfRuleSampleKeyLiveLocked(key) {
 			return false
 		}
 	}
 	return true
 }
+func sfPushRuleEvent(dst *[][]RuleAlertEvent, n, idx int, ev RuleAlertEvent) {
+	if *dst == nil {
+		*dst = make([][]RuleAlertEvent, n)
+	}
+	(*dst)[idx] = append((*dst)[idx], ev)
+}
+
+func (s *Store) sfStepThresholdSampleLocked(cr *sfCompiledRule, slot *sfNodeRuleSlot, nodeID string, now time.Time, value float64, samplesTrust bool, hasSamples *bool) ruleSampleWindow {
+	violated := value > cr.threshold
+	if cr.opLT {
+		violated = value < cr.threshold
+	}
+	sm := slot.samples
+	if samplesTrust && len(sm) == 1 && !now.Before(sm[0].endAt) &&
+		(cr.duration <= 0 || now.Sub(sm[0].endAt) <= cr.duration) &&
+		sm[0].violated == violated {
+		if now.After(sm[0].endAt) {
+			sm[0].endAt = now
+		}
+		if cr.duration <= 0 {
+			return ruleSampleWindow{ready: true, pending: violated}
+		}
+		if sm[0].startAt.After(cr.winStart) {
+			return ruleSampleWindow{window: cr.duration}
+		}
+		if violated {
+			return ruleSampleWindow{ready: true, window: cr.duration, violated: cr.duration}
+		}
+		return ruleSampleWindow{ready: true, window: cr.duration}
+	}
+	skey := ruleSampleKey{nodeID, cr.rule.ID}
+	sm = s.ruleSamples[skey]
+	if cr.duration > 0 && len(sm) > 0 && now.Sub(sm[len(sm)-1].endAt) > cr.duration {
+		sm = nil
+	}
+	sm = appendRuleSample(sm, now, violated, cr.rule.DurationSec)
+	s.ruleSamples[skey] = sm
+	slot.samples = sm
+	*hasSamples = true
+	return evaluateSampleWindow(sm, now, cr.rule.DurationSec)
+}
+
+func (s *Store) sfRecordThresholdFiringLocked(cr *sfCompiledRule, nCompiled int, nodeID, disp string, now time.Time, value float64, window ruleSampleWindow, alertsByCompiled *[][]RuleAlertEvent) {
+	rule := &cr.rule
+	var curRatio *float64
+	if rule.DurationSec > 0 {
+		curRatio = scPtr(window.ratio())
+	}
+	evID := sfNewRuleEventID(now)
+	sfPushRuleEvent(alertsByCompiled, nCompiled, cr.compiledIdx, RuleAlertEvent{
+		RuleID: rule.ID, NodeID: nodeID, Display: disp, Value: value,
+		ViolatedRatio: scClonePtr(curRatio), DurationSec: rule.DurationSec, EventID: evID,
+	})
+	s.alertStates[ruleStateKey(nodeID, rule.ID)] = RuleAlertState{
+		State: ruleStateFiring, FiringSince: now, LastNotifiedAt: now,
+		NextRepeatAt: scIf(rule.Repeat == alertRepeatBackoff, now.Add(15*time.Minute), time.Time{}),
+		EventID: evID, ViolatedRatio: scClonePtr(curRatio),
+	}
+}
+
 func (s *Store) CollectRuleEvents(now time.Time, cadence RuleEvalCadence) []RuleNoticeBatch {
 	if s.sfRuleEventsFastSkip(now, cadence) {
 		return nil
 	}
 	s.mu.Lock()
-	siteTitle, channels := normalizeSiteTitle(s.settings.SiteTitle), enabledNotifyChannels(s.settings)
 	if s.alertStates == nil {
 		s.alertStates = make(map[string]RuleAlertState)
 	}
 	if s.ruleSamples == nil {
-		s.ruleSamples = make(map[string][]ruleSample)
+		s.ruleSamples = make(map[ruleSampleKey][]ruleSample)
 	}
-	nodeIDs, offlineThreshold, needsPersist := slices.Sorted(maps.Keys(s.nodes)), s.offlineAlertThreshold(), false
+	c := s.sfEnsureRuleEvalCacheLocked()
+	offlineThreshold, needsPersist := s.offlineAlertThreshold(), false
+	var alertsByCompiled, recsByCompiled [][]RuleAlertEvent
+	nCompiled, seenLiveSamples := len(c.compiledRules), 0
+	samplesTrust := c.samplesSynced && len(s.ruleSamples) == c.expectedSampleCnt
+	hasAlertStates, hasSamples := len(s.alertStates) > 0, len(s.ruleSamples) > 0
+
+	if len(c.thresholdRules) > 0 {
+		offlineCutoff := now.Add(-offlineThreshold)
+		for ri := range c.thresholdRules {
+			if c.thresholdRules[ri].duration > 0 {
+				c.thresholdRules[ri].winStart = now.Add(-c.thresholdRules[ri].duration)
+			}
+		}
+		useBitmask := samplesTrust && !hasAlertStates && len(c.thresholdRules) <= 64
+		for nodeID, node := range s.nodes {
+			profile := s.profiles[nodeID]
+			entry, rebuilt := s.sfNodeEvalEntryLocked(c, nodeID, profile)
+			if rebuilt {
+				samplesTrust, useBitmask = false, false
+			}
+			offline := !node.LastSeen.After(offlineCutoff)
+			if useBitmask && !offline {
+				for m := entry.matchMask; m != 0; m &= m - 1 {
+					ri := bits.TrailingZeros64(m)
+					cr := &c.thresholdRules[ri]
+					slot := &entry.slots[ri]
+					value, known := sfAlertMetricValueByKind(cr.metricKind, cr.probeTrimmed, &node.Stats)
+					if !known {
+						if len(slot.samples) > 0 {
+							seenLiveSamples++
+						}
+						continue
+					}
+					window := s.sfStepThresholdSampleLocked(cr, slot, nodeID, now, value, true, &hasSamples)
+					seenLiveSamples++
+					if window.ready && window.exceeds(cr.ratio) {
+						s.sfRecordThresholdFiringLocked(cr, nCompiled, nodeID, sfRuleNodeDisplay(profile, node.Stats, nodeID), now, value, window, &alertsByCompiled)
+						needsPersist, hasAlertStates, useBitmask = true, true, false
+					}
+				}
+				continue
+			}
+			for ri := range c.thresholdRules {
+				cr := &c.thresholdRules[ri]
+				rule, slot := &cr.rule, &entry.slots[ri]
+				if !slot.matched {
+					if slot.samples != nil || (!samplesTrust && hasSamples) {
+						delete(s.ruleSamples, ruleSampleKey{nodeID, rule.ID})
+						slot.samples = nil
+					}
+					if hasAlertStates && sfAlertStateDelete(s.alertStates, nodeID, rule.ID) {
+						needsPersist = true
+					}
+					continue
+				}
+				var state RuleAlertState
+				var hasState bool
+				if hasAlertStates {
+					state, hasState = sfAlertStateGet(s.alertStates, nodeID, rule.ID)
+				}
+				if hasState && state.State == ruleStateOK && !state.NextRetryAt.IsZero() {
+					if !rule.NotifyRecover {
+						sfAlertStateDelete(s.alertStates, nodeID, rule.ID)
+						needsPersist, hasState, state = true, false, RuleAlertState{}
+					} else if sfRetryDue(state, now) {
+						ev := RuleAlertEvent{
+							RuleID: rule.ID, NodeID: nodeID, Display: sfRuleNodeDisplay(profile, node.Stats, nodeID),
+							ViolatedRatio: scClonePtr(state.ViolatedRatio), Delivered: cloneNotifyBoolMap(state.Delivered),
+							EventID: state.EventID, Retry: true,
+						}
+						if state.RecoveryValue != nil && state.RecoveryDurationSec != nil {
+							ev.Value, ev.DurationSec = *state.RecoveryValue, *state.RecoveryDurationSec
+						} else {
+							ev.RecoverySnapshotMissing = true
+						}
+						sfPushRuleEvent(&recsByCompiled, nCompiled, cr.compiledIdx, ev)
+						state.NextRetryAt = time.Time{}
+						s.alertStates[ruleStateKey(nodeID, rule.ID)] = state
+						needsPersist = true
+						if _, ok := s.ruleSamples[ruleSampleKey{nodeID, rule.ID}]; ok {
+							seenLiveSamples++
+						}
+						continue
+					}
+				}
+				value, known := sfAlertMetricValueByKind(cr.metricKind, cr.probeTrimmed, &node.Stats)
+				var window ruleSampleWindow
+				samplePresent := false
+				if offline {
+					if slot.samples != nil || (!samplesTrust && hasSamples) {
+						delete(s.ruleSamples, ruleSampleKey{nodeID, rule.ID})
+						slot.samples = nil
+					}
+				} else if known {
+					window = s.sfStepThresholdSampleLocked(cr, slot, nodeID, now, value, samplesTrust, &hasSamples)
+					samplePresent = true
+				} else if hasSamples {
+					if samplesTrust {
+						samplePresent = len(slot.samples) > 0
+					} else {
+						_, samplePresent = s.ruleSamples[ruleSampleKey{nodeID, rule.ID}]
+					}
+				}
+				firing, isFiring := window.ready && window.exceeds(cr.ratio), hasState && state.State == ruleStateFiring
+				if !isFiring && !firing {
+					if samplePresent {
+						seenLiveSamples++
+					}
+					continue
+				}
+				recovered, disp := window.ready && !window.exceeds(cr.recoverRatio), sfRuleNodeDisplay(profile, node.Stats, nodeID)
+				if isFiring && !recovered {
+					if rule.Repeat != alertRepeatBackoff && !state.NextRepeatAt.IsZero() {
+						state.NextRepeatAt = time.Time{}
+						s.alertStates[ruleStateKey(nodeID, rule.ID)] = state
+						needsPersist = true
+					}
+					if sfRetryDue(state, now) {
+						sfPushRuleEvent(&alertsByCompiled, nCompiled, cr.compiledIdx, RuleAlertEvent{
+							RuleID: rule.ID, NodeID: nodeID, Display: disp, Value: value, ValueUnknown: offline || !known,
+							ViolatedRatio: scClonePtr(state.ViolatedRatio), DurationSec: rule.DurationSec,
+							Delivered: cloneNotifyBoolMap(state.Delivered), EventID: state.EventID, Retry: true,
+						})
+						state.NextRetryAt = time.Time{}
+						s.alertStates[ruleStateKey(nodeID, rule.ID)] = state
+						needsPersist = true
+					} else if !offline && known && window.ready && rule.Repeat == alertRepeatBackoff && !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
+						var repRatio *float64
+						if rule.DurationSec > 0 {
+							repRatio = scPtr(window.ratio())
+						}
+						repID, step := sfNewRuleEventID(now), state.NextRepeatAt.Sub(state.LastNotifiedAt)
+						sfPushRuleEvent(&alertsByCompiled, nCompiled, cr.compiledIdx, RuleAlertEvent{
+							RuleID: rule.ID, NodeID: nodeID, Display: disp, Value: value,
+							ViolatedRatio: scClonePtr(repRatio), DurationSec: rule.DurationSec, EventID: repID,
+						})
+						state.EventID, state.ViolatedRatio, state.Delivered, state.RetryCount = repID, scClonePtr(repRatio), nil, 0
+						state.NextRetryAt, state.LastNotifiedAt, state.NextRepeatAt = time.Time{}, now, now.Add(min(scIf(step > 0, step, 15*time.Minute)*2, 24*time.Hour))
+						s.alertStates[ruleStateKey(nodeID, rule.ID)] = state
+						needsPersist = true
+					}
+				}
+				if offline || !known || !window.ready {
+					if samplePresent {
+						seenLiveSamples++
+					}
+					continue
+				}
+				if firing && !isFiring {
+					s.sfRecordThresholdFiringLocked(cr, nCompiled, nodeID, disp, now, value, window, &alertsByCompiled)
+					needsPersist, hasAlertStates = true, true
+					if samplePresent {
+						seenLiveSamples++
+					}
+				} else if recovered && isFiring {
+					dur := scIf(state.FiringSince.IsZero(), int64(0), int64(now.Sub(state.FiringSince).Seconds()))
+					if rule.NotifyRecover && (state.FiringDelivered || len(state.Delivered) > 0) {
+						var curRatio *float64
+						if rule.DurationSec > 0 {
+							curRatio = scPtr(window.ratio())
+						}
+						newID := sfNewRuleEventID(now)
+						sfPushRuleEvent(&recsByCompiled, nCompiled, cr.compiledIdx, RuleAlertEvent{
+							RuleID: rule.ID, NodeID: nodeID, Display: disp, Value: value,
+							ViolatedRatio: scClonePtr(curRatio), DurationSec: dur, EventID: newID,
+						})
+						s.alertStates[ruleStateKey(nodeID, rule.ID)] = RuleAlertState{
+							State: ruleStateOK, FiringSince: state.FiringSince, LastNotifiedAt: state.LastNotifiedAt,
+							EventID: newID, ViolatedRatio: scClonePtr(curRatio), RecoveryValue: scPtr(value), RecoveryDurationSec: scPtr(dur),
+						}
+						needsPersist = true
+					} else {
+						sfAlertStateDelete(s.alertStates, nodeID, rule.ID)
+						needsPersist = true
+					}
+					delete(s.ruleSamples, ruleSampleKey{nodeID, rule.ID})
+					slot.samples = nil
+				} else if samplePresent {
+					seenLiveSamples++
+				}
+			}
+		}
+	}
+
+	if len(c.eventRules) > 0 {
+		var nodeIDs []string
+		for ei := range c.eventRules {
+			cr := &c.eventRules[ei]
+			var alerts []RuleAlertEvent
+			var chg bool
+			switch {
+			case cr.isExpiry && (cadence.ExpiryScan || s.ruleRetryDueLocked(cr.rule.ID, now)):
+				if nodeIDs == nil {
+					nodeIDs = slices.Sorted(maps.Keys(s.nodes))
+				}
+				alerts, chg = s.sfCollectExpiryCachedLocked(c, cr.rule, cr.scope, nodeIDs, now)
+			case cr.isTraffic && (cadence.TrafficScan || s.ruleRetryDueLocked(cr.rule.ID, now)):
+				if nodeIDs == nil {
+					nodeIDs = slices.Sorted(maps.Keys(s.nodes))
+				}
+				alerts, chg = s.sfCollectTrafficQuotaCachedLocked(c, cr.rule, cr.scope, nodeIDs, now)
+			}
+			needsPersist = needsPersist || chg
+			if len(alerts) > 0 {
+				if alertsByCompiled == nil {
+					alertsByCompiled = make([][]RuleAlertEvent, nCompiled)
+				}
+				alertsByCompiled[cr.compiledIdx] = alerts
+			}
+		}
+	}
+
 	var notices []RuleNoticeBatch
-	var nodeGroups map[string][]sfGroupSel
-	for _, rule := range s.settings.AlertRules {
-		if !rule.Enabled || rule.Metric == alertMetricOffline {
-			continue
+	if alertsByCompiled != nil || recsByCompiled != nil {
+		siteTitle, channels := normalizeSiteTitle(s.settings.SiteTitle), enabledNotifyChannels(s.settings)
+		emit := func(list [][]RuleAlertEvent, ci int, kind ruleNoticeKind) {
+			if list == nil || len(list[ci]) == 0 {
+				return
+			}
+			evs := list[ci]
+			if len(evs) > 1 {
+				slices.SortFunc(evs, func(a, b RuleAlertEvent) int { return cmp.Compare(a.NodeID, b.NodeID) })
+			}
+			rule := c.compiledRules[ci].rule
+			notices = append(notices, RuleNoticeBatch{rule, kind, siteTitle, ruleChannelsFor(rule, channels), evs})
 		}
-		scope := sfCompileScope(rule.Scope)
-		if len(scope.groups) > 0 && nodeGroups == nil {
-			nodeGroups = make(map[string][]sfGroupSel, len(nodeIDs))
-		}
-		var alerts, recs []RuleAlertEvent
-		var chg bool
-		switch {
-		case alertRuleMetricTable[rule.Metric].threshold:
-			alerts, recs, chg = s.sfEvalThresholdRuleLocked(rule, scope, nodeGroups, nodeIDs, now, offlineThreshold)
-		case rule.Metric == alertMetricExpiry && (cadence.ExpiryScan || s.ruleRetryDueLocked(rule.ID, now)):
-			alerts, chg = s.sfCollectExpiryLocked(rule, scope, nodeGroups, nodeIDs, now)
-		case rule.Metric == alertMetricTrafficQuota && (cadence.TrafficScan || s.ruleRetryDueLocked(rule.ID, now)):
-			alerts, chg = s.sfCollectTrafficQuotaLocked(rule, scope, nodeGroups, nodeIDs, now)
-		}
-		needsPersist = needsPersist || chg
-		if len(alerts) > 0 {
-			notices = append(notices, RuleNoticeBatch{rule, ruleNoticeAlert, siteTitle, ruleChannelsFor(rule, channels), alerts})
-		}
-		if len(recs) > 0 {
-			notices = append(notices, RuleNoticeBatch{rule, ruleNoticeRecovery, siteTitle, ruleChannelsFor(rule, channels), recs})
+		for ci := range c.compiledRules {
+			emit(alertsByCompiled, ci, ruleNoticeAlert)
+			emit(recsByCompiled, ci, ruleNoticeRecovery)
 		}
 	}
-	maps.DeleteFunc(s.alertStates, func(k string, _ RuleAlertState) bool {
-		if s.sfRuleKeyLiveLocked(k) {
-			return false
-		}
-		delete(s.ruleSamples, k)
-		needsPersist = true
-		return true
-	})
-	maps.DeleteFunc(s.ruleSamples, func(k string, _ []ruleSample) bool { return !s.sfRuleKeyLiveLocked(k) })
+
+	if len(s.alertStates) > 0 {
+		maps.DeleteFunc(s.alertStates, func(k string, _ RuleAlertState) bool {
+			nID, rID, ok := parseRuleStateKey(k)
+			if ok {
+				if _, nOK := s.nodes[nID]; nOK {
+					if _, rOK := c.activeRuleIDs[rID]; rOK {
+						return false
+					}
+				}
+				delete(s.ruleSamples, ruleSampleKey{nID, rID})
+				c.samplesSynced = false
+			}
+			needsPersist = true
+			return true
+		})
+	}
+	if !(c.allUniqueIDs && seenLiveSamples == len(s.ruleSamples)) {
+		maps.DeleteFunc(s.ruleSamples, func(k ruleSampleKey, _ []ruleSample) bool {
+			if _, nOK := s.nodes[k.nodeID]; nOK {
+				if _, rOK := c.activeRuleIDs[k.ruleID]; rOK {
+					return false
+				}
+			}
+			return true
+		})
+		c.samplesSynced = false
+	} else {
+		c.samplesSynced = true
+	}
+	c.expectedSampleCnt = len(s.ruleSamples)
+	if len(c.nodes) > len(s.nodes) {
+		maps.DeleteFunc(c.nodes, func(id string, _ *sfNodeEvalEntry) bool {
+			_, ok := s.nodes[id]
+			return !ok
+		})
+	}
 	s.mu.Unlock()
 	if needsPersist {
 		s.persistLogged()
@@ -531,6 +1187,9 @@ func ruleChannelsFor(rule AlertRule, enabled []NotifyChannel) []NotifyChannel {
 	return slices.DeleteFunc(slices.Clone(enabled), func(ch NotifyChannel) bool { return !slices.Contains(rule.ChannelIDs, ch.ID) })
 }
 func (s *Store) ruleRetryDueLocked(ruleID string, now time.Time) bool {
+	if len(s.alertStates) == 0 {
+		return false
+	}
 	for key, st := range s.alertStates {
 		if _, rID, ok := parseRuleStateKey(key); ok && rID == ruleID && sfRetryDue(st, now) {
 			return true
@@ -538,96 +1197,11 @@ func (s *Store) ruleRetryDueLocked(ruleID string, now time.Time) bool {
 	}
 	return false
 }
-func (s *Store) sfDropStateLocked(key string, dropSample bool) bool {
-	if dropSample {
-		delete(s.ruleSamples, key)
+func (s *Store) sfDropStateLocked(nodeID, ruleID string, dropSample bool) bool {
+	if dropSample && len(s.ruleSamples) > 0 {
+		delete(s.ruleSamples, ruleSampleKey{nodeID, ruleID})
 	}
-	if _, ok := s.alertStates[key]; ok {
-		delete(s.alertStates, key)
-		return true
-	}
-	return false
-}
-func (s *Store) sfEvalThresholdRuleLocked(rule AlertRule, scope sfCompiledScope, groupCache map[string][]sfGroupSel, nodeIDs []string, now time.Time, offlineThr time.Duration) (alertEvents, recoveryEvents []RuleAlertEvent, changed bool) {
-	for _, nodeID := range nodeIDs {
-		node, profile, key := s.nodes[nodeID], s.profiles[nodeID], ruleStateKey(nodeID, rule.ID)
-		if !isAlertEnabled(profile) || !scope.matches(nodeID, profile, groupCache) {
-			changed = s.sfDropStateLocked(key, true) || changed
-			continue
-		}
-		state, hasState := s.alertStates[key]
-		disp := sfRuleNodeDisplay(profile, node.Stats, nodeID)
-		save := func(st RuleAlertState) { s.alertStates[key], changed = st, true }
-		mkEv := func(evID string, ratio *float64, val float64, dur int64, delivered map[string]bool, retry, valUnk bool) RuleAlertEvent {
-			return RuleAlertEvent{RuleID: rule.ID, NodeID: nodeID, Display: disp, Value: val, ValueUnknown: valUnk, ViolatedRatio: scClonePtr(ratio), DurationSec: dur, Delivered: cloneNotifyBoolMap(delivered), EventID: evID, Retry: retry}
-		}
-		if hasState && state.State == ruleStateOK && !state.NextRetryAt.IsZero() {
-			if !rule.NotifyRecover {
-				delete(s.alertStates, key)
-				changed, hasState, state = true, false, RuleAlertState{}
-			} else if sfRetryDue(state, now) {
-				ev := mkEv(state.EventID, state.ViolatedRatio, 0, 0, state.Delivered, true, false)
-				if state.RecoveryValue != nil && state.RecoveryDurationSec != nil {
-					ev.Value, ev.DurationSec = *state.RecoveryValue, *state.RecoveryDurationSec
-				} else {
-					ev.RecoverySnapshotMissing = true
-				}
-				recoveryEvents, state.NextRetryAt = append(recoveryEvents, ev), time.Time{}
-				save(state)
-				continue
-			}
-		}
-		value, known, offline, window := 0.0, false, now.Sub(node.LastSeen) >= offlineThr, ruleSampleWindow{}
-		value, known = sfAlertMetricValue(rule.Metric, rule.ProbeName, node.Stats)
-		if offline {
-			delete(s.ruleSamples, key)
-		} else if known {
-			sm := s.ruleSamples[key]
-			if rule.DurationSec > 0 && len(sm) > 0 && now.Sub(sm[len(sm)-1].endAt) > time.Duration(rule.DurationSec)*time.Second {
-				sm = nil
-			}
-			sm = appendRuleSample(sm, now, sfAlertViolated(rule, value), rule.DurationSec)
-			s.ruleSamples[key], window = sm, evaluateSampleWindow(sm, now, rule.DurationSec)
-		}
-		firing, recovered, isFiring := window.ready && window.exceeds(rule.Ratio), window.ready && !window.exceeds(max(0.0, min(rule.Ratio/2, 1-rule.Ratio))), hasState && state.State == ruleStateFiring
-		curRatio := scIf(window.ready && rule.DurationSec > 0, scPtr(window.ratio()), nil)
-		if isFiring && !recovered {
-			if rule.Repeat != alertRepeatBackoff && !state.NextRepeatAt.IsZero() {
-				state.NextRepeatAt = time.Time{}
-				save(state)
-			}
-			if sfRetryDue(state, now) {
-				alertEvents, state.NextRetryAt = append(alertEvents, mkEv(state.EventID, state.ViolatedRatio, value, rule.DurationSec, state.Delivered, true, offline || !known)), time.Time{}
-				save(state)
-			} else if !offline && known && window.ready && rule.Repeat == alertRepeatBackoff && !state.NextRepeatAt.IsZero() && !now.Before(state.NextRepeatAt) {
-				repRatio, repID, step := curRatio, sfNewRuleEventID(now), state.NextRepeatAt.Sub(state.LastNotifiedAt)
-				alertEvents = append(alertEvents, mkEv(repID, repRatio, value, rule.DurationSec, nil, false, false))
-				state.EventID, state.ViolatedRatio, state.Delivered, state.RetryCount = repID, scClonePtr(repRatio), nil, 0
-				state.NextRetryAt, state.LastNotifiedAt, state.NextRepeatAt = time.Time{}, now, now.Add(min(scIf(step > 0, step, 15*time.Minute)*2, 24*time.Hour))
-				save(state)
-			}
-		}
-		if offline || !known || !window.ready {
-			continue
-		}
-		if firing && !isFiring {
-			evID := sfNewRuleEventID(now)
-			alertEvents = append(alertEvents, mkEv(evID, curRatio, value, rule.DurationSec, nil, false, false))
-			save(RuleAlertState{State: ruleStateFiring, FiringSince: now, LastNotifiedAt: now, NextRepeatAt: scIf(rule.Repeat == alertRepeatBackoff, now.Add(15*time.Minute), time.Time{}), EventID: evID, ViolatedRatio: scClonePtr(curRatio)})
-		} else if recovered && isFiring {
-			dur := scIf(state.FiringSince.IsZero(), int64(0), int64(now.Sub(state.FiringSince).Seconds()))
-			if rule.NotifyRecover && (state.FiringDelivered || len(state.Delivered) > 0) {
-				newID := sfNewRuleEventID(now)
-				recoveryEvents = append(recoveryEvents, mkEv(newID, curRatio, value, dur, nil, false, false))
-				save(RuleAlertState{State: ruleStateOK, FiringSince: state.FiringSince, LastNotifiedAt: state.LastNotifiedAt, EventID: newID, ViolatedRatio: scClonePtr(curRatio), RecoveryValue: scPtr(value), RecoveryDurationSec: scPtr(dur)})
-			} else {
-				delete(s.alertStates, key)
-				changed = true
-			}
-			delete(s.ruleSamples, key)
-		}
-	}
-	return alertEvents, recoveryEvents, changed
+	return sfAlertStateDelete(s.alertStates, nodeID, ruleID)
 }
 func (s *Store) sfEmitEventRule(key string, state RuleAlertState, now time.Time, fresh, canRetry bool, ev RuleAlertEvent, out *[]RuleAlertEvent) bool {
 	if fresh {
@@ -643,22 +1217,31 @@ func (s *Store) sfEmitEventRule(key string, state RuleAlertState, now time.Time,
 	return true
 }
 func (s *Store) collectExpiryEventsLocked(rule AlertRule, now time.Time) ([]RuleAlertEvent, bool) {
-	return s.sfCollectExpiryLocked(rule, sfCompileScope(rule.Scope), nil, slices.Sorted(maps.Keys(s.nodes)), now)
+	return s.sfCollectExpiryCachedLocked(nil, rule, sfCompileScope(rule.Scope), slices.Sorted(maps.Keys(s.nodes)), now)
 }
-func (s *Store) sfCollectExpiryLocked(rule AlertRule, scope sfCompiledScope, groupCache map[string][]sfGroupSel, nodeIDs []string, now time.Time) ([]RuleAlertEvent, bool) {
+func (s *Store) sfCollectExpiryCachedLocked(c *sfRuleEvalCache, rule AlertRule, scope sfCompiledScope, nodeIDs []string, now time.Time) ([]RuleAlertEvent, bool) {
 	var events []RuleAlertEvent
-	changed, leadDays := false, scIf(len(rule.LeadDays) > 0, rule.LeadDays, []int{7, 3, 1})
+	changed, leadDays := false, scIf(len(rule.LeadDays) > 0, rule.LeadDays, defaultExpiryLeadDays)
 	for _, nodeID := range nodeIDs {
-		node, profile, key := s.nodes[nodeID], s.profiles[nodeID], ruleStateKey(nodeID, rule.ID)
-		if profile == nil || !isAlertEnabled(profile) || !scope.matches(nodeID, profile, groupCache) || profile.ExpireAt <= 0 || profile.AutoRenew || alertCalendarDaysUntil(now, profile.ExpireAt) < 0 {
-			changed = s.sfDropStateLocked(key, false) || changed
+		node, profile := s.nodes[nodeID], s.profiles[nodeID]
+		matched := false
+		if profile != nil {
+			if c != nil {
+				entry, _ := s.sfNodeEvalEntryLocked(c, nodeID, profile)
+				matched = entry.alertEnabled && scope.matchesSels(nodeID, entry.groupSels)
+			} else {
+				matched = isAlertEnabled(profile) && scope.matches(nodeID, profile, nil)
+			}
+		}
+		if !matched || profile.ExpireAt <= 0 || profile.AutoRenew || alertCalendarDaysUntil(now, profile.ExpireAt) < 0 {
+			changed = s.sfDropStateLocked(nodeID, rule.ID, false) || changed
 			continue
 		}
 		daysLeft := alertCalendarDaysUntil(now, profile.ExpireAt)
-		state, hasState := s.alertStates[key]
+		state, hasState := sfAlertStateGet(s.alertStates, nodeID, rule.ID)
 		if len(state.SentLeadDays) > 0 && daysLeft > slices.Min(state.SentLeadDays) {
 			state.SentLeadDays, state.NextRetryAt, state.RetryCount, state.Delivered = nil, time.Time{}, 0, nil
-			s.alertStates[key], changed = state, true
+			s.alertStates[ruleStateKey(nodeID, rule.ID)], changed = state, true
 		}
 		matchedAny, hit := false, 0
 		for _, day := range leadDays {
@@ -674,15 +1257,15 @@ func (s *Store) sfCollectExpiryLocked(rule AlertRule, scope sfCompiledScope, gro
 				state.SentLeadDays = append(state.SentLeadDays, day)
 			}
 		}
-		ev := RuleAlertEvent{RuleID: rule.ID, NodeID: nodeID, Display: sfRuleNodeDisplay(profile, node.Stats, nodeID), Value: float64(daysLeft), Days: daysLeft, ExpireDate: time.Unix(profile.ExpireAt, 0).Local().Format("2006-01-02")}
 		if hit > 0 || matchedAny {
-			changed = s.sfEmitEventRule(key, state, now, hit > 0, matchedAny, ev, &events) || changed
+			ev := RuleAlertEvent{RuleID: rule.ID, NodeID: nodeID, Display: sfRuleNodeDisplay(profile, node.Stats, nodeID), Value: float64(daysLeft), Days: daysLeft, ExpireDate: time.Unix(profile.ExpireAt, 0).Local().Format("2006-01-02")}
+			changed = s.sfEmitEventRule(ruleStateKey(nodeID, rule.ID), state, now, hit > 0, matchedAny, ev, &events) || changed
 		} else if hasState && (state.State == ruleStateFiring || !state.NextRetryAt.IsZero() || state.RetryCount > 0 || len(state.Delivered) > 0) {
 			if len(state.SentLeadDays) == 0 {
-				delete(s.alertStates, key)
+				sfAlertStateDelete(s.alertStates, nodeID, rule.ID)
 			} else {
 				state.State, state.FiringSince, state.NextRetryAt, state.RetryCount, state.Delivered, state.EventID = ruleStateOK, time.Time{}, time.Time{}, 0, nil, sfNewRuleEventID(now)
-				s.alertStates[key] = state
+				s.alertStates[ruleStateKey(nodeID, rule.ID)] = state
 			}
 			changed = true
 		}
@@ -693,35 +1276,47 @@ func alertCalendarDaysUntil(now time.Time, expireAt int64) int {
 	exp := time.Unix(expireAt, 0).In(now.Location())
 	return int(time.Date(exp.Year(), exp.Month(), exp.Day(), 0, 0, 0, 0, time.UTC).Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)) / (24 * time.Hour))
 }
-func (s *Store) sfCollectTrafficQuotaLocked(rule AlertRule, scope sfCompiledScope, groupCache map[string][]sfGroupSel, nodeIDs []string, now time.Time) ([]RuleAlertEvent, bool) {
+func (s *Store) sfCollectTrafficQuotaCachedLocked(c *sfRuleEvalCache, rule AlertRule, scope sfCompiledScope, nodeIDs []string, now time.Time) ([]RuleAlertEvent, bool) {
 	var events []RuleAlertEvent
 	changed, startPct := false, scIf(rule.Threshold > 0, rule.Threshold, 80.0)
 	for _, nodeID := range nodeIDs {
-		node, profile, key := s.nodes[nodeID], s.profiles[nodeID], ruleStateKey(nodeID, rule.ID)
-		if profile == nil || profile.TrafficLimitBytes == 0 || profile.TrafficCounter == nil || !isAlertEnabled(profile) || !scope.matches(nodeID, profile, groupCache) {
-			changed = s.sfDropStateLocked(key, false) || changed
+		node, profile := s.nodes[nodeID], s.profiles[nodeID]
+		matched := false
+		if profile != nil && profile.TrafficLimitBytes > 0 && profile.TrafficCounter != nil {
+			if c != nil {
+				entry, _ := s.sfNodeEvalEntryLocked(c, nodeID, profile)
+				matched = entry.alertEnabled && scope.matchesSels(nodeID, entry.groupSels)
+			} else {
+				matched = isAlertEnabled(profile) && scope.matches(nodeID, profile, nil)
+			}
+		}
+		if !matched {
+			changed = s.sfDropStateLocked(nodeID, rule.ID, false) || changed
 			continue
 		}
 		if trafficCounterNeedsCycleReset(profile, now) {
-			c, _ := s.reconcileTrafficCounterCycleLocked(nodeID, profile, now)
-			changed = changed || c
+			chg, _ := s.reconcileTrafficCounterCycleLocked(nodeID, profile, now)
+			changed = changed || chg
 		}
-		state, used := s.alertStates[key], trafficUsedBytes(profile)
+		state, _ := sfAlertStateGet(s.alertStates, nodeID, rule.ID)
+		used := trafficUsedBytes(profile)
 		pct := float64(used) / float64(profile.TrafficLimitBytes) * 100
 		step := scIf(pct < startPct, 0.0, min(100.0, startPct+math.Floor((pct-startPct)/5)*5))
 		if step <= 0 {
-			changed = s.sfDropStateLocked(key, false) || changed
+			changed = s.sfDropStateLocked(nodeID, rule.ID, false) || changed
 			continue
 		}
 		fresh := step > state.LastStepPct
 		if step != state.LastStepPct {
 			state.LastStepPct = step
 			if !fresh {
-				s.alertStates[key], changed = state, true
+				s.alertStates[ruleStateKey(nodeID, rule.ID)], changed = state, true
 			}
 		}
-		ev := RuleAlertEvent{RuleID: rule.ID, NodeID: nodeID, Display: sfRuleNodeDisplay(profile, node.Stats, nodeID), Value: pct, UsedBytes: used, QuotaBytes: profile.TrafficLimitBytes}
-		changed = s.sfEmitEventRule(key, state, now, fresh, state.LastStepPct > 0, ev, &events) || changed
+		if fresh || (state.LastStepPct > 0 && sfRetryDue(state, now)) {
+			ev := RuleAlertEvent{RuleID: rule.ID, NodeID: nodeID, Display: sfRuleNodeDisplay(profile, node.Stats, nodeID), Value: pct, UsedBytes: used, QuotaBytes: profile.TrafficLimitBytes}
+			changed = s.sfEmitEventRule(ruleStateKey(nodeID, rule.ID), state, now, fresh, state.LastStepPct > 0, ev, &events) || changed
+		}
 	}
 	return events, changed
 }
@@ -791,13 +1386,14 @@ func normalizeTrafficLimitType(raw string) string {
 }
 func (s *Store) clearNodeRuleStatesLocked(nodeID string) {
 	deleteRuleAlertStatesForNode(s.alertStates, nodeID)
-	maps.DeleteFunc(s.ruleSamples, func(k string, _ []ruleSample) bool {
-		nID, _, ok := parseRuleStateKey(k)
-		return ok && nID == nodeID
+	maps.DeleteFunc(s.ruleSamples, func(k ruleSampleKey, _ []ruleSample) bool {
+		return k.nodeID == nodeID
 	})
+	s.invalidateNodeRuleEvalLocked(nodeID)
 }
 func (s *Store) clearRuleSamplesLocked() {
-	s.ruleSamples = make(map[string][]ruleSample)
+	s.ruleSamples = make(map[ruleSampleKey][]ruleSample)
+	s.invalidateRuleEvalCacheLocked()
 	s.pruneStaleAlertStatesLocked()
 }
 func (s *Store) pruneStaleAlertStatesLocked() {

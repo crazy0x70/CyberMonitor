@@ -28,7 +28,7 @@ func newTestStore(t *testing.T) *Store {
 		alerted:         make(map[string]AlertedState),
 		offlineSessions: make(map[string]OfflineSessionState),
 		alertStates:     make(map[string]RuleAlertState),
-		ruleSamples:     make(map[string][]ruleSample),
+		ruleSamples:     make(map[ruleSampleKey][]ruleSample),
 		loginAttempts:   make(map[string]*loginAttempt),
 		configRefresh:   make(map[string]struct{}),
 		startedAt:       time.Now().Add(-2 * time.Hour),

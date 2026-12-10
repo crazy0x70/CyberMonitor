@@ -30,7 +30,7 @@ func newBenchFleetStore(now time.Time, nodeCount int) (*Store, *Hub) {
 		alerted:           make(map[string]AlertedState),
 		offlineSessions:   make(map[string]OfflineSessionState),
 		alertStates:       make(map[string]RuleAlertState),
-		ruleSamples:       make(map[string][]ruleSample),
+		ruleSamples:       make(map[ruleSampleKey][]ruleSample),
 		loginAttempts:     make(map[string]*loginAttempt),
 		configRefresh:     make(map[string]struct{}),
 		agentIngestRate:   make(map[string]agentRateWindow),

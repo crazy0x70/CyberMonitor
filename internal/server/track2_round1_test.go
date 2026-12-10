@@ -121,8 +121,8 @@ func TestAlertRuleIDValidationRLEAndExpiryScan(t *testing.T) {
 	store := newTestStore(t)
 	store.alertStates[ruleStateKey("node", "r1")] = RuleAlertState{State: ruleStateFiring}
 	store.alertStates[ruleStateKey("node|extra", "r1")] = RuleAlertState{State: ruleStateFiring}
-	store.ruleSamples[ruleStateKey("node", "r1")] = []ruleSample{{violated: true}}
-	store.ruleSamples[ruleStateKey("node|extra", "r1")] = []ruleSample{{violated: true}}
+	store.ruleSamples[ruleSampleKey{"node", "r1"}] = []ruleSample{{violated: true}}
+	store.ruleSamples[ruleSampleKey{"node|extra", "r1"}] = []ruleSample{{violated: true}}
 	store.clearNodeRuleStatesLocked("node")
 	if _, ok := store.alertStates[ruleStateKey("node", "r1")]; ok {
 		t.Fatalf("expected state for 'node' cleared")
@@ -130,7 +130,7 @@ func TestAlertRuleIDValidationRLEAndExpiryScan(t *testing.T) {
 	if _, ok := store.alertStates[ruleStateKey("node|extra", "r1")]; !ok {
 		t.Fatalf("expected state for 'node|extra' preserved")
 	}
-	if _, ok := store.ruleSamples[ruleStateKey("node|extra", "r1")]; !ok {
+	if _, ok := store.ruleSamples[ruleSampleKey{"node|extra", "r1"}]; !ok {
 		t.Fatalf("expected samples for 'node|extra' preserved")
 	}
 

@@ -149,7 +149,10 @@ var (
 	scGzipAssetCache       sync.Map
 	scPublicIndexHTML      = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/public/index.html")) })
 	scAdminIndexHTML       = sync.OnceValues(func() (string, error) { return scStrErr(webFS.ReadFile("web/dist/admin/index.html")) })
-	scJSONContentType      = []string{"application/json; charset=utf-8"}
+	scJSONContentType      = []string{"application/json; charset=utf-8"}[:1:1]
+	scGzipContentEncoding  = []string{"gzip"}[:1:1]
+	scVaryAcceptEncoding   = []string{"Accept-Encoding"}[:1:1]
+	gzipRespWriterPool     = sync.Pool{New: func() any { return new(gzipResponseWriter) }}
 	scAgentReleaseCache    = struct {
 		sync.Mutex
 		entries map[string]scAgentReleaseCacheEntry
@@ -161,8 +164,9 @@ var (
 		"中国": "CN", "中国大陆": "CN", "china": "CN", "韩国": "KR", "korea": "KR", "澳门": "MO", "macau": "MO", "macao": "MO",
 		"澳大利亚": "AU", "australia": "AU", "俄罗斯": "RU", "russia": "RU",
 	}
-	scSnapBufMu   sync.Mutex
-	scSnapBufFree [2][]*scSharedBuf
+	scSnapBufMu     sync.Mutex
+	scSnapBufFree   [2][]*scSharedBuf
+	scPatchFlatPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 )
 
 type sizeLimitedWriter struct {
@@ -195,7 +199,8 @@ type Store struct {
 	alerted                             map[string]AlertedState
 	offlineSessions                     map[string]OfflineSessionState
 	alertStates                         map[string]RuleAlertState
-	ruleSamples                         map[string][]ruleSample
+	ruleSamples                         map[ruleSampleKey][]ruleSample
+	ruleEval                            sfRuleEvalCache
 	historyManager                      *history.Manager
 	pendingNodeDeletes, configRefresh   map[string]struct{}
 	loginAttempts                       map[string]*loginAttempt
@@ -478,6 +483,11 @@ type scSharedBuf struct {
 	baseOff, patchOff, patchEnd int
 	hdrBuf                      [64]byte
 	hdrLen                      int
+	gzipOnce                    sync.Once
+	gzipData                    []byte
+	gzipLenHdr                  []string
+	preparedOnce                sync.Once
+	prepared                    *websocket.PreparedMessage
 }
 type scSnapshotCache struct {
 	mu                                                      sync.Mutex
@@ -1258,7 +1268,7 @@ func runServer(ctx context.Context, cfg Config, restartRequested *atomic.Bool) e
 	store := &Store{
 		nodes: persisted.Nodes, profiles: persisted.Profiles, settings: settings, buildVersion: version, buildCommit: scIf(commit == "none", "", commit[:min(len(commit), 7)]),
 		dataPath: dataPath, persistInterval: 10 * time.Second, alerted: persisted.Alerted, offlineSessions: persisted.OfflineSessions,
-		alertStates: persisted.AlertStates, ruleSamples: map[string][]ruleSample{}, historyManager: hm, loginAttempts: map[string]*loginAttempt{},
+		alertStates: persisted.AlertStates, ruleSamples: map[ruleSampleKey][]ruleSample{}, historyManager: hm, loginAttempts: map[string]*loginAttempt{},
 		configRefresh: map[string]struct{}{}, agentIngestRate: map[string]agentRateWindow{}, agentRegisterRate: map[string]agentRateWindow{}, startedAt: time.Now(),
 	}
 	replayed := scDoW(&err, "恢复历史清理任务失败", dataPath, func() (PersistedData, error) {
@@ -1491,27 +1501,56 @@ func withGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Add("Vary", "Accept-Encoding")
-		gz := &gzipResponseWriter{ResponseWriter: w}
+		if hdr := w.Header(); len(hdr["Vary"]) == 0 {
+			hdr["Vary"] = scVaryAcceptEncoding
+		} else {
+			scEnsureVary(hdr, "Accept-Encoding")
+		}
+		gz := gzipRespWriterPool.Get().(*gzipResponseWriter)
+		gz.ResponseWriter = w
 		defer func() {
 			if gz.decide(true); gz.on {
 				_ = gz.gz.Close()
 				gzipWriterPool.Put(gz.gz)
-				gz.gz = nil
 			}
+			*gz = gzipResponseWriter{}
+			gzipRespWriterPool.Put(gz)
 		}()
 		next.ServeHTTP(gz, r)
 	})
 }
 func acceptsGzip(r *http.Request) bool {
-	return slices.ContainsFunc(strings.Split(r.Header.Get("Accept-Encoding"), ","), func(part string) bool {
-		enc, params, has := strings.Cut(scLow(part), ";")
-		return scTrim(enc) == "gzip" && (!has || !slices.ContainsFunc(strings.Split(params, ";"), func(p string) bool {
-			k, v, ok := strings.Cut(scTrim(p), "=")
-			q, err := strconv.ParseFloat(scTrim(v), 64)
-			return ok && scTrim(k) == "q" && err == nil && q <= 0
-		}))
-	})
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "gzip" {
+		return true
+	}
+	for ae != "" {
+		var part string
+		part, ae, _ = strings.Cut(ae, ",")
+		enc, params, has := strings.Cut(part, ";")
+		if !strings.EqualFold(scTrim(enc), "gzip") {
+			continue
+		}
+		if !has {
+			return true
+		}
+		rejected := false
+		for params != "" {
+			var p string
+			p, params, _ = strings.Cut(params, ";")
+			k, v, ok := strings.Cut(p, "=")
+			if ok && strings.EqualFold(scTrim(k), "q") {
+				if q, err := strconv.ParseFloat(scTrim(v), 64); err == nil && q <= 0 {
+					rejected = true
+					break
+				}
+			}
+		}
+		if !rejected {
+			return true
+		}
+	}
+	return false
 }
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 func (g *gzipResponseWriter) WriteHeader(s int) {
@@ -1526,21 +1565,24 @@ func (g *gzipResponseWriter) decide(finishing bool) {
 	}
 	g.decided, g.status = true, cmp.Or(g.status, http.StatusOK)
 	h := g.Header()
-	small := (finishing || len(g.buf) > 0) && len(g.buf) < 1024
-	if cl := h.Get("Content-Length"); cl != "" {
-		n, err := strconv.Atoi(cl)
-		small = err == nil && n < 1024
-	}
-	ct, _, _ := strings.Cut(h.Get("Content-Type"), ";")
 	var dst io.Writer = g.ResponseWriter
-	if g.status >= 200 && g.status != http.StatusNoContent && g.status != http.StatusNotModified && h.Get("Content-Encoding") == "" && !small &&
-		slices.Contains([]string{"text/html", "text/css", "text/javascript", "application/javascript", "application/json", "image/svg+xml"}, scLow(ct)) {
-		g.gz, g.on = gzipWriterPool.Get().(*gzip.Writer), true
-		g.gz.Reset(g.ResponseWriter)
-		h.Set("Content-Encoding", "gzip")
-		h.Del("Content-Length")
-		h.Del("Accept-Ranges")
-		dst = g.gz
+	if g.status >= 200 && g.status != http.StatusNoContent && g.status != http.StatusNotModified && h.Get("Content-Encoding") == "" {
+		small := (finishing || len(g.buf) > 0) && len(g.buf) < 1024
+		if cl := h.Get("Content-Length"); cl != "" {
+			n, err := strconv.Atoi(cl)
+			small = err == nil && n < 1024
+		}
+		if !small {
+			ct, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+			if slices.Contains([]string{"text/html", "text/css", "text/javascript", "application/javascript", "application/json", "image/svg+xml"}, scLow(ct)) {
+				g.gz, g.on = gzipWriterPool.Get().(*gzip.Writer), true
+				g.gz.Reset(g.ResponseWriter)
+				h["Content-Encoding"] = scGzipContentEncoding
+				h.Del("Content-Length")
+				h.Del("Accept-Ranges")
+				dst = g.gz
+			}
+		}
 	}
 	g.ResponseWriter.WriteHeader(g.status)
 	if len(g.buf) > 0 {
@@ -1768,23 +1810,34 @@ func (s *Store) CollectAlertEvents(now time.Time) (AlertTargets, []AlertEvent, [
 	var offEv, recEv, skipEv []AlertEvent
 	persist := false
 	s.mu.Lock()
-	rule := s.offlineAlertRuleLocked()
-	targets := AlertTargets{ruleChannelsFor(rule, enabledNotifyChannels(s.settings)), normalizeSiteTitle(s.settings.SiteTitle)}
+	c := s.sfEnsureRuleEvalCacheLocked()
+	rule := c.offlineRule
 	disabled, th := s.settings.AlertOfflineSec <= 0 || !rule.Enabled, s.offlineAlertThreshold()
+	hasAlerted := len(s.alerted) > 0
 	for id, node := range s.nodes {
-		state, was := s.alerted[id]
-		p := s.ensureProfileLocked(id)
-		if disabled || !isAlertEnabled(p) || !ruleScopeMatches(rule.Scope, id, p) {
-			scDelIf(was, s.alerted, id)
-			persist = persist || was
+		var state AlertedState
+		var was bool
+		if hasAlerted {
+			state, was = s.alerted[id]
+		}
+		p := s.profiles[id]
+		if p == nil {
+			p = s.ensureProfileLocked(id)
+		}
+		if disabled || !s.sfNodeOfflineMatchesLocked(c, id, p) {
+			if was {
+				delete(s.alerted, id)
+				persist = true
+			}
 			continue
 		}
-		offFor, disp := now.Sub(node.LastSeen), resolveAlertDisplay(p, node.Stats, id)
-		offSec := scIf(!state.OfflineSince.IsZero(), int64(now.Sub(state.OfflineSince).Seconds()), 0)
+		offFor := now.Sub(node.LastSeen)
 		if offFor < th {
 			if !was || (state.RecoveryPending && !state.NextRetryAt.IsZero() && now.Before(state.NextRetryAt) && state.NextRetryAt.Sub(now) <= 5*time.Minute) {
 				continue
 			}
+			disp := resolveAlertDisplay(p, node.Stats, id)
+			offSec := scIf(!state.OfflineSince.IsZero(), int64(now.Sub(state.OfflineSince).Seconds()), 0)
 			ev := AlertEvent{NodeID: id, Display: disp, OS: node.Stats.OS, LastSeen: node.LastSeen.Unix(), OfflineSec: offSec, OfflineSince: state.OfflineSince.UnixNano(), RetryCount: state.RetryCount, Delivered: scIf(state.RecoveryPending, scCloneMap(state.Delivered), nil), Retry: state.RecoveryPending}
 			if !state.RecoveryPending && state.RetryCount > 0 && len(state.Delivered) == 0 {
 				skipEv = append(skipEv, ev)
@@ -1799,21 +1852,30 @@ func (s *Store) CollectAlertEvents(now time.Time) (AlertTargets, []AlertEvent, [
 			if state.NextRetryAt.IsZero() || (now.Before(state.NextRetryAt) && state.NextRetryAt.Sub(now) <= 5*time.Minute) {
 				continue
 			}
+			disp := resolveAlertDisplay(p, node.Stats, id)
+			offSec := scIf(!state.OfflineSince.IsZero(), int64(now.Sub(state.OfflineSince).Seconds()), 0)
 			newInc := state.OfflineSince.Before(node.LastSeen)
 			scWhen(newInc, func() { state, offSec = AlertedState{OfflineSince: node.LastSeen}, int64(offFor.Seconds()) })
 			offEv = append(offEv, AlertEvent{NodeID: id, Display: disp, OS: node.Stats.OS, LastSeen: node.LastSeen.Unix(), OfflineSec: offSec, OfflineSince: state.OfflineSince.UnixNano(), Delivered: scCloneMap(state.Delivered), Retry: !newInc})
 			state.NextRetryAt = time.Time{}
 			s.alerted[id], persist = state, true
 		} else {
+			disp := resolveAlertDisplay(p, node.Stats, id)
 			offEv = append(offEv, AlertEvent{NodeID: id, Display: disp, OS: node.Stats.OS, LastSeen: node.LastSeen.Unix(), OfflineSec: int64(offFor.Seconds()), OfflineSince: node.LastSeen.UnixNano()})
-			s.alerted[id], persist = AlertedState{OfflineSince: node.LastSeen}, true
+			s.alerted[id], persist, hasAlerted = AlertedState{OfflineSince: node.LastSeen}, true, true
 		}
 	}
-	maps.DeleteFunc(s.alerted, func(id string, _ AlertedState) bool {
-		ok := scHas(s.nodes, id)
-		persist = persist || !ok
-		return !ok
-	})
+	if len(s.alerted) > 0 {
+		maps.DeleteFunc(s.alerted, func(id string, _ AlertedState) bool {
+			ok := scHas(s.nodes, id)
+			persist = persist || !ok
+			return !ok
+		})
+	}
+	var targets AlertTargets
+	if len(offEv) > 0 || len(recEv) > 0 || len(skipEv) > 0 {
+		targets = AlertTargets{ruleChannelsFor(rule, enabledNotifyChannels(s.settings)), normalizeSiteTitle(s.settings.SiteTitle)}
+	}
 	s.mu.Unlock()
 	s.scPersistIf(persist)
 	return targets, offEv, recEv, skipEv
@@ -2451,6 +2513,9 @@ func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, va
 	var stack [16]*hubClient
 	clients := stack[:0]
 	h.mu.RLock()
+	if n := len(h.clients); n > len(stack) {
+		clients = make([]*hubClient, 0, n)
+	}
 	for _, c := range h.clients {
 		scAppendIf(c != nil && (variant == "" || c.variant == variant), &clients, c)
 	}
@@ -2462,6 +2527,9 @@ func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, va
 	now := time.Now()
 	var activeStack [16]*hubClient
 	active := activeStack[:0]
+	if len(clients) > len(activeStack) {
+		active = make([]*hubClient, 0, len(clients))
+	}
 	for _, c := range clients {
 		if variant == adminVariant && (c.adminTokenSalt != curSalt || (!c.adminExpiresAt.IsZero() && !now.Before(c.adminExpiresAt))) {
 			h.removeClient(c)
@@ -2477,13 +2545,11 @@ func (h *Hub) scBroadcastBufSeq(payload []byte, buf *scSharedBuf, seq uint64, va
 	}
 	var prepared *websocket.PreparedMessage
 	if len(active) > 1 {
-		raw := payload
-		if buf != nil && buf.base != nil {
-			var tmp bytes.Buffer
-			_ = buf.writeTo(&tmp)
-			raw = tmp.Bytes()
+		if buf != nil {
+			prepared = buf.preparedMessage()
+		} else {
+			prepared, _ = websocket.NewPreparedMessage(websocket.TextMessage, payload)
 		}
-		prepared, _ = websocket.NewPreparedMessage(websocket.TextMessage, raw)
 	}
 	for _, c := range active {
 		var dead bool
@@ -3383,6 +3449,7 @@ func (s *Store) UpdateSettings(u SettingsUpdate) (SettingsView, error) {
 		s.clearRuleSamplesLocked()
 		s.bumpExpiryConfigGen()
 	})
+	s.invalidateRuleEvalCacheLocked()
 	view := s.settingsViewLocked()
 	s.mu.Unlock()
 	if err := s.persist(); err != nil {
@@ -3704,6 +3771,7 @@ func (s *Store) UpdateProfile(nodeID string, u NodeProfileUpdate) (NodeProfile, 
 		p.GroupSeeded = true
 		s.pruneStaleAlertStatesLocked()
 	})
+	s.invalidateNodeRuleEvalLocked(nodeID)
 	scSetFn(&p.Region, u.Region, func(v string) string { return scFirst(normalizeRegionCode(v)) })
 	scSetFn(&p.Virtualization, u.Virtualization, func(v string) string { return cleanAgentText(v, 64) })
 	scSetFn(&p.DiskType, u.DiskType, scTrim)
@@ -3895,6 +3963,7 @@ func (s *Store) DeleteNode(nodeID string) (bool, error) {
 			scWhen(len(sc.Exclude) > 0, func() { sc.Exclude = rm(sc.Exclude) })
 			return true
 		})
+		s.invalidateRuleEvalCacheLocked()
 		s.bumpProbesOverviewGen()
 		scWhen(histErr == nil, unmark)
 	})
@@ -3922,11 +3991,12 @@ func (s *Store) ClearNodes() error {
 	})
 	scLock(&s.mu, func() {
 		s.nodes, s.profiles, s.alerted = map[string]NodeState{}, map[string]*NodeProfile{}, map[string]AlertedState{}
-		s.alertStates, s.ruleSamples, s.offlineSessions, s.configRefresh = map[string]RuleAlertState{}, map[string][]ruleSample{}, map[string]OfflineSessionState{}, map[string]struct{}{}
+		s.alertStates, s.ruleSamples, s.offlineSessions, s.configRefresh = map[string]RuleAlertState{}, map[ruleSampleKey][]ruleSample{}, map[string]OfflineSessionState{}, map[string]struct{}{}
 		s.scTransformScopesLocked(func(sc *AlertScope) bool {
 			sc.Nodes, sc.Exclude = nil, nil
 			return true
 		})
+		s.invalidateRuleEvalCacheLocked()
 		s.bumpProbesOverviewGen()
 		scSetIf(histErr == nil, &s.pendingClearNodes, false)
 		s.pendingNodeDeletes = nil
@@ -4697,6 +4767,15 @@ func (b *scSharedBuf) release() {
 		return
 	}
 	isPatch := b.base != nil
+	b.gzipOnce = sync.Once{}
+	if cap(b.gzipData) > 16<<20 {
+		b.gzipData = nil
+	} else {
+		b.gzipData = b.gzipData[:0]
+	}
+	b.gzipLenHdr = nil
+	b.preparedOnce = sync.Once{}
+	b.prepared = nil
 	if isPatch {
 		b.base.release()
 		b.base, b.patch = nil, b.patch[:0]
@@ -4707,6 +4786,85 @@ func (b *scSharedBuf) release() {
 	}
 	idx := scIf(isPatch, 1, 0)
 	scLock(&scSnapBufMu, func() { scAppendIf(len(scSnapBufFree[idx]) < 32, &scSnapBufFree[idx], b) })
+}
+func (b *scSharedBuf) byteLen() int {
+	if b == nil {
+		return 0
+	}
+	if b.base == nil {
+		return len(b.data)
+	}
+	return b.hdrLen + (b.patchOff - b.baseOff) + len(b.patch) + (len(b.base.data) - b.patchEnd)
+}
+func (b *scSharedBuf) gzipBytes() ([]byte, []string) {
+	if b == nil {
+		return nil, nil
+	}
+	b.gzipOnce.Do(func() {
+		if b.byteLen() < 1024 {
+			b.gzipData, b.gzipLenHdr = b.gzipData[:0], nil
+			return
+		}
+		buf := bytes.NewBuffer(b.gzipData[:0])
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(buf)
+		err := b.writeTo(gz)
+		closeErr := gz.Close()
+		gzipWriterPool.Put(gz)
+		if err != nil || closeErr != nil {
+			b.gzipData, b.gzipLenHdr = b.gzipData[:0], nil
+			return
+		}
+		b.gzipData = buf.Bytes()
+		b.gzipLenHdr = []string{strconv.Itoa(len(b.gzipData))}[:1:1]
+	})
+	return b.gzipData, b.gzipLenHdr
+}
+func (b *scSharedBuf) preparedMessage() *websocket.PreparedMessage {
+	if b == nil {
+		return nil
+	}
+	b.preparedOnce.Do(func() {
+		if b.base == nil {
+			b.prepared, _ = websocket.NewPreparedMessage(websocket.TextMessage, b.data)
+			return
+		}
+		tmp := scPatchFlatPool.Get().(*bytes.Buffer)
+		tmp.Reset()
+		tmp.Grow(b.byteLen())
+		_ = b.writeTo(tmp)
+		b.prepared, _ = websocket.NewPreparedMessage(websocket.TextMessage, tmp.Bytes())
+		tmp.Reset()
+		if tmp.Cap() <= 16<<20 {
+			scPatchFlatPool.Put(tmp)
+		}
+	})
+	return b.prepared
+}
+func scWriteSnapshotBuf(w http.ResponseWriter, r *http.Request, buf *scSharedBuf) {
+	hdr := w.Header()
+	hdr["Content-Type"] = scJSONContentType
+	if r != nil && r.Method == http.MethodGet && r.Header.Get("Range") == "" && acceptsGzip(r) {
+		if gz, clHdr := buf.gzipBytes(); len(gz) > 0 {
+			if v := hdr["Vary"]; len(v) == 0 {
+				hdr["Vary"] = scVaryAcceptEncoding
+			} else if len(v) != 1 || v[0] != "Accept-Encoding" {
+				scEnsureVary(hdr, "Accept-Encoding")
+			}
+			hdr["Content-Encoding"] = scGzipContentEncoding
+			hdr["Content-Length"] = clHdr
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gz)
+			return
+		}
+	}
+	if n := buf.byteLen(); n > 0 {
+		hdr.Set("Content-Length", strconv.Itoa(n))
+	}
+	w.WriteHeader(http.StatusOK)
+	if r == nil || r.Method != http.MethodHead {
+		_ = buf.writeTo(w)
+	}
 }
 func (b *scSharedBuf) writeTo(w io.Writer) error {
 	if b == nil {
@@ -5901,12 +6059,10 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		w.Header().Set("Cache-Control", "private, no-cache")
 		_, _ = io.WriteString(w, body)
 	}
-	writeSnap := func(w http.ResponseWriter, admin bool) (any, error) {
+	writeSnap := func(w http.ResponseWriter, r *http.Request, admin bool) (any, error) {
 		buf, _ := store.scSnapshotBuf(time.Now(), admin)
 		defer buf.release()
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_ = buf.writeTo(w)
+		scWriteSnapshotBuf(w, r, buf)
 		return nil, nil
 	}
 	adminMux.HandleFunc("/api/v1/login", scAPI(http.MethodPost, func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -5996,7 +6152,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 		return map[string]bool{"authenticated": validateAdminJWT(store, cfg.JWTSecret, r) == nil}, nil
 	}))
 	regBoth("/api/v1/health", withPublicCORS(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, scOK) }))
-	regBoth("/api/v1/public/snapshot", pubRead(func(w http.ResponseWriter, _ *http.Request) (any, error) { return writeSnap(w, false) }))
+	regBoth("/api/v1/public/snapshot", pubRead(func(w http.ResponseWriter, r *http.Request) (any, error) { return writeSnap(w, r, false) }))
 	publicHistorySem := make(chan struct{}, 4)
 	publicMux.HandleFunc("/api/v1/public/nodes/", pubRead(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1/public/nodes/"), "/"), "/")
@@ -6048,7 +6204,7 @@ func newRouteMuxes(deps routeDeps) (publicMux *http.ServeMux, adminMux *http.Ser
 	regAdmin("/api/v1/admin/nodes", scAPI("", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		switch r.Method {
 		case http.MethodGet:
-			return writeSnap(w, true)
+			return writeSnap(w, r, true)
 		case http.MethodDelete:
 			scFinishNodePurge(w, store, hub, "cleared", "clear_failed", "清空节点", store.ClearNodes())
 			return nil, nil
@@ -6622,7 +6778,9 @@ func scPrecompressedGzip(sum [32]byte, data []byte) []byte {
 
 func scEnsureVary(h http.Header, token string) {
 	for _, v := range h.Values("Vary") {
-		for _, part := range strings.Split(v, ",") {
+		for v != "" {
+			var part string
+			part, v, _ = strings.Cut(v, ",")
 			if strings.EqualFold(scTrim(part), token) {
 				return
 			}
